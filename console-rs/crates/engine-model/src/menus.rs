@@ -116,6 +116,11 @@ impl EngineMixer {
     /// Remove / Enable / Disable on every loaded slot of `slots`: one undo step for the batch
     /// (one `/UndoRecording` bracket; the per-slot commits nest inside it).
     fn plugin_op(&mut self, slots: &[InsertPaths], op: PluginOp) {
+        if op == PluginOp::Remove && slots.iter().any(|slot| {
+            self.guarded_insert(slot) && self.str_at(&slot.effect_name()).is_some_and(|s| !s.is_empty())
+        }) {
+            return self.refuse_insert("Remove hosted inserts one at a time so each change can be confirmed.");
+        }
         let on = op == PluginOp::Enable;
         let writes: Vec<(String, ua_engine::Value)> = slots
             .iter()

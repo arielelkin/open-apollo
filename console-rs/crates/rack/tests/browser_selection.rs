@@ -80,3 +80,50 @@ fn unison_slot_assign_lists_and_takes_only_unison_plugins() {
     assert_eq!(view.browser.assign_to,Some(id(&strip,Control::Insert(free))));
     assert_eq!(rack::surfaces::browser::filtered(&cat,&model.plugin_categories(),&view),(0..cat.len()).collect::<Vec<_>>());
 }
+
+#[test]
+fn stale_or_hidden_selection_consumes_only_one_insert_click() {
+    for hidden in [false, true] {
+        let mut model = PreviewMixer::default();
+        model.catalog[0].browser_key = Some("first".into());
+        let mut view = ViewState::default();
+        let select = id("browser", model.catalog[0].browser_control(0));
+        view.route(Action::Tap(select), &model);
+        if hidden {
+            model.catalog[0].hidden = true;
+        } else {
+            model.catalog[0].browser_key = Some("next".into());
+        }
+        let strip = model.inputs()[0].id.clone();
+        let tap = Action::Tap(id(&strip, Control::BoundInsert(0, "load".into())));
+        view.modifier = Some(rack::surfaces::Modifier::Remove);
+        assert!(view.route(tap.clone(), &model).is_empty());
+        assert_eq!((view.browser.selected, view.browser.selection_key.as_ref()), (None, None));
+        assert!(view.browser.notice.unwrap().contains("changed"));
+        assert_eq!(view.route(tap, &model), [
+            Effect::Model(Action::Tap(id(&strip, Control::BoundInsertRemove(0, "load".into()))))
+        ]);
+    }
+}
+
+#[test]
+fn a_drag_cannot_cross_a_catalogue_refresh_before_first_hover() {
+    let mut model = PreviewMixer::default();
+    model.catalog[0].enabled = true;
+    model.catalog[0].browser_key = Some("first".into());
+    let mut view = ViewState::default();
+    let row = Hit {
+        id: id("browser", model.catalog[0].browser_control(0)),
+        rect: Rect::new(0., 0., 80., 48.), kind: HitKind::Tap,
+    };
+    assert!(view.drag_press(&[row], 10., 10., &model));
+    model.catalog[0].browser_key = Some("second".into());
+    let fresh = Hit {
+        id: id(&model.inputs()[0].id, Control::BoundInsert(0, "fresh".into())),
+        rect: Rect::new(100., 0., 80., 48.), kind: HitKind::Tap,
+    };
+    assert!(view.drag_motion(&[fresh], 110., 10., false, &model));
+    assert!(view.drag.as_ref().unwrap().target.is_some());
+    assert_eq!(view.drag_release(&model), Some(vec![]));
+    assert!(view.browser.notice.unwrap().contains("changed"));
+}

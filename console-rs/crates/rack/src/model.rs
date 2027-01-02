@@ -341,6 +341,8 @@ impl MeterFrame {
 /// One entry of the plug-in browser (`/plugins/P/{Name, Categories, Authorized, …}`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginEntry {
+    /// Opaque identity for engines whose catalogue and grants can change while browsing.
+    pub browser_key: Option<Arc<str>>,
     /// Catalogue name, as written to an insert's `EffectName` ("UAD 1176LN Rev E").
     pub name: String,
     /// First of `categories` (one of `MixerModel::plugin_categories`).
@@ -387,6 +389,7 @@ impl PluginBadge {
 impl PluginEntry {
     pub fn new(name: &str, category: &str, enabled: bool) -> Self {
         Self {
+            browser_key: None,
             name: name.into(),
             category: category.into(),
             categories: vec![category.into()],
@@ -398,6 +401,9 @@ impl PluginEntry {
             hidden: false,
             unison: None,
         }
+    }
+    pub fn browser_control(&self, index: u16) -> Control {
+        self.browser_key.as_ref().map_or(Control::BrowserItem(index), |k| Control::BoundBrowserItem(index, k.clone()))
     }
     /// Why insert `slot` (`255`: Unison) refuses this plug-in, None if it takes it. Console's
     /// Unison assign browser lists only Unison plug-ins (manual §7.3, §8.1).
@@ -665,6 +671,8 @@ pub trait MixerModel {
     fn meters(&self, s: &StripInfo) -> MeterFrame;
     fn monitor(&self) -> MonitorState;
     fn input_monitor_mix(&self, _s: &StripInfo) -> Option<InputMonitorMix> { None }
+    /// Bind an insert before exposing it as a hit. Preserve the binding until dispatch.
+    fn insert_binding(&self, id: ControlId) -> ControlId { id }
     /// Bind a switch to the observed device, or leave it display-only.
     /// Ordinary engine and preview controls keep their existing IDs.
     fn switch_binding(&self, id: ControlId) -> SwitchBinding { id.into() }

@@ -100,7 +100,16 @@ impl EngineMixer {
     /// trimmed snapshots). Licensed or demoing plug-ins are active; the rest are listed as
     /// "Universal Audio (Inactive)" with a badge (`Rack_PluginsBrowserManager::_GetRowData`).
     pub(crate) fn surface_catalog(&self) -> Vec<PluginEntry> {
-        self.indexed_catalog().map(|(_, entry)| entry).collect()
+        let guarded = self.has_insert_guards();
+        self.indexed_catalog().map(|(p, mut entry)| {
+            if guarded {
+                let generation = self.store.connection().map(|c| c.generation());
+                let revision = self.title_revision(&format!("/plugins/{p}"));
+                entry.browser_key = Some(format!("{generation:?} {} {p} {revision} {:?}",
+                    self.store.tree_revision(), entry.name).into());
+            }
+            entry
+        }).collect()
     }
 
     /// Keep the engine index alongside the entry for per-title capabilities.
@@ -145,7 +154,7 @@ impl EngineMixer {
                 };
                 let category = categories.first().cloned().unwrap_or_default();
                 Some((p, PluginEntry {
-                    name, category, categories, enabled, favorite: false, badge,
+                    browser_key: None, name, category, categories, enabled, favorite: false, badge,
                     native_supported,
                     native_hint: self.str_at(&format!("{base}/NativeLoadHint")).map(str::to_owned),
                     hidden,
@@ -297,11 +306,7 @@ impl EngineMixer {
                     self.store.commit(&p, text.to_owned());
                 }
             }
-            Control::Insert(_) => {
-                if let Some(slot) = self.insert_slot(id) {
-                    self.assign_insert(&slot, text);
-                }
-            }
+            Control::Insert(_) | Control::BoundInsert(..) => self.assign_insert(id, text),
             // `MxClnt_PluginScenesData::SetSceneName` (0x1819047b0): upper-cased, then set.
             Control::SceneName(i) => {
                 let name = text.trim().to_uppercase();
@@ -384,11 +389,9 @@ impl EngineMixer {
         let monitor = self.store.topology().monitor.clone();
         match &id.control {
             Control::Menu(cmd) => self.apply_menu(&id.strip, cmd),
-            Control::InsertPower(_) | Control::InsertRemove(_) | Control::InsertCopy(_) => {
-                let k = match id.control {
-                    Control::InsertPower(k) | Control::InsertRemove(k) | Control::InsertCopy(k) => k,
-                    _ => unreachable!(),
-                };
+            Control::InsertRemove(_) | Control::BoundInsertRemove(..) => self.assign_insert(id, ""),
+            Control::InsertPower(k) | Control::InsertCopy(k) => {
+                let k = *k;
                 let Some(slot) = self.insert_slot(&ControlId { strip: id.strip.clone(), control: Control::Insert(k) }) else { return true };
                 let loaded = self.str_at(&slot.effect_name()).filter(|n| !n.is_empty()).map(str::to_owned);
                 match (&id.control, loaded) {
@@ -396,11 +399,6 @@ impl EngineMixer {
                         // Flips what the slot shows (a load in flight shows active).
                         let on = !self.slot_power(&slot);
                         self.store.commit(&slot.power(), on);
-                    }
-                    (Control::InsertRemove(_), Some(_)) => {
-                        self.native_load_notice = None;
-                        self.store.clear_error();
-                        self.store.commit(&slot.effect_name(), String::new());
                     }
                     // The COPY modifier: a loaded slot copies, an empty one pastes.
                     (Control::InsertCopy(_), Some(name)) => self.copy_insert(&slot, name),

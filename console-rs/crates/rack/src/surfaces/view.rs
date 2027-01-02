@@ -129,8 +129,11 @@ pub struct BrowserView {
     pub scroll: f32,
     /// Selected catalog index; while set, the next insert tap assigns it (assign mode).
     pub selected: Option<u16>,
+    pub selection_key: Option<Arc<str>>,
     /// An insert slot's "Assign...": the next catalog tap loads into this slot.
     pub assign_to: Option<ControlId>,
+    /// A view spec is parsed before the engine tree exists. Retain the first rendered target.
+    scripted_target: Option<std::cell::OnceCell<ControlId>>,
     /// PRESETS tab: open preset folders (by name) and the list scroll (0…1 of the overflow).
     pub presets_open: Vec<String>,
     pub presets_scroll: f32,
@@ -143,9 +146,36 @@ pub struct BrowserView {
     pub notice: Option<&'static str>,
 }
 
+impl BrowserView {
+    pub(crate) const STALE_ROW: &'static str = "Plug-in list changed. Select the plug-in again.";
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selection_key = None;
+    }
+
+    pub(crate) fn stale_row(&mut self) {
+        self.clear_selection();
+        self.notice = Some(Self::STALE_ROW);
+    }
+
+    pub(crate) fn bind_scripted_target(&self, model: &dyn MixerModel, inputs: &[StripInfo]) {
+        if let (Some(cell), Some(id)) = (&self.scripted_target, &self.assign_to)
+            && inputs.iter().any(|s| s.id == id.strip)
+        {
+            cell.get_or_init(|| model.insert_binding(id.clone()));
+        }
+    }
+
+    fn assignment(&self) -> Option<ControlId> {
+        let target = self.assign_to.as_ref()?;
+        Some(self.scripted_target.as_ref().and_then(|cell| cell.get()).unwrap_or(target).clone())
+    }
+}
+
 impl Default for BrowserView {
     fn default() -> Self {
-        Self { tab: BrowserTab::Plugins, search: String::new(), categories_open: true, category: None, favorites_only: false, large_rows: true, hint: true, group_open: true, inactive_open: true, scroll: 0.0, selected: None, assign_to: None, presets_open: Vec::new(), presets_scroll: 0.0, preset_target: None, preset_selected: None, notice: None }
+        Self { tab: BrowserTab::Plugins, search: String::new(), categories_open: true, category: None, favorites_only: false, large_rows: true, hint: true, group_open: true, inactive_open: true, scroll: 0.0, selected: None, selection_key: None, assign_to: None, scripted_target: None, presets_open: Vec::new(), presets_scroll: 0.0, preset_target: None, preset_selected: None, notice: None }
     }
 }
 
@@ -469,6 +499,8 @@ pub fn is_view_control(c: &Control) -> bool {
             | C::BrowserInactiveReveal
             | C::BrowserScroll
             | C::BrowserItem(_)
+            | C::BoundBrowserItem(..)
+            | C::BoundBrowserActivate(..)
             | C::BrowserActivate(_)
             | C::BrowserPresetActivate(..)
             | C::SessionNavigate(_)
@@ -561,14 +593,19 @@ impl ViewState {
         self.compact = false;
         self.browser.tab = BrowserTab::Plugins;
         self.browser.notice = None;
+        self.browser.scripted_target = None;
         self.browser.assign_to = Some(ControlId { strip, control: Control::Insert(slot) });
     }
 
     /// Catalog entry `i` into `slot`: its `EffectName` write, or None when the slot refuses it
     /// (the Unison slot takes only Unison plug-ins), with the reason as the browser's notice.
-    fn assign_plugin(&mut self, slot: ControlId, i: u16, model: &dyn MixerModel) -> Option<Effect> {
-        let p = model.plugin_catalog().into_iter().nth(i as usize)?;
-        if let Control::Insert(k) = slot.control {
+    fn assign_plugin(&mut self, slot: ControlId, i: u16, key: Option<&Arc<str>>, model: &dyn MixerModel) -> Option<Effect> {
+        let Some(p) = model.plugin_catalog().into_iter().nth(i as usize)
+            .filter(|p| p.browser_key.as_ref() == key && (key.is_none() || !p.hidden)) else {
+            self.browser.stale_row();
+            return None;
+        };
+        if let Control::Insert(k) | Control::BoundInsert(k, _) = slot.control {
             self.browser.notice = p.refusal(k);
         }
         self.browser.notice.is_none().then_some(Effect::SetText(slot, p.name))
@@ -625,6 +662,7 @@ impl ViewState {
                     let (strip, slot) = v.rsplit_once(':').ok_or_else(|| format!("view: assign={v}: expected STRIP:SLOT"))?;
                     let slot = if slot.eq_ignore_ascii_case("u") { 255 } else { slot.parse().map_err(|_| format!("view: assign={v}: bad slot"))? };
                     self.begin_assign(strip.into(), slot);
+                    self.browser.scripted_target = Some(Default::default());
                 }
                 _ => return Err(format!("view: unknown item {k:?}")),
             }
@@ -785,15 +823,15 @@ impl ViewState {
         if from_menu {
             self.popover = None;
         }
-        if let C::Insert(k) = id.control {
+        if let C::Insert(k) | C::BoundInsert(k, _) = id.control {
             if insert_menu {
                 return vec![Effect::Model(action)]; // "Open" from the context menu
             }
             if let Some(sel) = self.browser.selected {
                 // A refused plug-in stays selected (the browser says why).
-                let e = self.assign_plugin(id, sel, model);
+                let e = self.assign_plugin(id, sel, self.browser.selection_key.clone().as_ref(), model);
                 if e.is_some() {
-                    self.browser.selected = None;
+                    self.browser.clear_selection();
                 }
                 return e.into_iter().collect();
             }
@@ -802,6 +840,7 @@ impl ViewState {
             let empty = crate::dnd::slot_state(model, &id.strip, k) == crate::model::InsertState::Empty;
             if self.modifier.is_none() && empty {
                 self.begin_assign(id.strip.clone(), k);
+                self.browser.assign_to = Some(id);
                 return Vec::new();
             }
             let to = |control| ControlId { strip: id.strip.clone(), control };
@@ -810,11 +849,15 @@ impl ViewState {
             }
             return vec![Effect::Model(match self.modifier {
                 Some(Modifier::Power) => Action::Tap(to(C::InsertPower(k))),
-                Some(Modifier::Remove) => Action::Tap(to(C::InsertRemove(k))),
+                Some(Modifier::Remove) => Action::Tap(to(match &id.control {
+                    C::BoundInsert(_, key) => C::BoundInsertRemove(k, key.clone()),
+                    _ => C::InsertRemove(k),
+                })),
                 Some(Modifier::Copy) => Action::Tap(to(C::InsertCopy(k))),
                 // SET DEFAULT leaves plug-in inserts alone (manual §4.7); Rack_Inserts consumes
                 // the click under any modifier (`buttonClicked` 0x145c510 acts in mode 0 only).
                 Some(Modifier::SetDefault) => return Vec::new(),
+                _ if matches!(id.control, C::BoundInsert(..)) => Action::Tap(to(C::Insert(k))),
                 _ => action,
             })];
         }
@@ -961,28 +1004,34 @@ impl ViewState {
             }
             C::BrowserGroupReveal => self.browser.group_open ^= true,
             C::BrowserInactiveReveal => self.browser.inactive_open ^= true,
-            C::BrowserItem(i) => match self.browser.assign_to.clone() {
+            C::BrowserItem(i) | C::BoundBrowserItem(i, _) => match self.browser.assignment() {
                 // A refused plug-in keeps assign mode armed.
                 Some(slot) => {
-                    if let Some(e) = self.assign_plugin(slot, i, model) {
+                    if let Some(e) = self.assign_plugin(slot, i, id.control.browser_key(), model) {
                         out.push(e);
                         self.browser.assign_to = None;
-                        self.browser.selected = None;
+                        self.browser.clear_selection();
                     }
                 }
-                None => self.browser.selected = if self.browser.selected == Some(i) { None } else { Some(i) },
+                None => {
+                    let key = id.control.browser_key().cloned();
+                    let deselect = self.browser.selected == Some(i) && self.browser.selection_key == key;
+                    self.browser.selected = (!deselect).then_some(i);
+                    self.browser.selection_key = if deselect { None } else { key };
+                    self.browser.notice = None;
+                }
             },
-            C::BrowserActivate(i) => {
-                let target = self.browser.assign_to.clone().or_else(|| {
+            C::BrowserActivate(i) | C::BoundBrowserActivate(i, _) => {
+                let target = self.browser.assignment().or_else(|| {
                     let strip = self.selected_channel.as_ref()?;
                     let s = find_strip(model, strip)?;
                     let k = model.inserts(&s).iter().position(|slot| matches!(slot, crate::model::InsertState::Empty))?;
-                    Some(ControlId { strip: strip.clone(), control: C::Insert(k as u8) })
+                    Some(model.insert_binding(ControlId { strip: strip.clone(), control: C::Insert(k as u8) }))
                 });
-                if let Some(e) = target.and_then(|t| self.assign_plugin(t, i, model)) {
+                if let Some(e) = target.and_then(|t| self.assign_plugin(t, i, id.control.browser_key(), model)) {
                     out.push(e);
                     self.browser.assign_to = None;
-                    self.browser.selected = None;
+                    self.browser.clear_selection();
                 }
             }
             C::BrowserPresetActivate(top, child) => {
@@ -1297,6 +1346,10 @@ impl ViewState {
             self.sheet = None;
         } else if self.browser.assign_to.is_some() {
             self.browser.assign_to = None;
+            self.browser.notice = None;
+        } else if self.browser.selected.is_some() || self.browser.notice.is_some() {
+            self.browser.clear_selection();
+            self.browser.notice = None;
         } else {
             self.modifier = None;
         }

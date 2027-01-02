@@ -12,17 +12,29 @@
 //! | preamp menu Unison Copy / Paste Settings | `post /PluginBarCopySettings` / `/PluginBarPasteSettings {"effectPath": <unison>}`; Paste enabled by the effect's `CanPastePluginBarSettings` |
 //! | drag a loaded insert onto a slot | `post /MoveInsert {"copy": <bool>, "srcPath", "dstPath"}` (`CMxMoveInsertAction`, undoable) |
 //!
+//! On an engine advertising NativeChainId, physical input Add and Remove instead
+//! use Store's guarded request and input readback. Explicit replacement remains separate.
+//!
 //! Console never sends `ShuffleInserts`, `MoveChannel`, `CopyChannel` or `PasteChannel` from its
 //! mixer (Rack.dll has no Console caller for them).
 
+use std::time::Instant;
+
 use rack::input::{Control, ControlId};
-use ua_engine::{InsertPaths, Json};
+use rack::model::{PluginBadge, PluginEntry};
+use ua_engine::{InsertPaths, Json, Value};
 
 use crate::{EngineMixer, UNISON_SLOT};
 
 fn native_input_root(slot: &str) -> Option<&str> {
     let (input, _) = slot.rsplit_once("/effects/")?;
     Some(input.strip_suffix("/preamps/0").unwrap_or(input))
+}
+
+pub(crate) struct InsertGrant {
+    pub key: String,
+    chain: String,
+    load: Option<String>,
 }
 
 impl EngineMixer {
@@ -36,11 +48,111 @@ impl EngineMixer {
             .and_then(|p| self.bool_at(&format!("/plugins/{p}/Unison")))
     }
 
-    /// Browser assign / drop: `EffectName` ← `name`, unbracketed like Console.
-    pub(crate) fn assign_insert(&mut self, slot: &InsertPaths, name: &str) {
-        self.native_load_notice = self.native_assignment_refusal(slot, name);
-        if self.native_load_notice.is_none() {
-            self.store.clear_error();
+    // NativeChainId is the optional guarded-edit extension. An empty, malformed or
+    // missing grant on one input must not downgrade that host to a legacy SET.
+    pub(crate) fn guarded_insert(&self, slot: &InsertPaths) -> bool {
+        let Some((strip, _)) = slot.base.rsplit_once("/effects/") else { return false };
+        self.input(strip).is_some_and(|s| s.device == 0) && self.has_insert_guards()
+    }
+
+    pub(crate) fn has_insert_guards(&self) -> bool {
+        self.store.topology_for_device(0).is_some_and(|device| device.all_inputs.iter()
+            .any(|input| self.store.tree().has_property(&format!("/devices/0/inputs/{}/NativeChainId", input.index))))
+    }
+
+    pub(crate) fn insert_grant(&self, slot: &InsertPaths) -> Result<InsertGrant, &'static str> {
+        let store = &self.store;
+        if store.insert_change_pending(slot) {
+            return Err("An insert change is pending on this input.");
+        }
+        let unavailable = "Insert is read-only or unverified. Check the input and hosting status.";
+        let (strip, _) = slot.base.rsplit_once("/effects/").ok_or(unavailable)?;
+        let input = self.input(strip).ok_or(unavailable)?;
+        let chain = store.native_chain_id(slot).ok_or(unavailable)?;
+        let policy = input.record_pre_effects();
+        let Some(Value::Bool(mon)) = store.value(&policy) else {
+            return Err("Input recording policy is unverified.");
+        };
+        let name = self.str_at(&slot.effect_name()).ok_or(unavailable)?;
+        let load = if name.is_empty() { None } else { Some(self.str_at(&slot.load_id()).ok_or(unavailable)?) };
+        if !input.enabled_by_user || slot.index >= 4
+            || store.value(&input.stereo()) != Some(&Value::Bool(input.right_index.is_some()))
+            || (input.right_index.is_some() && input.index % 2 != 0)
+            || !store.can_change_insert(slot, chain, load)
+        {
+            return Err(unavailable);
+        }
+        // This is an equality token only. Resolve the actual chain and owned load
+        // again after draining pushes, including same-name, same-instance swaps.
+        let revision = ["/NativePluginHosting", "/devices/0/DeviceOnline", &input.active(),
+            &input.stereo(), &policy, &slot.status(), &slot.effect_name(), &slot.load_id(),
+            &slot.effect_instance(), &format!("{strip}/NativeChainId")]
+            .into_iter().map(|p| store.path_revision(p)).max().unwrap_or(0);
+        let key = format!("{} {} {} {revision} {mon} {chain} {load:?} {name:?} {:?}",
+            slot.base, store.connection().ok_or(unavailable)?.generation(), store.tree_revision(),
+            store.value(&slot.effect_instance()));
+        Ok(InsertGrant { key, chain: chain.into(), load: load.map(str::to_owned) })
+    }
+
+    pub(crate) fn refuse_insert(&mut self, message: impl Into<String>) {
+        self.native_load_notice = Some((message.into(), Instant::now()));
+    }
+
+    pub(crate) fn poll_artwork_inserts(&mut self) {
+        self.pending_inserts.retain(|slot| {
+            if self.store.insert_change_pending(slot) { return true; }
+            if let Some(error) = self.store.insert_change_error(slot) {
+                self.native_load_notice = Some((error.into(), Instant::now()));
+            }
+            false
+        });
+    }
+
+    /// Menu and modifier removals and browser assignments share the same target check.
+    pub(crate) fn assign_insert(&mut self, id: &ControlId, name: &str) {
+        let (k, key) = match &id.control {
+            Control::BoundInsert(k, key) | Control::BoundInsertRemove(k, key) => (*k, Some(key.as_ref())),
+            Control::Insert(k) | Control::InsertRemove(k) => (*k, None),
+            _ => return,
+        };
+        if key.is_some() { self.pump(); }
+        let stale = "Insert changed. Select the slot again.";
+        let target = ControlId { strip: id.strip.clone(), control: Control::Insert(k) };
+        let Some(slot) = self.insert_slot(&target) else {
+            if key.is_some() { self.refuse_insert(stale); }
+            return;
+        };
+        let grant = if key.is_some() || self.guarded_insert(&slot) {
+            match self.insert_grant(&slot) {
+                Ok(grant) if key == Some(grant.key.as_str()) => Some(grant),
+                Ok(_) => return self.refuse_insert(stale),
+                Err(message) => return self.refuse_insert(message),
+            }
+        } else { None };
+        if let Some(reason) = self.native_assignment_refusal(&slot, name) {
+            return self.refuse_insert(reason);
+        }
+        self.native_load_notice = None;
+        self.store.clear_error();
+        if let Some(grant) = grant {
+            if name.is_empty() && !matches!(id.control, Control::BoundInsertRemove(..)) {
+                return self.refuse_insert("Choose Remove to clear this insert.");
+            }
+            // Replace also names the exact previous load. A refused operation
+            // cannot fall through to the legacy, optimistic assignment below.
+            if self.store.change_insert(&slot, &grant.chain, grant.load.as_deref(), name) {
+                self.pending_inserts.push(slot);
+            } else {
+                let reason = self.store.insert_change_error(&slot).unwrap_or(stale).to_owned();
+                self.refuse_insert(reason);
+            }
+            return;
+        }
+        if name.is_empty() && matches!(id.control, Control::InsertRemove(_)) {
+            if self.str_at(&slot.effect_name()).is_some_and(|s| !s.is_empty()) {
+                self.store.commit(&slot.effect_name(), String::new());
+            }
+        } else {
             self.store.set_now(&slot.effect_name(), name.to_owned());
         }
     }
@@ -57,6 +169,19 @@ impl EngineMixer {
         }
         if name.is_empty() || self.bool_at("/NativePluginHosting") != Some(true) {
             return None;
+        }
+        if self.guarded_insert(slot) {
+            let mut plugins = self.indexed_catalog().filter(|(_, entry)| entry.name == name);
+            let Some((p, entry)) = plugins.next() else { return Some("Unknown plug-in".into()) };
+            if name.trim().is_empty() || name.contains(char::is_control) || plugins.next().is_some() {
+                return Some("Ambiguous name".into());
+            }
+            if entry.hidden {
+                return Some("Plug-in is no longer available in the browser.".into());
+            }
+            let stereo = native_input_root(&slot.base).and_then(|path| self.catalog_flag(&format!("{path}/Stereo")));
+            return self.title_refusal(&format!("/plugins/{p}"), &entry, &slot.base, stereo)
+                .map(str::to_owned).or_else(|| self.guarded_capacity_refusal(slot));
         }
         let plugin = self.store.tree().indices("/plugins").into_iter()
             .find(|p| self.str_at(&format!("/plugins/{p}/Name")) == Some(name));
@@ -103,9 +228,74 @@ impl EngineMixer {
         self.native_capacity_refusal(slot, self.store.value(&format!("{base}/NativeSampleRate")))
     }
 
+    pub(crate) fn title_revision(&self, base: &str) -> u64 {
+        ["Name", "NativeLoadSupported", "NativeLoadSlots", "NativeMonoSlots",
+            "NativeStereoSlots", "NativeSampleRate", "Authorized", "Demoing"]
+            .into_iter().map(|field| self.store.path_revision(&format!("{base}/{field}"))).max().unwrap_or(0)
+    }
+
+    // The title map and host limits are global. surface_value deliberately
+    // accepts only paths under the selected device, so keep its scope intact
+    // and read these fields strictly after surface_inserts resolved the target.
+    fn catalog_flag(&self, path: &str) -> Option<bool> {
+        let Value::Bool(v) = self.store.value(path)? else { return None };
+        Some(*v)
+    }
+
+    fn catalog_quantity(&self, path: &str) -> Option<f64> {
+        let Value::Number(v) = self.store.value(path)? else { return None };
+        (v.is_finite() && *v > 0. && v.fract() == 0.).then_some(*v)
+    }
+
+    pub(crate) fn title_refusal(&self, base: &str, entry: &PluginEntry, slot: &str, stereo: Option<bool>) -> Option<&'static str> {
+        let flag = |k| self.catalog_flag(&format!("{base}/{k}"));
+        match flag("NativeLoadSupported") {
+            Some(false) => return Some("No native loader"),
+            None => return Some("Loader unknown"),
+            _ => {}
+        }
+        let (field, reason) = match stereo {
+            Some(true) if self.catalog_flag("/NativeMonoOnly") == Some(true) => return Some("Mono host only"),
+            Some(true) => ("NativeStereoSlots", "No stereo map here"),
+            Some(false) => ("NativeMonoSlots", "No mono map here"),
+            None => return Some("Layout unknown"),
+        };
+        let Some(paths) = self.str_at(&format!("{base}/{field}")) else { return Some("Map unknown") };
+        if !paths.split(',').any(|p| p == slot) { return Some(reason); }
+        if self.str_at(&format!("{base}/NativeLoadSlots"))
+            .is_some_and(|paths| !paths.split(',').any(|p| p == slot)) {
+            return Some("No loader map here");
+        }
+        match (self.catalog_quantity(&format!("{base}/NativeSampleRate")), self.catalog_quantity("/SampleRate")) {
+            (Some(rate), Some(actual)) => {
+                if rate != actual { return Some("Rate mismatch"); }
+            }
+            _ => return Some("Rate unknown"),
+        }
+        if flag("Authorized") != Some(true) && flag("Demoing") != Some(true) {
+            return Some(match (flag("Authorized"), entry.badge) {
+                (Some(false), Some(PluginBadge::Activate)) => "Activation needed",
+                (Some(false), Some(PluginBadge::Disabled)) => "Disabled",
+                (Some(false), Some(PluginBadge::Demo)) => "Demo inactive",
+                (Some(false), _) if self.str_at(&format!("{base}/Status")) != Some("") => "Not authorised",
+                _ => "Licence unknown",
+            });
+        }
+        None
+    }
+
+    /// Both layouts require confirmed capacity before loading. Removal remains independent.
+    pub(crate) fn guarded_capacity_refusal(&self, slot: &InsertPaths) -> Option<String> {
+        if self.catalog_quantity("/NativeMaxInstances").is_none() || self.catalog_quantity("/NativeMaxInserts").is_none_or(|n| n > 4.)
+            || self.catalog_flag("/NativeChainSupported").is_none() {
+            return Some("Capacity unknown".into());
+        }
+        self.native_capacity_refusal(slot, None)
+    }
+
     // Capacity depends on the chain, not the title. The panel checks each
     // advertised rate separately and scans the occupied paths once per menu.
-    pub(crate) fn native_capacity_refusal(&self, slot: &InsertPaths, required: Option<&ua_engine::Value>) -> Option<String> {
+    fn native_capacity_refusal(&self, slot: &InsertPaths, required: Option<&Value>) -> Option<String> {
         let input = native_input_root(&slot.base);
         let chain_limit = self.store.value("/NativeMaxInserts").and_then(|v| v.as_i64())
             .filter(|n| (1..=4).contains(n));

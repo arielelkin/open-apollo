@@ -567,6 +567,7 @@ pub enum MenuCmd {
     Rename,
     /// [view] Insert "Assign..." → the plug-in browser assigns to this slot (255 = Unison).
     Assign(u8),
+    AssignBound(u8, Arc<str>),
     /// [view] Insert / strip "Presets..." and label "Channel Presets..." → the browser's
     /// PRESETS tab, targeted at the strip (Channel Strip presets) or the insert (its plug-in's).
     Presets(crate::presets::PresetScope),
@@ -615,7 +616,7 @@ impl MenuCmd {
     /// Consumed by `ViewState` (never reaches the model).
     pub fn is_view(&self) -> bool {
         match self {
-            MenuCmd::Row { .. } | MenuCmd::OpenSub { .. } | MenuCmd::BarTitle(_) | MenuCmd::Rename | MenuCmd::Assign(_) | MenuCmd::Presets(_) | MenuCmd::AssignCancel | MenuCmd::Noop => true,
+            MenuCmd::Row { .. } | MenuCmd::OpenSub { .. } | MenuCmd::BarTitle(_) | MenuCmd::Rename | MenuCmd::Assign(_) | MenuCmd::AssignBound(..) | MenuCmd::Presets(_) | MenuCmd::AssignCancel | MenuCmd::Noop => true,
             // Rename edits the row; Overwrite / Clear ask first (their OK sends the command).
             MenuCmd::Scene(SceneOp::Rename | SceneOp::Overwrite | SceneOp::Clear, _) => true,
             MenuCmd::App(c) => c.scope() != CommandScope::Model,
@@ -665,6 +666,8 @@ pub enum MenuTarget {
     /// Insert slot context menu (`Rack_Inserts` 0x18143be10 + slot section 0x18143c320); 255 =
     /// Unison.
     Insert { strip: Arc<str>, slot: u8 },
+    /// Retain the hit that opened the menu across repaints and host pushes.
+    BoundInsert { strip: Arc<str>, slot: u8, key: Arc<str> },
     /// Strip label (`Rack_ChannelStripLabel::SetupUAD2ButtonPopup` 0x181408e30).
     StripLabel { strip: Arc<str> },
     /// Solo button (0x181494a40): Clear Solos / Solo Safe.
@@ -676,6 +679,7 @@ pub enum MenuTarget {
     Preamp { strip: Arc<str> },
     /// Plug-in browser row (`Rack_PluginAssignBrowser::ShowTreeViewItemPopupMenu` 0x1812d6da0).
     BrowserItem(u16),
+    BoundBrowserItem(u16, Arc<str>),
     /// Input fader or pan: COPY MIX TO the strip's sends (captures fader-in, pan-in, pan-stereo).
     CopyMix { strip: Arc<str> },
     /// The MIC / LINE button: SOURCE (capture preamp-mic; the same menu as a left click).
@@ -938,11 +942,32 @@ pub fn build_menu(model: &dyn MixerModel, view: &ViewState, target: &MenuTarget,
     match target {
         MenuTarget::Bar(i) => (menu_bar(model, view, mac).into_iter().nth(*i as usize).map(|b| b.menu).unwrap_or_default(), MenuLook::Base),
         MenuTarget::Insert { strip, slot } => (insert_menu(model, strip, *slot), MenuLook::Context),
+        MenuTarget::BoundInsert { strip, slot, key } => {
+            let current = model.insert_binding(sid(strip, Control::Insert(*slot)));
+            if current.control == Control::BoundInsert(*slot, key.clone()) {
+                (insert_menu(model, strip, *slot), MenuLook::Context)
+            } else {
+                // Keep the dismiss catcher so an old click cannot hit the mixer underneath.
+                let mut stale = PopupMenu::new();
+                stale.header("INSERT CHANGED · REOPEN MENU");
+                (stale, MenuLook::Context)
+            }
+        }
         MenuTarget::StripLabel { strip } => (label_menu(model, strip), MenuLook::Context),
         MenuTarget::Solo { strip } => (solo_menu(model, strip), MenuLook::Context),
         MenuTarget::Meter { strip } => (meter_menu(model, strip), MenuLook::Context),
         MenuTarget::Preamp { strip } => (preamp_menu(model, strip), MenuLook::Context),
         MenuTarget::BrowserItem(i) => (browser_item_menu(model, *i), MenuLook::Context),
+        MenuTarget::BoundBrowserItem(i, key) => {
+            let menu = if model.plugin_catalog().get(*i as usize).is_some_and(|p| !p.hidden && p.browser_key.as_ref() == Some(key)) {
+                browser_item_menu(model, *i)
+            } else {
+                let mut stale = PopupMenu::new();
+                stale.header("PLUG-IN LIST CHANGED · REOPEN MENU");
+                stale
+            };
+            (menu, MenuLook::Context)
+        }
         MenuTarget::CopyMix { strip } => (copy_mix_menu(model, strip), MenuLook::Context),
         MenuTarget::InputSource { strip } => (input_source_menu(model, strip), MenuLook::Context),
         MenuTarget::MonitorMeter => (monitor_meter_menu(), MenuLook::Context),
@@ -960,6 +985,14 @@ fn insert_state(model: &dyn MixerModel, s: &StripInfo, slot: u8) -> InsertState 
     if slot == 255 { model.unison(s) } else { model.inserts(s).get(slot as usize).cloned().unwrap_or(InsertState::Empty) }
 }
 
+fn assign_target(model: &dyn MixerModel, strip: &Arc<str>, slot: u8) -> ControlId {
+    let cmd = match model.insert_binding(sid(strip, Control::Insert(slot))).control {
+        Control::BoundInsert(k, key) => MenuCmd::AssignBound(k, key),
+        _ => MenuCmd::Assign(slot),
+    };
+    mid(strip, cmd)
+}
+
 /// Insert slot menu: the slot section (`Rack_Inserts` 0x18143c320), then the strip's inserts
 /// section under the channel name (0x18143be10, Apollo page 8: Presets..., Remove All,
 /// Disable All, Enable All).
@@ -974,7 +1007,7 @@ pub fn insert_menu(model: &dyn MixerModel, strip: &Arc<str>, slot: u8) -> PopupM
         InsertState::Empty => {
             // The Unison slot reads "INSERT 1" too (capture unison).
             m.header(format!("INSERT {} (EMPTY)", if slot == 255 { 1 } else { slot as u16 + 1 }));
-            m.push(PopupItem::new("Assign...", mid(strip, MenuCmd::Assign(slot))));
+            m.push(PopupItem::new("Assign...", assign_target(model, strip, slot)));
             match &st.clipboard {
                 Some(name) if can_paste(name) => m.push(PopupItem::new(paste_label(name), mid(strip, MenuCmd::InsertPaste(slot)))),
                 _ => m.push(PopupItem::new("Paste", mid(strip, MenuCmd::InsertPaste(slot))).enabled(false)),
@@ -988,9 +1021,13 @@ pub fn insert_menu(model: &dyn MixerModel, strip: &Arc<str>, slot: u8) -> PopupM
                 Some(c) if can_paste(c) => m.push(PopupItem::new(paste_label(c), mid(strip, MenuCmd::InsertPaste(slot)))),
                 _ => m.push(PopupItem::new("Paste", mid(strip, MenuCmd::InsertPaste(slot))).enabled(false)),
             };
-            m.push(PopupItem::new("Assign...", mid(strip, MenuCmd::Assign(slot))));
+            m.push(PopupItem::new("Assign...", assign_target(model, strip, slot)));
             m.push(PopupItem::new("Presets...", mid(strip, MenuCmd::Presets(crate::presets::PresetScope::Insert(slot)))));
-            m.push(PopupItem::new("Remove", sid(strip, Control::InsertRemove(slot))));
+            let remove = match model.insert_binding(sid(strip, Control::Insert(slot))).control {
+                Control::BoundInsert(k, key) => Control::BoundInsertRemove(k, key),
+                _ => Control::InsertRemove(slot),
+            };
+            m.push(PopupItem::new("Remove", sid(strip, remove)));
             m.push(PopupItem::new(if power { "Disable" } else { "Enable" }, sid(strip, Control::InsertPower(slot))));
         }
     }
@@ -1031,7 +1068,7 @@ pub fn plugin_insert_menu(model: &dyn MixerModel, strip: &Arc<str>, slot: u8) ->
         }
     }
     m.header("OPTIONS");
-    m.push(PopupItem::new("Assign...", mid(strip, MenuCmd::Assign(slot))));
+    m.push(PopupItem::new("Assign...", assign_target(model, strip, slot)));
     m.finish()
 }
 
@@ -1334,7 +1371,8 @@ pub fn browser_item_menu(model: &dyn MixerModel, index: u16) -> PopupMenu {
     let cat = model.plugin_catalog();
     let Some(p) = cat.get(index as usize) else { return m };
     m.header(p.display_name().to_string());
-    m.push(PopupItem::new("Assign", ControlId { strip: "browser".into(), control: Control::BrowserActivate(index) }));
+    let control = p.browser_key.as_ref().map_or(Control::BrowserActivate(index), |k| Control::BoundBrowserActivate(index, k.clone()));
+    m.push(PopupItem::new("Assign", ControlId { strip: "browser".into(), control }));
     m.finish()
 }
 
@@ -1731,6 +1769,10 @@ impl ViewState {
                 self.popover = Some(PopoverState { kind: Popover::Rename { strip: id.strip.clone() }, anchor: ControlId { strip: id.strip.clone(), control: Control::Name } });
             }
             MenuCmd::Assign(slot) => self.begin_assign(id.strip.clone(), *slot),
+            MenuCmd::AssignBound(k, key) => {
+                self.begin_assign(id.strip.clone(), *k);
+                self.browser.assign_to = Some(sid(&id.strip, Control::BoundInsert(*k, key.clone())));
+            }
             MenuCmd::Presets(scope) => self.begin_preset_assign(id.strip.clone(), *scope),
             MenuCmd::AssignCancel => {
                 self.browser.assign_to = None;
@@ -1892,7 +1934,7 @@ impl ViewState {
             }
             ["browser", n] => {
                 let i: u16 = n.parse().map_err(|_| format!("--menu {spec}: bad row"))?;
-                rect(None, &|c| *c == Control::BrowserItem(i))?.center()
+                rect(None, &|c| matches!(c, Control::BrowserItem(n) | Control::BoundBrowserItem(n, _) if *n == i))?.center()
             }
             ["scene", n] => {
                 let i: u16 = n.parse().map_err(|_| format!("--menu {spec}: bad row"))?;
@@ -1914,7 +1956,7 @@ impl ViewState {
                 match (*kind, rest) {
                     ("insert", [slot]) => {
                         let slot: u8 = if slot.eq_ignore_ascii_case("unison") { 255 } else { slot.parse().map_err(|_| format!("--menu {spec}: bad slot"))? };
-                        rect(s, &|c| *c == Control::Insert(slot))?.center()
+                        rect(s, &|c| matches!(c, Control::Insert(k) | Control::BoundInsert(k, _) if *k == slot))?.center()
                     }
                     ("label", []) => rect(s, &|c| *c == Control::Name)?.center(),
                     ("solo", []) => rect(s, &|c| *c == Control::Solo)?.center(),
@@ -1962,6 +2004,9 @@ pub fn context_menu_at(hits: &[Hit], x: f32, y: f32) -> Option<MenuState> {
         let strip = hit.id.strip.clone();
         let state = match &hit.id.control {
             Control::Insert(slot) => Some(MenuState::under(MenuTarget::Insert { strip, slot: *slot }, hit.rect)),
+            Control::BoundInsert(slot, key) => Some(MenuState::under(
+                MenuTarget::BoundInsert { strip, slot: *slot, key: key.clone() }, hit.rect,
+            )),
             Control::Name if channel(&strip) => Some(MenuState::under(MenuTarget::StripLabel { strip }, hit.rect)),
             Control::Solo => Some(MenuState::under(MenuTarget::Solo { strip }, hit.rect)),
             Control::Preamp(k) if &**k == "input_source" => Some(MenuState::under(MenuTarget::InputSource { strip }, hit.rect)),
@@ -1977,6 +2022,7 @@ pub fn context_menu_at(hits: &[Hit], x: f32, y: f32) -> Option<MenuState> {
                 Some(MenuState::under(MenuTarget::SessionRow(*i), Rect::new(hit.rect.x + dx, hit.rect.y, hit.rect.w - dx, hit.rect.h)))
             }
             Control::BrowserItem(i) => Some(MenuState::pointer(MenuTarget::BrowserItem(*i), x, y)),
+            Control::BoundBrowserItem(i, key) => Some(MenuState::pointer(MenuTarget::BoundBrowserItem(*i, key.clone()), x, y)),
             _ => None,
         };
         if state.is_some() {

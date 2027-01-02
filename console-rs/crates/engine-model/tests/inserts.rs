@@ -629,3 +629,281 @@ fn a_loading_insert_is_not_drawn_bypassed() {
     m.store_mut().apply([(format!("{slot}/Status"), Value::String(String::new()))]);
     assert!(matches!(m.inserts(&strip)[0], InsertState::Loaded { power: false, .. }));
 }
+
+mod guarded_artwork {
+    use super::*;
+    use ua_engine::{ConnectionState, Tree};
+
+    const INPUT: &str = "/devices/0/inputs/0";
+    const EMPTY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const LOADED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const LOAD: &str = "cccccccccccccccccccccccccccccccc";
+    const TITLE: &str = "Test EQ";
+
+    fn hosted(chain: &str, load: &str) -> Tree {
+        let mut t = Tree::new();
+        t.set_value("/NativePluginHosting", true.into());
+        t.set_value("/NativeReplacementSupported", true.into());
+        t.set_value("/NativeMaxInstances", 1.into());
+        t.set_value("/NativeChainSupported", true.into());
+        t.set_value("/NativeMaxInserts", 4.into());
+        t.set_value("/SampleRate", 48000.into());
+        t.set_value("/devices/0/DeviceOnline", true.into());
+        t.insert_node(&serde_json::json!({
+            "properties": {
+                "Active": {"type":"bool","value":true},
+                "Stereo": {"type":"bool","value":false},
+                "IOType": {"type":"string","value":"Line"},
+                "RecordPreEffects": {"type":"bool","value":true},
+                "NativeChainId": {"type":"string","value":chain,"readonly":true}
+            },
+            "children":{"effects":{"children":{"0":{"properties":{
+                "EffectName":{"type":"string","value":if load.is_empty() {""} else {TITLE}},
+                "Status":{"type":"string","value":""},
+                "Power":{"type":"bool","value":false},
+                "EffectInstance":{"type":"pointer","value":if load.is_empty() {0} else {99}},
+                "PluginLoadId":{"type":"string","value":load,"readonly":true}
+            }}}}}
+        }), INPUT);
+        for (i, title) in [TITLE, "Other EQ"].into_iter().enumerate() {
+            let base = format!("/plugins/{i}");
+            t.set_value(&format!("{base}/Name"), title.into());
+            t.set_value(&format!("{base}/Authorized"), true.into());
+            t.set_value(&format!("{base}/NativeLoadSupported"), true.into());
+            for field in ["NativeLoadSlots", "NativeMonoSlots", "NativeStereoSlots"] {
+                t.set_value(&format!("{base}/{field}"), SLOT0.into());
+            }
+            t.set_value(&format!("{base}/NativeSampleRate"), 48000.into());
+        }
+        t
+    }
+
+    fn start(t: Tree) -> (MockEngine, EngineMixer) {
+        let server = MockEngine::start(t, MockOptions::default()).unwrap();
+        let mut m = live(&server);
+        pump_until(&mut m, "ready", |m| m.store().connection().unwrap().status() == ConnectionState::Ready);
+        (server, m)
+    }
+
+    fn browser_row(m: &EngineMixer, i: u16) -> ControlId {
+        id("browser", m.plugin_catalog()[i as usize].browser_control(i))
+    }
+
+    fn row(m: &EngineMixer, label: &str) -> ControlId {
+        let menu = insert_menu(m, &in0(m).id, 0);
+        menu.find(label).unwrap().id.clone().unwrap()
+    }
+
+    #[test]
+    fn browser_add_and_bypassed_menu_remove_wait_for_readback() {
+        let (server, mut m) = start(hosted(EMPTY, ""));
+        let hit = m.insert_binding(id(INPUT, Control::Insert(0)));
+        let slot = m.insert_slot(&hit).unwrap();
+        let mut v = ViewState::default();
+        v.dispatch(Action::Tap(hit), &mut m);
+        v.dispatch(Action::Tap(browser_row(&m, 0)), &mut m);
+        assert!(m.store().insert_change_pending(&slot), "{:?}", m.plugin_notice());
+        assert_eq!(m.inserts(&in0(&m))[0], InsertState::Empty);
+        writes_after(&server, 1);
+        server.set_node(INPUT, &hosted(LOADED, LOAD).node_json(INPUT));
+        pump_until(&mut m, "authoritative Add", |m| !m.store().insert_change_pending(&slot));
+        assert_eq!(m.plugin_notice(), None);
+        v.dispatch(Action::Tap(row(&m, "Remove")), &mut m);
+        assert!(m.store().insert_change_pending(&slot));
+        assert!(matches!(m.inserts(&in0(&m))[0], InsertState::Loaded { power: false, .. }));
+        writes_after(&server, 2);
+        server.set_node(INPUT, &hosted(EMPTY, "").node_json(INPUT));
+        pump_until(&mut m, "authoritative Remove", |m| !m.store().insert_change_pending(&slot));
+        assert_eq!(m.plugin_notice(), None);
+        let writes = server.raw_write_commands();
+        assert_eq!(writes.len(), 2);
+        for (request, chain, name) in [(&writes[0], EMPTY, TITLE), (&writes[1], LOADED, "")] {
+            assert!(request.starts_with(&format!("set {SLOT0}/EffectName/value?if_chain={chain}&func_id=")));
+            assert!(request.ends_with(&format!(" {}", serde_json::json!(name))));
+        }
+    }
+
+    #[test]
+    fn stale_menu_browser_and_drag_never_become_a_replacement() {
+        let (server, mut m) = start(hosted(EMPTY, ""));
+        let mut v = ViewState::default();
+        v.dispatch(Action::Tap(row(&m, "Assign...")), &mut m);
+        let hit = m.insert_binding(id(INPUT, Control::Insert(0)));
+        let slot = m.insert_slot(&hit).unwrap();
+        let drop = rack::dnd::drop_effects(&DragPayload::Plugin { name: TITLE.into() }, &hit, false, &m);
+        server.set_node(INPUT, &hosted(EMPTY, LOAD).node_json(INPUT));
+        server.push(&format!("{INPUT}/NativeChainId"), LOADED);
+        pump_until(&mut m, "another client's Add", |m| m.store().can_change_insert(&slot, LOADED, Some(LOAD)));
+        v.dispatch(Action::Tap(browser_row(&m, 1)), &mut m);
+        assert!(m.plugin_notice().unwrap().contains("changed"));
+        apply(drop, &mut m);
+        assert!(m.plugin_notice().unwrap().contains("changed"));
+        let remove = row(&m, "Remove");
+        server.push(&slot.load_id(), EMPTY);
+        pump_until(&mut m, "same title and instance, new load", |m| m.store().can_change_insert(&slot, LOADED, Some(EMPTY)));
+        v.dispatch(Action::Tap(remove), &mut m);
+        assert!(m.plugin_notice().unwrap().contains("changed"));
+        v.dispatch(Action::Tap(row(&m, "Remove All")), &mut m);
+        assert!(m.last_refusal().unwrap().0.contains("one at a time"));
+        assert!(!m.store().insert_change_pending(&slot));
+        // A newly armed replacement also binds the prior load. No optimistic title.
+        v.dispatch(Action::Tap(row(&m, "Assign...")), &mut m);
+        v.dispatch(Action::Tap(browser_row(&m, 1)), &mut m);
+        assert_eq!(writes_after(&server, 1), [
+            format!("set {SLOT0}/EffectName/value?if_chain={LOADED}&if_plugin={EMPTY} \"Other EQ\"")
+        ]);
+        assert!(server.raw_write_commands()[0].contains("&func_id="));
+        assert_eq!(m.store().value(&slot.effect_name()), Some(&ua_engine::Value::from(TITLE)));
+    }
+
+    #[test]
+    fn repaint_does_not_retarget_an_open_insert_menu() {
+        let (server, mut m) = start(hosted(LOADED, LOAD));
+        let target = m.insert_binding(id(INPUT, Control::Insert(0)));
+        let slot = m.insert_slot(&target).unwrap();
+        let hits = [Hit { rect: Rect::new(0., 0., 80., 48.), id: target, kind: HitKind::Tap }];
+        let mut v = ViewState::default();
+        assert!(v.context_click(&hits, 10., 10.));
+        let repaint = |m: &EngineMixer| rack::menu::build_menu(m, &v, &v.menu.as_ref().unwrap().target, false).0;
+        assert!(repaint(&m).find("Remove").is_some());
+        server.push(&slot.load_id(), EMPTY);
+        pump_until(&mut m, "reused title and instance", |m| m.store().can_change_insert(&slot, LOADED, Some(EMPTY)));
+        let stale = repaint(&m);
+        assert!(stale.items().is_empty());
+        assert!(matches!(&stale.entries[..], [PopupEntry::Header(s)] if s.contains("CHANGED")));
+        assert!(insert_menu(&m, &in0(&m).id, 0).find("Remove").is_some());
+        assert!(server.raw_write_commands().is_empty());
+    }
+
+    // A client-only edit can be overtaken by initial subscription pushes during dispatch.
+    fn publish(server: &MockEngine, m: &mut EngineMixer, path: &str, value: ua_engine::Value) {
+        server.push(path, value.clone());
+        pump_until(m, path, |m| m.store().value(path) == Some(&value));
+    }
+
+    #[test]
+    fn guarded_add_requires_confirmed_input_policy_status_and_capacity() {
+        let (server, mut m) = start(hosted(EMPTY, ""));
+        let hit = m.insert_binding(id(INPUT, Control::Insert(0)));
+        let slot = m.insert_slot(&hit).unwrap();
+        for (path, value) in [
+            ("/NativeMaxInstances", ua_engine::Value::Null),
+            ("/NativeMaxInserts", 1.5.into()),
+            ("/NativeMaxInserts", 5.into()),
+            ("/NativeChainSupported", 1.into()),
+        ] {
+            let old = m.store().value(path).unwrap().clone();
+            publish(&server, &mut m, path, value);
+            m.set_text(&hit, TITLE);
+            assert_eq!(m.plugin_notice(), Some("Capacity unknown"), "{path}");
+            assert!(!m.store().insert_change_pending(&slot));
+            publish(&server, &mut m, path, old);
+        }
+        let policy = format!("{INPUT}/RecordPreEffects");
+        publish(&server, &mut m, &policy, 1.into());
+        m.set_text(&hit, TITLE);
+        assert!(m.plugin_notice().unwrap().contains("policy"));
+        publish(&server, &mut m, &policy, true.into());
+        m.set_text(&hit, TITLE);
+        assert!(m.plugin_notice().unwrap().contains("changed"));
+        let refreshed = m.insert_binding(id(INPUT, Control::Insert(0)));
+        publish(&server, &mut m, &slot.status(), "Loading".into());
+        m.set_text(&refreshed, TITLE);
+        assert!(m.plugin_notice().unwrap().contains("unverified"));
+        assert!(!m.store().insert_change_pending(&slot));
+        assert!(server.raw_write_commands().is_empty());
+    }
+
+    #[test]
+    fn drag_motion_in_the_same_cell_keeps_the_first_grant() {
+        let (server, mut m) = start(hosted(EMPTY, ""));
+        let target = id(INPUT, Control::Insert(0));
+        let slot = m.insert_slot(&target).unwrap();
+        let hits = |m: &EngineMixer| [
+            Hit { rect: Rect::new(0., 0., 80., 48.), id: browser_row(m, 1), kind: HitKind::Tap },
+            Hit { rect: Rect::new(100., 0., 80., 48.), id: m.insert_binding(target.clone()), kind: HitKind::Tap },
+        ];
+        let mut v = ViewState::default();
+        assert!(v.drag_press(&hits(&m), 10., 10., &m));
+        assert!(v.drag_motion(&hits(&m), 110., 10., false, &m));
+        assert!(v.drag.as_ref().unwrap().target.is_some());
+        server.set_node(INPUT, &hosted(EMPTY, LOAD).node_json(INPUT));
+        server.push(&format!("{INPUT}/NativeChainId"), LOADED);
+        pump_until(&mut m, "another client's Add", |m| m.store().can_change_insert(&slot, LOADED, Some(LOAD)));
+        for x in [111., 112.] {
+            assert!(v.drag_motion(&hits(&m), x, 10., false, &m));
+            assert!(v.drag.as_ref().unwrap().forbidden.is_some());
+        }
+        apply(v.drag_release(&m).unwrap(), &mut m);
+        assert!(m.plugin_notice().unwrap().contains("changed"));
+        assert!(!m.store().insert_change_pending(&slot));
+        assert_eq!(m.store().value(&slot.effect_name()), Some(&TITLE.into()));
+        assert!(server.raw_write_commands().is_empty());
+    }
+
+    #[test]
+    fn browser_rejects_reused_catalogue_indices_and_hidden_titles() {
+        let (server, mut m) = start(hosted(EMPTY, ""));
+        let target = id(INPUT, Control::Insert(0));
+        let slot = m.insert_slot(&target).unwrap();
+        let mut v = ViewState::default();
+        let original = browser_row(&m, 0);
+        v.dispatch(Action::Tap(original.clone()), &mut m);
+        publish(&server, &mut m, "/plugins/0/Name", "Third EQ".into());
+        v.dispatch(Action::Tap(m.insert_binding(target.clone())), &mut m);
+        assert!(v.browser.notice.unwrap().contains("changed"));
+        assert!(!m.store().insert_change_pending(&slot));
+        let mut v = ViewState::default();
+        v.dispatch(Action::Tap(m.insert_binding(target)), &mut m);
+        v.dispatch(Action::Tap(original), &mut m);
+        assert!(v.browser.notice.unwrap().contains("changed"));
+        publish(&server, &mut m, "/plugins/0/NativeStereoSlots", "".into());
+        assert!(m.plugin_catalog()[0].hidden);
+        v.dispatch(Action::Tap(browser_row(&m, 0)), &mut m);
+        assert!(v.browser.notice.unwrap().contains("changed"));
+        assert!(!m.store().insert_change_pending(&slot));
+        assert!(server.raw_write_commands().is_empty());
+    }
+
+    #[test]
+    fn remove_modifier_surfaces_a_host_refusal_without_retry() {
+        let (server, mut m) = start(hosted(LOADED, LOAD));
+        let hit = m.insert_binding(id(INPUT, Control::Insert(0)));
+        let slot = m.insert_slot(&hit).unwrap();
+        server.refuse(&slot.effect_name(), "");
+        let mut v = ViewState::default();
+        v.modifier = Some(rack::surfaces::Modifier::Remove);
+        v.dispatch(Action::Tap(hit), &mut m);
+        assert!(m.store().insert_change_pending(&slot));
+        pump_until(&mut m, "refused Remove", |m| !m.store().insert_change_pending(&slot));
+        assert_eq!(m.plugin_notice(), Some("Unable to set value."));
+        assert_eq!(m.last_refusal().unwrap().0, "Unable to set value.");
+        assert_eq!(server.raw_write_commands().len(), 1);
+        assert!(server.raw_write_commands()[0].contains(&format!("?if_chain={LOADED}")));
+        assert!(matches!(m.inserts(&in0(&m))[0], InsertState::Loaded { .. }));
+    }
+
+    #[test]
+    fn unavailable_grants_never_fall_back_to_plain_set() {
+        let (server, mut m) = start(hosted("", ""));
+        let target = id(INPUT, Control::Insert(0));
+        m.set_text(&m.insert_binding(target.clone()), TITLE);
+        assert!(m.plugin_notice().unwrap().contains("unverified"));
+        let slot = m.insert_slot(&target).unwrap();
+        server.push(&format!("{INPUT}/NativeChainId"), EMPTY);
+        pump_until(&mut m, "grant", |m| m.store().can_change_insert(&slot, EMPTY, None));
+        m.set_text(&target, TITLE);
+        assert!(m.plugin_notice().unwrap().contains("changed"));
+        let hit = m.insert_binding(target);
+        m.store_mut().set_writes_enabled(false);
+        m.set_text(&hit, TITLE);
+        assert!(m.plugin_notice().unwrap().contains("read-only"));
+        m.store_mut().set_writes_enabled(true);
+        publish(&server, &mut m, "/plugins/0/Authorized", false.into());
+        m.set_text(&hit, TITLE);
+        assert_eq!(m.plugin_notice(), Some("Not authorised"));
+        assert!(server.raw_write_commands().is_empty());
+        assert_eq!(m.inserts(&in0(&m))[0], InsertState::Empty);
+        assert!(!m.store().insert_change_pending(&slot));
+    }
+}

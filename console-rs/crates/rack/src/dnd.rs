@@ -63,6 +63,8 @@ pub enum DragPayload {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingDrag {
     pub payload: DragPayload,
+    /// Retain the rendered browser row even before the first destination is entered.
+    source: Option<Control>,
     pub start: (f32, f32),
     /// The source's rect (the ghost keeps the grab offset into it).
     pub origin: Rect,
@@ -72,6 +74,8 @@ pub struct PendingDrag {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DragState {
     pub payload: DragPayload,
+    /// Retain the rendered browser row even before the first destination is entered.
+    source: Option<Control>,
     /// Pointer, Console points.
     pub x: f32,
     pub y: f32,
@@ -109,28 +113,42 @@ pub fn slot_state(model: &dyn MixerModel, strip: &str, slot: u8) -> InsertState 
     if slot == UNISON { model.unison(&s) } else { model.inserts(&s).get(slot as usize).cloned().unwrap_or(InsertState::Empty) }
 }
 
+fn browser_drag_title(model: &dyn MixerModel, source: &Control) -> Option<String> {
+    let (Control::BrowserItem(i) | Control::BoundBrowserItem(i, _)) = source else { return None };
+    let p = model.plugin_catalog().into_iter().nth(*i as usize)?;
+    if p.browser_key.as_ref() != source.browser_key() || (p.browser_key.is_some() && p.hidden) {
+        return None;
+    }
+    (p.enabled && p.native_supported != Some(false)).then_some(p.name)
+}
+
 impl ViewState {
     /// The drag source under (x, y), with its rect: a loaded insert or Unison slot, or a
     /// plug-in row of the PLUG-INS tab. None in assign mode (a row tap assigns there).
     pub fn drag_source(&self, hits: &[Hit], x: f32, y: f32, model: &dyn MixerModel) -> Option<(DragPayload, Rect)> {
+        self.drag_source_hit(hits, x, y, model).map(|(payload, hit)| (payload, hit.rect))
+    }
+
+    fn drag_source_hit<'a>(&self, hits: &'a [Hit], x: f32, y: f32, model: &dyn MixerModel) -> Option<(DragPayload, &'a Hit)> {
         if self.menu.is_some() || self.popover.is_some() {
             return None;
         }
         let hit = hits.iter().rev().find(|h| h.rect.contains(x, y))?;
         match hit.id.control {
-            Control::Insert(slot) => match slot_state(model, &hit.id.strip, slot) {
-                InsertState::Loaded { name, .. } => Some((DragPayload::Insert { strip: hit.id.strip.clone(), slot, name }, hit.rect)),
+            Control::Insert(slot) | Control::BoundInsert(slot, _) => match slot_state(model, &hit.id.strip, slot) {
+                InsertState::Loaded { name, .. } => Some((DragPayload::Insert { strip: hit.id.strip.clone(), slot, name }, hit)),
                 InsertState::Empty => None,
             },
-            Control::BrowserItem(i) if self.browser.tab == BrowserTab::Plugins && self.browser.assign_to.is_none() => {
-                let p = model.plugin_catalog().into_iter().nth(i as usize)?;
-                (p.enabled && p.native_supported != Some(false)).then(|| (DragPayload::Plugin { name: p.name }, hit.rect))
+            Control::BrowserItem(_) | Control::BoundBrowserItem(..)
+                if self.browser.tab == BrowserTab::Plugins && self.browser.assign_to.is_none() => {
+                let name = browser_drag_title(model, &hit.id.control)?;
+                Some((DragPayload::Plugin { name }, hit))
             }
             // A PRESETS file row with no assign target (`Rack_PresetDropTargetHelper`): drags
             // its "[folder/]name" onto a strip.
             Control::BrowserPresetFile(top, child) if self.browser.preset_target.is_none() => {
                 let path = crate::presets::PresetRow::decode(top, child).value(&self.preset_tree(model))?;
-                Some((DragPayload::Preset { path }, hit.rect))
+                Some((DragPayload::Preset { path }, hit))
             }
             _ => None,
         }
@@ -141,14 +159,16 @@ impl ViewState {
     pub fn drag_press(&mut self, hits: &[Hit], x: f32, y: f32, model: &dyn MixerModel) -> bool {
         self.drag = None;
         self.drop_notice = None;
-        self.drag_pending = self.drag_source(hits, x, y, model).map(|(payload, origin)| PendingDrag { payload, start: (x, y), origin });
+        self.drag_pending = self.drag_source_hit(hits, x, y, model).map(|(payload, hit)| PendingDrag {
+            source: Some(hit.id.control.clone()), payload, start: (x, y), origin: hit.rect,
+        });
         self.drag_pending.is_some()
     }
 
     /// Starts a drag of `payload` grabbed at (x, y) inside `origin` (for sources outside
     /// [`ViewState::drag_source`], e.g. the PRESETS tab rows).
     pub fn begin_drag(&mut self, payload: DragPayload, x: f32, y: f32, origin: Rect) {
-        self.drag_pending = Some(PendingDrag { payload, start: (x, y), origin });
+        self.drag_pending = Some(PendingDrag { source: None, payload, start: (x, y), origin });
     }
 
     /// Pointer motion. Promotes an armed press to a drag after [`DRAG_START`] points and keeps
@@ -163,10 +183,20 @@ impl ViewState {
             let (gw, gh) = ghost_size(&p.payload, p.origin);
             let grab = ((p.start.0 - p.origin.x).clamp(0.0, gw), (p.start.1 - p.origin.y).clamp(0.0, gh));
             self.drag =
-                Some(DragState { payload: p.payload, x, y, grab, size: (gw, gh), copy, target: None, forbidden: None });
+                Some(DragState { source: p.source, payload: p.payload, x, y, grab, size: (gw, gh), copy, target: None, forbidden: None });
         }
         let d = self.drag.as_mut().expect("dragging");
-        let target = drop_target(hits, x, y, &d.payload, model);
+        let mut target = drop_target(hits, x, y, &d.payload, model);
+        // A redraw under the pointer must not turn a prospective Add into a replacement.
+        // Keep the first grant until leaving this slot, even while the target is forbidden.
+        if let Some(old) = d.target.as_ref().or_else(|| d.forbidden.as_ref().map(|(h, _)| h))
+            && let Some(next) = &mut target
+            && let Control::BoundInsert(k, _) = old.id.control
+            && old.id.strip == next.id.strip
+            && matches!(next.id.control, Control::Insert(n) | Control::BoundInsert(n, _) if n == k)
+        {
+            next.id = old.id.clone();
+        }
         d.forbidden = match (&d.payload, &target) {
             (DragPayload::Plugin { name }, Some(t)) => model.insert_refusal(&t.id, name).map(|why| (t.clone(), why)),
             _ => None,
@@ -186,7 +216,11 @@ impl ViewState {
         // A forbidden slot still gets the assignment: the model refuses it without writing,
         // and keeps the reason for the browser and the slot.
         let Some(target) = d.target.or_else(|| d.forbidden.map(|(hit, _)| hit)) else { return Some(Vec::new()) };
-        if matches!(d.payload, DragPayload::Plugin { .. }) {
+        if let DragPayload::Plugin { name } = &d.payload {
+            if let Some(source) = &d.source && browser_drag_title(model, source).as_ref() != Some(name) {
+                self.browser.stale_row();
+                return Some(Vec::new());
+            }
             self.drop_notice = Some(DropNotice { rect: target.rect, until: Instant::now() + NOTICE_FOR });
         }
         Some(drop_effects(&d.payload, &target.id, d.copy, model))
@@ -222,13 +256,13 @@ fn drop_target(hits: &[Hit], x: f32, y: f32, payload: &DragPayload, model: &dyn 
     match payload {
         DragPayload::Plugin { name } => match hit.id.control {
             Control::Insert(UNISON) if model.plugin_is_unison(name) == Some(false) => None,
-            Control::Insert(_) => Some(hit.clone()),
+            Control::Insert(_) | Control::BoundInsert(_, _) => Some(hit.clone()),
             _ => None,
         },
         DragPayload::Insert { strip, slot, name } => match hit.id.control {
-            Control::Insert(k) if hit.id.strip == *strip && k == *slot => None,
+            Control::Insert(k) | Control::BoundInsert(k, _) if hit.id.strip == *strip && k == *slot => None,
             Control::Insert(UNISON) if model.plugin_is_unison(name) == Some(false) => None,
-            Control::Insert(_) => Some(hit.clone()),
+            Control::Insert(_) | Control::BoundInsert(_, _) => Some(hit.clone()),
             _ => None,
         },
         // A preset lands on the strip: any of its controls, highlighted by its label.
@@ -243,8 +277,8 @@ fn drop_target(hits: &[Hit], x: f32, y: f32, payload: &DragPayload, model: &dyn 
 pub fn drop_effects(payload: &DragPayload, target: &ControlId, copy: bool, _model: &dyn MixerModel) -> Vec<Effect> {
     match (payload, &target.control) {
         // Same as a double click / assign mode: `EffectName` ← catalogue name.
-        (DragPayload::Plugin { name }, Control::Insert(_)) => vec![Effect::SetText(target.clone(), name.clone())],
-        (DragPayload::Insert { strip, slot, .. }, Control::Insert(k)) => vec![Effect::Model(Action::Tap(ControlId {
+        (DragPayload::Plugin { name }, Control::Insert(_) | Control::BoundInsert(_, _)) => vec![Effect::SetText(target.clone(), name.clone())],
+        (DragPayload::Insert { strip, slot, .. }, Control::Insert(k) | Control::BoundInsert(k, _)) => vec![Effect::Model(Action::Tap(ControlId {
             strip: target.strip.clone(),
             control: Control::InsertMove { slot: *k, from: strip.clone(), from_slot: *slot, copy },
         }))],
@@ -265,7 +299,7 @@ pub fn draw_drag(ui: &mut Ui, view: &ViewState, model: &dyn MixerModel) {
     let alpha = if d.forbidden.is_some() { FORBIDDEN_ALPHA } else { GHOST_ALPHA };
     if let Some(t) = &d.target {
         match t.id.control {
-            Control::Insert(_) => {
+            Control::Insert(_) | Control::BoundInsert(_, _) => {
                 if let Some(img) = ui.skin("inserts", "Small-Normal").and_then(|k| k.image("image-targeted")) {
                     let img = img.to_string();
                     ui.image_stretched(&img, t.rect, 1.0);
@@ -380,9 +414,29 @@ mod tests {
             self.0.monitor_meters()
         }
         fn apply(&mut self, _action: &Action) {}
+        fn insert_binding(&self, mut id: ControlId) -> ControlId {
+            if let Control::Insert(k) = id.control {
+                id.control = Control::BoundInsert(k, "first".into());
+            }
+            id
+        }
         fn insert_refusal(&self, slot: &ControlId, name: &str) -> Option<String> {
             (slot.control == Control::Insert(1)).then(|| format!("{name}: stereo only"))
         }
+    }
+
+    #[test]
+    fn scripted_assignment_keeps_the_first_frame_binding() {
+        let model = Refusing(PreviewMixer::default());
+        let mut view = ViewState::default();
+        view.apply_spec("assign=in0:2").unwrap();
+        let assets = crate::test_support::assets("{}");
+        crate::build_window_with(&mut Ui::new(&assets), &model, &view);
+        crate::build_window_with(&mut Ui::new(&assets), &model.0, &view);
+        let row = Action::Tap(ControlId { strip: "browser".into(), control: Control::BrowserItem(0) });
+        let effects = view.route(row, &model.0);
+        let original = ControlId { strip: "in0".into(), control: Control::BoundInsert(2, "first".into()) };
+        assert_eq!(effects, [Effect::SetText(original, model.0.catalog[0].name.clone())]);
     }
 
     #[test]

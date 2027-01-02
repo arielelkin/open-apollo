@@ -75,7 +75,7 @@ pub fn filtered(catalog: &[PluginEntry], categories: &[String], view: &ViewState
     let cat = b.category.and_then(|i| categories.get(i as usize));
     let q = b.search.trim().to_lowercase();
     let assign_slot = match b.assign_to {
-        Some(ControlId { control: Control::Insert(k), .. }) => Some(k),
+        Some(ControlId { control: Control::Insert(k) | Control::BoundInsert(k, _), .. }) => Some(k),
         _ => None,
     };
     catalog
@@ -247,7 +247,7 @@ pub fn draw_browser(ui: &mut Ui, model: &dyn MixerModel, view: &ViewState, r: Re
         let catalog = model.plugin_catalog();
         let selected_hint = b.selected.and_then(|i| catalog.get(i as usize)).and_then(|p| p.native_hint.as_deref());
         // A refused assignment keeps its target (assign mode or the selected row) and says why.
-        let refused = b.notice.filter(|_| b.assign_to.is_some() || b.selected.is_some());
+        let refused = b.notice.filter(|s| *s == super::BrowserView::STALE_ROW || b.assign_to.is_some() || b.selected.is_some());
         if let Some(notice) = refused.or(model.plugin_notice()).or(selected_hint) {
             // Keep a visible reason even if the original assign hint was dismissed.
             let width = list.w - 2.0 * MARGIN;
@@ -288,7 +288,7 @@ fn assign_title(model: &dyn MixerModel, id: &ControlId) -> String {
     });
     let slot = match id.control {
         Control::Insert(255) => "UNISON".to_string(),
-        Control::Insert(k) => format!("INSERT {}", k as u16 + 1),
+        Control::Insert(k) | Control::BoundInsert(k, _) => format!("INSERT {}", k as u16 + 1),
         _ => String::new(),
     };
     format!("{}: {slot}", name.unwrap_or_default().to_uppercase())
@@ -505,7 +505,7 @@ fn group_header(ui: &mut Ui, title: &str, open: bool, control: &Control, row: Re
 /// A catalog row: icon (large rows), name, and the badge 15 pt from the content's right edge.
 fn entry_row(ui: &mut Ui, p: &PluginEntry, i: usize, view: &ViewState, row: Rect) {
     let b = &view.browser;
-    if b.selected == Some(i as u16) {
+    if b.selected == Some(i as u16) && b.selection_key == p.browser_key {
         ui.fill(row, Rgba::rgb8(70, 60, 30));
     }
     let text_x = if b.large_rows {
@@ -545,7 +545,7 @@ fn entry_row(ui: &mut Ui, p: &PluginEntry, i: usize, view: &ViewState, row: Rect
             ui.image(&img, badge_r, None, None, 1.0);
         }
     }
-    ui.hit(row, bid(Control::BrowserItem(i as u16)), HitKind::Tap);
+    ui.hit(row, bid(p.browser_control(i as u16)), HitKind::Tap);
 }
 
 /// PRESETS tab (`Rack_PresetListBox`, user captures s09/s45): the list well under the search

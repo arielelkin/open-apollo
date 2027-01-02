@@ -99,7 +99,8 @@ pub struct EngineMixer {
     taps: Vec<ControlId>,
     /// Plug-in name copied with the COPY modifier / insert menu, pasted into an empty slot.
     clipboard: Option<String>,
-    native_load_notice: Option<String>,
+    native_load_notice: Option<(String, Instant)>,
+    pending_inserts: Vec<InsertPaths>,
     /// UA Mixer Helper (4720) for native inserts and helper state.
     helper: Option<ua_engine::HelperStore>,
     automatic_helper: Option<slots::AutomaticHelper>,
@@ -146,6 +147,7 @@ impl EngineMixer {
             taps: Vec::new(),
             clipboard: None,
             native_load_notice: None,
+            pending_inserts: Vec::new(),
             helper: None,
             automatic_helper: None,
             prefs: rack::settings::Prefs::default(),
@@ -254,6 +256,7 @@ impl EngineMixer {
         let was_live = self.store.status() == &ua_engine::Status::Live;
         let previous_tree = self.store.tree_revision();
         let engine = self.store.drain();
+        self.poll_artwork_inserts();
         let previous = self.panel;
         self.refresh_panel_surface();
         if self.store.tree().panel_restricted(0) {
@@ -346,7 +349,7 @@ impl EngineMixer {
 
     /// The slot an `Insert(k)` control names (`Insert(255)` is the Unison slot).
     pub fn insert_slot(&self, id: &ControlId) -> Option<InsertPaths> {
-        let Control::Insert(k) = id.control else {
+        let (Control::Insert(k) | Control::BoundInsert(k, _)) = id.control else {
             return None;
         };
         if k == UNISON_SLOT {
@@ -877,10 +880,29 @@ impl MixerModel for EngineMixer {
     }
 
     fn plugin_notice(&self) -> Option<&str> {
-        self.native_load_notice.as_deref().or_else(|| self.store.last_error())
+        self.native_load_notice.as_ref().map(|(s, _)| s.as_str())
+            .or_else(|| self.store.last_error())
+            .or_else(|| (!self.pending_inserts.is_empty()).then_some("Waiting for insert confirmation…"))
+    }
+
+    fn insert_binding(&self, mut id: ControlId) -> ControlId {
+        if let Control::Insert(k) = id.control
+            && let Some(slot) = self.insert_slot(&id)
+            && self.guarded_insert(&slot)
+        {
+            // An unavailable target stays bound to a refusal, even if a grant appears later.
+            let key = self.insert_grant(&slot).map(|g| g.key).unwrap_or_default();
+            id.control = Control::BoundInsert(k, key.into());
+        }
+        id
     }
 
     fn insert_refusal(&self, slot: &ControlId, name: &str) -> Option<String> {
+        if let Control::BoundInsert(k, _) = slot.control
+            && self.insert_binding(ControlId { strip: slot.strip.clone(), control: Control::Insert(k) }) != *slot
+        {
+            return Some("Insert changed. Select the slot again.".into());
+        }
         self.native_assignment_refusal(&self.insert_slot(slot)?, name)
     }
 
@@ -1038,8 +1060,8 @@ impl MixerModel for EngineMixer {
     }
 
     fn last_refusal(&self) -> Option<(String, std::time::Instant)> {
-        let r = self.store.refusals().last()?;
-        Some((r.message.clone(), r.at))
+        self.store.refusals().last().map(|r| (r.message.clone(), r.at))
+            .into_iter().chain(self.native_load_notice.clone()).max_by_key(|(_, at)| *at)
     }
 
     /// The writes the engine refused (`Store::refusals`), newest first.

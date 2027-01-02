@@ -118,15 +118,16 @@ fn cid(strip: &StripInfo, control: Control) -> Option<ControlId> {
 /// `labels[k]` is Console's label for slot k ([`crate::MixerModel::insert_labels`]).
 /// `targeted`: the slot an "Assign..." is choosing a plug-in for (`image-targeted`, s08).
 #[allow(clippy::too_many_arguments)]
-pub fn insert_list(ui: &mut Ui, s: &StripInfo, slots: &[InsertState], labels: &[Option<InsertLabel>], list_slots: usize, size: InsertSize, targeted: Option<u8>, y: f32) {
+pub fn insert_list(ui: &mut Ui, model: &dyn crate::MixerModel, s: &StripInfo, slots: &[InsertState], labels: &[Option<InsertLabel>], list_slots: usize, size: InsertSize, targeted: Option<u8>, y: f32) {
     let pitch = size.pitch();
     ui.background("Channel-Inserts-Background", Rect::new(4.0, y, STRIP_W - 8.0, inserts_list_h(list_slots, size)));
     for (k, slot) in slots.iter().take(list_slots).enumerate() {
         let r = Rect::new(0.0, y + 6.0 + k as f32 * pitch, STRIP_W, pitch - 2.0);
         let label = labels.get(k).and_then(Option::as_ref);
+        let id = cid(s, Control::Insert(k as u8)).map(|id| model.insert_binding(id));
         match size {
-            InsertSize::Large => ui.insert_slot(slot, label, r, cid(s, Control::Insert(k as u8))),
-            InsertSize::Small => small_slot(ui, slot, label, r, cid(s, Control::Insert(k as u8))),
+            InsertSize::Large => ui.insert_slot(slot, label, r, id),
+            InsertSize::Small => small_slot(ui, slot, label, r, id),
         }
         if targeted == Some(k as u8) {
             if let Some(img) = ui.skin("inserts", "Small-Normal").and_then(|k| k.image("image-targeted")) {

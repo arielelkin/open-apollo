@@ -284,6 +284,7 @@ pub fn build_window(ui: &mut Ui, model: &dyn MixerModel, compact: bool) -> Windo
 pub fn build_window_with(ui: &mut Ui, model: &dyn MixerModel, view: &ViewState) -> WindowLayout {
     ui.windowing = view.windowing.clone();
     let inputs = model.inputs_for_view(view.show_offline_devices);
+    view.browser.bind_scripted_target(model, &inputs);
     let bus = bus_strips(model, view);
     let base = WindowLayout::new(view, inputs.len(), bus.len());
     let bottom = base.strips_bottom();
@@ -781,10 +782,10 @@ fn strip_cells(ui: &mut Ui, model: &dyn MixerModel, view: &ViewState, s: &StripI
     if rows.inserts > HEADER_H {
         let slots = model.inserts(s);
         let targeted = match &view.browser.assign_to {
-            Some(ControlId { strip, control: Control::Insert(k) }) if *strip == s.id => Some(*k),
+            Some(ControlId { strip, control: Control::Insert(k) | Control::BoundInsert(k, _) }) if *strip == s.id => Some(*k),
             _ => None,
         };
-        insert_list(ui, s, &slots, &model.insert_labels(s), rows.slots, rows.size, targeted, y + 26.0);
+        insert_list(ui, model, s, &slots, &model.insert_labels(s), rows.slots, rows.size, targeted, y + 26.0);
         if s.kind != StripKind::Aux && rows.rec_row {
             rec_mon(ui, model.records_pre_effects(s), s, y + 26.0 + cells::inserts_list_h(rows.slots, rows.size) + 4.0);
         }

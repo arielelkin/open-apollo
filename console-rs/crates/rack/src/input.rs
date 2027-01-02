@@ -28,6 +28,9 @@ pub enum Control {
     /// A preamp layout component id (`preamp_gain`, `48v`, `pad`, `low_cut`, `phase`, …).
     Preamp(Arc<str>),
     Insert(u8),
+    /// An insert hit that keeps the model's opaque target across a drag or browser selection.
+    BoundInsert(u8, Arc<str>),
+    BoundInsertRemove(u8, Arc<str>),
     SendLevel(u8),
     SendMute(u8),
     /// Pan of send k (full send strips: `sends/k/Pan`).
@@ -119,6 +122,9 @@ pub enum Control {
     BrowserScroll,
     /// [view] Select a catalog entry (index into `plugin_catalog`); the next insert tap assigns it.
     BrowserItem(u16),
+    /// Catalogue identity stays with a rendered row through selection and activation.
+    BoundBrowserItem(u16, Arc<str>),
+    BoundBrowserActivate(u16, Arc<str>),
     /// Explicit activation (double click or Assign), distinct from row selection.
     BrowserActivate(u16),
     BrowserPresetActivate(u16, u16),
@@ -351,6 +357,15 @@ pub enum ControlsMode {
     RelativeCircular,
 }
 
+impl Control {
+    pub(crate) fn browser_key(&self) -> Option<&Arc<str>> {
+        match self {
+            Self::BoundBrowserItem(_, key) | Self::BoundBrowserActivate(_, key) => Some(key),
+            _ => None,
+        }
+    }
+}
+
 impl ControlsMode {
     /// The engine's `/ControlsMode` ("Circular", "Relative Circular", "Linear").
     pub fn of(model: &dyn crate::MixerModel) -> ControlsMode {
@@ -573,6 +588,7 @@ impl Interaction {
                 if double {
                     id.control = match id.control {
                         Control::BrowserItem(i) => Control::BrowserActivate(i),
+                        Control::BoundBrowserItem(i, key) => Control::BoundBrowserActivate(i, key),
                         Control::BrowserPresetFile(top, child) => Control::BrowserPresetActivate(top, child),
                         other => other,
                     };

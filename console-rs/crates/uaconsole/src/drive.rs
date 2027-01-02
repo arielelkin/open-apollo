@@ -99,7 +99,13 @@ pub fn name(id: &ControlId) -> String {
     let strip = id.strip.strip_prefix("engine-fx ")
         .and_then(|key| key.split_once("/effects/"))
         .map_or(id.strip.as_ref(), |(strip, _)| strip);
-    let c = format!("{:?}", id.control);
+    let c = match &id.control {
+        Control::BoundInsert(k, _) => format!("Insert({k})"),
+        Control::BoundInsertRemove(k, _) => format!("InsertRemove({k})"),
+        Control::BoundBrowserItem(i, _) => format!("BrowserItem({i})"),
+        Control::BoundBrowserActivate(i, _) => format!("BrowserActivate({i})"),
+        other => format!("{other:?}"),
+    };
     format!("{}:{}", strip, c.split_whitespace().collect::<String>())
 }
 
