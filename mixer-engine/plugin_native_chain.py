@@ -177,7 +177,13 @@ class NativeChainBackend(NativePluginBackend):
             return override[channels]
         path = f'/devices/0/inputs/{channels[0]}/RecordPreEffects'
         state = self.publisher.state
-        return state.path_exists(path) and state.get_value(path) is True
+        # Older maps without a tap have the composer's fixed REC behavior.
+        if not state.path_exists(path):
+            return False
+        pre = state.get_value(path)
+        if type(pre) is not bool:
+            raise ValueError('unknown recording policy on the native chain')
+        return pre
 
     def _input_latency(self, channels, sources, record_pre=None):
         latency = self._latency(sources)
@@ -566,6 +572,33 @@ class NativeChainBackend(NativePluginBackend):
                     return None
             identities.append((slot, None, None))
         return self, p.generation, channels, rate, pre, tuple(sorted(identities))
+
+    def accepts_record_tap(self, first, pre):
+        """A guarded tap moves an existing leader's inserts. It never arms an empty input."""
+        state, helper = self.publisher.state, self.publisher.helper
+        base = f'/devices/0/inputs/{first}'
+        path = base + '/RecordPreEffects'
+        prop = state.get_prop_dict(path) or {}
+        current = prop.get('value')
+        if (self._pending or self._compensating or type(pre) is not bool or type(current) is not bool
+                or current is pre or state.is_readonly(path) or prop.get('enabled') is False
+                or prop.get('type') not in ('bool', None)):
+            return False
+        chain = self._chains.get(self._channels(base + '/effects/0'))
+        if not chain or chain.channels[0] != first or not any(
+                slot.startswith(base + '/effects/') for slot in chain.leases):
+            return False
+        # Loading is visible before a new lease exists. Even a synchronous
+        # subscriber running on that notification must see the chain as busy.
+        for index in range(self.max_inserts):
+            slot = f'{base}/effects/{index}'
+            if not state.path_exists(slot) and slot not in chain.leases:
+                continue
+            if state.get_value(slot + '/Status') != '' or helper.get_value(slot + '/Status') not in (None, ''):
+                return False
+        path += '/value'  # The helper may expose a property or a child node.
+        access = helper.set_value(path, pre, check_only=True)
+        return access == 'not_found' or (access == 'ok' and helper.get_value(path) is current)
 
     def accepts_chain_edit(self, slot, name, status, *, if_plugin=None):
         """Only an explicit prior load ID can authorize replacement."""

@@ -533,3 +533,179 @@ def test_late_attach_preannounces_empty_revision_and_recovers_after_rebuild():
     assert not s.get_value(ID)
     d._set_hw_paused(False)
     assert s.get_value(ID) and edit(d, client, token) == STALE and not driver.calls
+
+TAP = INPUT + '/RecordPreEffects/value'
+
+
+def tap(d, c, token, pre, path=TAP):
+    start = len(c.writer.frames)
+    d._dispatch(c, f'set {path}?if_chain={token}&func_id=27 {json.dumps(pre)}')
+    reply, = (msg for frame in c.writer.frames[start:]
+              if (msg := json.loads(frame.rstrip(b'\0'))).get('parameters', {}).get('func_id') == 27)
+    assert reply['parameters']['if_chain'] == token
+    return reply
+
+
+def test_guarded_tap_updates_both_views_before_publishing_one_new_revision():
+    s, h, driver, native, tx, d, c = fixture()
+    assert s.get_value('/NativeRecordTapSupported') is True
+    assert edit(d, c, s.get_value(ID), path=slot(2) + '/EffectName/value') is None
+    assert edit(d, c, s.get_value(ID)) is None
+    loads = [s.get_value(slot(k) + '/PluginLoadId') for k in (0, 2)]
+    host = native._leases[slot(2)].native
+    h._resolve(INPUT).setdefault('properties', {})['RecordPreEffects'] = {'value': True}
+    updates = []
+    s.register_callback('watch', lambda path, token: updates.append((token, s.get_value(TAP), h.get_value(TAP))))
+    s.subscribe('watch', ID + '/value')
+    for pre in (False, True):
+        last, before = s.get_value(ID), len(driver.calls)
+        reply = tap(d, c, last, pre)
+        assert reply == {'path': TAP, 'parameters': {'func_id': 27, 'if_chain': last}, 'data': pre}
+        assert s.get_value(ID) and s.get_value(ID) != last
+        assert updates == [(s.get_value(ID), pre, pre)]
+        updates.clear()
+        assert [x[0] for x in driver.calls[before:]] == ['write', 'read', 'read']
+        assert native._leases[slot(2)].native is host
+        assert [s.get_value(slot(k) + '/PluginLoadId') for k in (0, 2)] == loads
+        assert not tx.quarantined
+
+
+@pytest.mark.parametrize('bad', [
+    'empty', 'stale', 'same', 'missing', 'capability', 'other_load', 'active', 'readonly', 'helper',
+    'busy', 'status', 'bool', 'publication', 'offline', 'quarantined', 'mutating', 'child', 'neighbor',
+])
+def test_guarded_tap_refuses_unknown_or_stale_destinations_without_io_or_queue(bad):
+    s, h, driver, native, tx, d, c = fixture()
+    if bad != 'empty':
+        assert edit(d, c, s.get_value(ID)) is None
+    token = s.get_value(ID)
+    assert token
+    if bad == 'stale':
+        assert edit(d, c, token, 'second', slot(2) + '/EffectName/value') is None
+    elif bad == 'missing':
+        s.get_prop_dict(TAP)['value'] = None
+    elif bad == 'capability':
+        s.set_value('/NativeRecordTapSupported', False)
+    elif bad == 'other_load':
+        s.set_value(LOAD, 'a'*32)
+    elif bad == 'active':
+        s.set_value(INPUT + '/Active', False)
+    elif bad == 'readonly':
+        s.get_prop_dict(TAP)['readonly'] = True
+    elif bad == 'helper':
+        h._resolve(INPUT).setdefault('properties', {})['RecordPreEffects'] = {'value': False}
+    elif bad == 'child':
+        h._resolve(INPUT).setdefault('children', []).append(
+            {'path': 'RecordPreEffects', 'properties': {'value': {'value': False}}})
+    elif bad == 'neighbor':
+        s.set_value(slot(1) + '/Status', 'Loading')
+    elif bad == 'busy':
+        d._native_busy = True
+    elif bad == 'status':
+        s.set_value(slot(0) + '/Status', 'Loading')
+    elif bad == 'publication':
+        d._plugin_publication_active = True
+    elif bad == 'offline':
+        s.set_value('/devices/0/DeviceOnline', False)
+    elif bad == 'quarantined':
+        tx.quarantined = True
+    elif bad == 'mutating':
+        native._compensating = True
+    before = list(driver.calls)
+    assert tap(d, c, token, 0 if bad == 'bool' else bad == 'same')['error'] == STALE
+    assert not d._native_waiting and driver.calls == before
+
+
+def test_guarded_tap_follows_linked_leader_and_leaves_the_followers_policy_alone():
+    s, _, driver, native, _, d, c = fixture()
+    s.set_value(INPUT + '/Stereo', True)
+    s.set_value('/devices/0/inputs/3/Stereo', True)
+    s.set_value('/devices/0/inputs/3/Active', False)
+    assert edit(d, c, s.get_value(ID)) is None
+    before = list(driver.calls)
+    follower = TAP.replace('/inputs/2', '/inputs/3')
+    assert tap(d, c, s.get_value(ID), False, follower)['error'] == STALE
+    assert driver.calls == before
+    assert tap(d, c, s.get_value(ID), False)['data'] is False
+    assert set(native._chains) == {(2, 3)}
+    assert s.get_value(TAP) is False and s.get_value(follower) is True
+
+
+def test_guarded_tap_rejects_repeated_or_conflicting_destinations():
+    from ubjson_codec import decode, encode
+
+    s, _, driver, _, _, d, c = fixture()
+    assert edit(d, c, s.get_value(ID)) is None
+    token, before = s.get_value(ID), list(driver.calls)
+    guarded = {'cmd': 'set', 'url': TAP, 'parameters': {'if_chain': token, 'func_id': 27}, 'data': False}
+    for key, old in ((b'url', INPUT + '/Mute/value'), (b'cmd', 'get')):
+        packet = b'{i\x03' + key + encode(old) + encode(guarded)[4:]
+        d._dispatch_cmd(c, d._parse_ubjson_command(decode(packet)[0]))
+        assert answer(c)['error'] == STALE
+        assert driver.calls == before and s.get_value(TAP) is True
+    for key in ('data', 'value'):
+        msg = {'cmd': 'set', 'url': f'{TAP}?if_chain={token}&func_id=27', key: False}
+        duplicate = decode(b'{i' + bytes([len(key)]) + key.encode() + b'T' + encode(msg)[4:])[0]
+        for request in (duplicate, {**msg, 'data': True, 'value': False}):
+            d._dispatch_cmd(c, d._parse_ubjson_command(request))
+            assert answer(c)['error'] == STALE
+            assert driver.calls == before and s.get_value(TAP) is True
+
+
+@pytest.mark.parametrize('closed', [True, False])
+def test_guarded_tap_does_not_print_for_departed_clients(closed):
+    s, _, driver, _, _, d, c = fixture()
+    assert edit(d, c, s.get_value(ID)) is None
+    token, before = s.get_value(ID), list(driver.calls)
+    c.closed = closed
+    c.writer.is_closing = lambda: not closed
+    d._dispatch(c, f'set {TAP}?if_chain={token}&func_id=27 false')
+    assert driver.calls == before and s.get_value(TAP) is True
+
+
+def test_guarded_tap_indeterminate_quarantines_without_publishing_rec():
+    s, _, driver, _, tx, d, c = fixture()
+    assert edit(d, c, s.get_value(ID)) is None
+    driver.fail = 'service'
+    assert tap(d, c, s.get_value(ID), False)['error'] == 'openapollo.plugin_transaction_indeterminate'
+    assert s.get_value(TAP) is True and not s.get_value(ID)
+    assert tx.quarantined and not driver.valid
+
+
+@pytest.mark.parametrize('path', [TAP, TAP.removesuffix('/value')])
+def test_live_tap_mirrors_helper_child_for_both_path_spellings(path):
+    s, h, _, _, _, d, c = fixture()
+    assert edit(d, c, s.get_value(ID)) is None
+    h._resolve(INPUT).setdefault('children', []).append(
+        {'path': 'RecordPreEffects', 'properties': {'value': {'value': True}}})
+    d._dispatch(c, f'set {path}?func_id=27 false')
+    assert answer(c)['data'] is False
+    assert s.get_value(TAP) is False and h.get_value(TAP) is False
+
+
+def test_missing_recording_policy_keeps_legacy_rec_but_malformed_values_are_never_rec():
+    s, _, driver, backend, _ = model()
+    assert backend._record_pre((2,)) is False
+    s.add_runtime_property(INPUT + '/RecordPreEffects', {'type': 'bool', 'value': 0})
+    with pytest.raises(ValueError, match='unknown recording policy'):
+        backend._record_pre((2,))
+    assert not driver.calls
+
+
+def test_guarded_tap_known_failure_keeps_audio_and_existing_policy():
+    s, _, driver, native, tx, d, c = fixture()
+    assert edit(d, c, s.get_value(ID)) is None
+    load, token = s.get_value(LOAD), s.get_value(ID)
+    service, dropped = driver.service, []
+
+    def drop_one(host, *, writes=(), read=None):
+        if writes and not dropped:
+            dropped.append(writes)
+            return ()
+        return service(host, writes=writes, read=read)
+
+    driver.service = drop_one
+    assert tap(d, c, token, False)['error'] == 'openapollo.plugin_transaction_failed'
+    assert dropped and driver.valid and not tx.quarantined
+    assert s.get_value(TAP) is True and s.get_value(ID) == token and s.get_value(LOAD) == load
+    assert slot(0) in native._leases

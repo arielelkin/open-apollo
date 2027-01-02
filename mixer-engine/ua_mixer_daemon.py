@@ -27,6 +27,7 @@ import argparse
 import asyncio
 import copy
 from collections import Counter
+from contextlib import contextmanager
 import errno
 import functools
 import glob
@@ -229,6 +230,7 @@ _NATIVE_REFUSED_PATHS = frozenset({'/UndoRedo', '/Session', '/ModifiedSessions',
 # by itself at 48 kHz (MixerDaemon._native_pause).
 _NATIVE_RATE_PROPS = frozenset({'SampleRate', 'ClockSource'})
 _NATIVE_CHAIN_SET = re_mod.compile(r'/devices/0/inputs/(0|[1-9][0-9]?)/effects/[0-3]/EffectName(?:/value)?')
+_NATIVE_CHAIN_TAP = re_mod.compile(r'/devices/0/inputs/(0|[1-9][0-9]?)/RecordPreEffects/value')
 _NATIVE_PARAMETER_SET = re_mod.compile(
     r'/devices/\d+/inputs/\d+/(?:preamps/\d+/)?effects/\d+/parameters/\d+/(?:NormalizedValue|StepValue)')
 # A saved insert intent key (MixerDaemon._publish_plugin_commit_inner): slot, field.
@@ -656,12 +658,15 @@ class MixerClient:
         self.multi = False
         self._send_count = 0
 
+    def is_closing(self):
+        closing = getattr(self.writer, "is_closing", None)
+        return self.closed or (callable(closing) and closing())
+
     def send(self, data: bytes):
         """Queue data for sending to this client.  `data` is a UBJS frame
         or NUL-terminated JSON text; the latter goes out as a JSON frame
         while the client is in command_format 1."""
-        closing = getattr(self.writer, "is_closing", None)
-        if not self.closed and callable(closing) and closing():
+        if not self.closed and self.is_closing():
             # The connection broke (a send failed, or the peer went away): asyncio would log
             # "socket.send() raised exception" for every later write. Stop writing to it.
             self.closed = True
@@ -1011,14 +1016,20 @@ class MixerDaemon:
                 self.state.add_runtime_property(path, {'type': 'string', 'readonly': True})
             self._publish_license(path, token, 'string')
 
-    def _chain_admits(self, path, name, token, status='', *, if_plugin=None):
-        first = int(_NATIVE_CHAIN_SET.fullmatch(path)[1])
+    def _chain_admits(self, path, value, token, status='', *, if_plugin=None):
+        tap = _NATIVE_CHAIN_TAP.fullmatch(path)
+        first = int((tap or _NATIVE_CHAIN_SET.fullmatch(path))[1])
         snapshot, current = self._native_chain_ids.get(first, (None, ''))
-        return (snapshot is not None and current == token
-                and self.state.get_value(f'/devices/0/inputs/{first}/NativeChainId') == token
-                and self._chain_snapshot(first) == snapshot
-                and self._native_plugin_backend.accepts_chain_edit(
-                    plugin_slot_from_path(path), name, status, if_plugin=if_plugin))
+        if (snapshot is None or current != token
+                or self.state.get_value(f'/devices/0/inputs/{first}/NativeChainId') != token
+                or self._chain_snapshot(first) != snapshot):
+            return False
+        native = self._native_plugin_backend
+        if tap:
+            return (not self._plugin_publication_active and if_plugin is None
+                    and self.state.get_value('/NativeRecordTapSupported') is True
+                    and native.accepts_record_tap(first, value))
+        return native.accepts_chain_edit(plugin_slot_from_path(path), value, status, if_plugin=if_plugin)
 
     def _publish_native_capabilities(self):
         """Advertise executable providers separately from catalogue and licence status.
@@ -1061,6 +1072,7 @@ class MixerDaemon:
         self._publish_license('/NativeMaxInstances', native.max_instances, 'int')
         self._publish_license('/NativeMaxInserts', getattr(native, 'max_inserts', 1), 'int')
         self._publish_license('/NativeChainSupported', getattr(native, 'chain_supported', False), 'bool')
+        self._publish_license('/NativeRecordTapSupported', hasattr(native, 'accepts_record_tap'), 'bool')
         self._publish_license('/NativeUnisonSupported', getattr(native, 'unison', False), 'bool')
         self._publish_license('/NativeReplacementSupported', native.replacement, 'bool')
         self._publish_license('/NativeDelayCompSupported', getattr(native, 'compensation_supported', False), 'bool')
@@ -1445,28 +1457,38 @@ class MixerDaemon:
             self._send_local_plugin_error(client, path, 'openapollo.invalid_plugin_value', params)
             return False
         mirror = False
-        if client.helper and self.helper_tree:
-            access = self.helper_tree.set_value(path, value, check_only=True)
+        mirror_path = path
+        if self.helper_tree:
+            access = self.helper_tree.set_value(mirror_path, value, check_only=True)
+            if access == 'not_found' and not path.endswith('/value'):
+                mirror_path += '/value'
+                access = self.helper_tree.set_value(mirror_path, value, check_only=True)
             if access == 'read_only':
-                if 'func_id' in params and client.ubjson:
+                if 'func_id' in params:
                     self._send_engine_error(client, path, 'uasrv.read_only', params)
                 return False
             mirror = access == 'ok'
 
-        # Keep synchronous subscriber SETs out until both views agree.
-        self._plugin_publication_active = True
+        # A guard and the actual write must still refer to the same live chain
+        # after access checks. No request waits behind another chain edit.
+        if 'if_chain' in params and not self._chain_admits(path, value, params['if_chain']):
+            self._send_local_plugin_error(client, path, 'openapollo.stale_chain', params)
+            return False
         try:
-            result = native.set_record_tap(channel, value)
-            status, detail = result.status, result.detail
-            if status is Outcome.CONFIRMED:
-                engine_path = path.removesuffix('/value') + '/value' if mirror else path
-                stored = self.state.set(engine_path, value, source_client=client.id if mirror else None,
-                                        hardware=False)
-                if not stored or self.state.get_value(path) is not value:
-                    raise RuntimeError('State tree refused the confirmed record tap')
-                if mirror and self.helper_tree.set_value(path, value) != 'ok':
-                    raise RuntimeError('Helper tree refused the confirmed record tap')
-                return True
+            with self._publishing_chain():
+                result = native.set_record_tap(channel, value)
+                status, detail = result.status, result.detail
+                if status is Outcome.CONFIRMED:
+                    helper_request = client.helper and mirror
+                    engine_path = path.removesuffix('/value') + '/value' if helper_request else path
+                    stored = self.state.set(engine_path, value, source_client=client.id if helper_request else None,
+                                            hardware=False)
+                    if not stored or self.state.get_value(path) is not value:
+                        raise RuntimeError('State tree refused the confirmed record tap')
+                    if mirror and (self.helper_tree.set_value(mirror_path, value) != 'ok'
+                                   or self.helper_tree.get_value(mirror_path) is not value):
+                        raise RuntimeError('Helper tree refused the confirmed record tap')
+                    return True
         except Exception as exc:
             log.exception('Record tap on input %d raised', channel)
             status, detail = Outcome.INDETERMINATE, f'Record tap transaction failed: {exc}'
@@ -1474,8 +1496,6 @@ class MixerDaemon:
                 native.invalidate()
             except Exception:
                 log.exception('Could not invalidate native record tap backend')
-        finally:
-            self._plugin_publication_active = False
         code = 'openapollo.plugin_transaction_failed'
         if status is not Outcome.FAILED:
             transactions.quarantined = True
@@ -3737,6 +3757,10 @@ class MixerDaemon:
                         raw_params[key] = ""
                     else:
                         raw_params[key] = str(param)
+            if (verb == 'set' and 'if_chain' in raw_params and _NATIVE_CHAIN_TAP.fullmatch(path)
+                    and (('data' in msg and 'value' in msg)
+                         or any(k in ('data', 'value', 'url', 'cmd') for k, _ in getattr(msg, 'overwritten', ())))):
+                raw_params['if_chain'] = ''
 
             return Command(
                 verb=verb,
@@ -4035,9 +4059,13 @@ class MixerDaemon:
         resp_params = dict(cmd.raw_params) if cmd.raw_params else {}
         guarded = "if_plugin" in resp_params
         chain = "if_chain" in resp_params
+        # A tap change is synchronous. Do not enqueue an intent to start
+        # printing on a busy engine after its requesting client has left.
+        tap = chain and _NATIVE_CHAIN_TAP.fullmatch(path)
         if (any(str(k).lower().startswith('if_') and k not in ('if_chain', 'if_plugin') for k in resp_params)
-                or chain and (not _valid_native_id(resp_params['if_chain'])
-                              or not _NATIVE_CHAIN_SET.fullmatch(path) or not isinstance(cmd.value, str))
+                or chain and not _valid_native_id(resp_params['if_chain'])
+                or tap and (guarded or type(cmd.value) is not bool or self._native_busy or client.is_closing())
+                or chain and not tap and (not _NATIVE_CHAIN_SET.fullmatch(path) or not isinstance(cmd.value, str))
                 or chain and guarded and (not _valid_native_id(resp_params['if_plugin'])
                                           or not cmd.value or not path.endswith('/value'))):
             self._send_local_plugin_error(client, path, "openapollo.stale_chain", resp_params)
@@ -4335,14 +4363,20 @@ class MixerDaemon:
         Handles and status are runtime metadata. Persist only edit intent; a
         restart still defers plugin restoration until a genuine backend loads it.
         """
+        with self._publishing_chain():
+            self._publish_plugin_commit_inner(events)
+            self._publish_native_delay_status()
+
+    @contextmanager
+    def _publishing_chain(self):
+        """Finish both views of the transaction before issuing the next chain ID."""
         if self._plugin_publication_active:
             raise RuntimeError("Plugin publication is already in progress")
         self._plugin_publication_active = True
         try:
             self._defer_chain_refresh = True
             try:
-                self._publish_plugin_commit_inner(events)
-                self._publish_native_delay_status()
+                yield
             finally:
                 self._defer_chain_refresh = False
             if self._chain_refresh_pending:
