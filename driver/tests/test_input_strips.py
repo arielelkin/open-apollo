@@ -581,7 +581,7 @@ struct pci_dev { struct device dev; };
 struct ua_dsp_ring {
 	unsigned int write_ptr, hw_pos, capacity;
 	u32 reg_base, gen;
-	bool live;
+	bool live, publication_blocked;
 };
 struct ua_dsp_state { struct ua_dsp_ring cmd, resp; bool rings_allocated; };
 struct ua_plugin_host;
@@ -604,6 +604,8 @@ static bool fatal_signal_pending(struct task_struct *t) { (void)t; return false;
 '''
 
 HOST_STUBS = r'''
+static u64 now_ns;
+static u64 ktime_get_boottime_ns(void) { return now_ns++; }
 static bool plugin_rate_ready = true;
 static bool ua_audio_plugin_rate_ready(struct ua_device *ua)
 { (void)ua; return plugin_rate_ready; }
@@ -1612,9 +1614,36 @@ int main(void)
 ''')
 
 
-def test_twin_mkii_duo_analog_only():
-    """Replay the native TB2 DUO cold boot words and pool geometry."""
-    build_host(r'''
+def test_stock_bus_param_sender():
+    """The ordinary sender still waits only on request and posts each word group."""
+    sender = csrc.extract(csrc.source('ua_dsp.c'), 'static int ua_dsp_bus_cmd_send(')
+    fake.run(r'''
+#define ua_dsp_base(dsp) (0x800 * (dsp))
+#define UA_RING_CMD_OFFSET 0x20
+static int waits;
+#define ua_dsp_ring_wait_space(ua, r, n, ms) (waits++, 0)
+''' + sender + r'''
+int main(void)
+{
+	reset();
+	rings_all();
+	mutex_lock(&dev.lock);
+	assert(!ua_dsp_bus_cmd_send(&dev, 1, 21, 6, 1, 0x80000000, false));
+	assert(!waits && nbells == 1 && bells[0] == 2 && target[2] == 1);
+	assert(slots[2][0][0] == 0x001d0004 && slots[2][0][1] == 21);
+	assert(slots[2][0][2] == 0x01000006 && slots[2][0][3] == 0x80000000);
+	assert(!ua_dsp_bus_cmd_send(&dev, 0, 7, 0, 0, 0, true));
+	assert(waits == 1 && nbells == 2 && bells[1] == 0 && target[0] == 1001);
+	fail_put_at = nputs;
+	assert(ua_dsp_bus_cmd_send(&dev, 0, 7, 0, 1, 0, false) == -ENOSPC);
+	assert(waits == 1 && nbells == 2);
+	mutex_unlock(&dev.lock);
+	return 0;
+}
+''')
+
+
+MKII_HOST = r'''
 static int panel_lost_after = -1;
 static bool lose_link;
 static bool ua_mkii_admission_ready(struct ua_device *ua, bool parked)
@@ -1684,6 +1713,169 @@ static int start_mkii(int bad)
 	mutex_unlock(&dev.lock);
 	return ret;
 }
+'''
+
+
+def test_twin_mkii_direct_pair():
+    """Only the simulated host calls the live pair writer."""
+    build_host(MKII_HOST + r'''
+static void live(void)
+{
+	mkii();
+	ua_strips_init(&dev);
+	cold_connect();
+	assert(!start_mkii(0));
+	ua_strips_run(&dev);
+	mutex_lock(&host.mutex);
+	mutex_lock(&dev.lock);
+	assert(!ua_strips_mkii_monitor(&dev));
+	for (unsigned i = 0; i < 2; i++)
+		dev.dsp[i].cmd.write_ptr = pos[2*i] = target[2*i] = 1023;
+	now_ns = 1;
+}
+
+static void retained(void)
+{
+	unsigned puts = nputs;
+
+	assert(ua_strips_mkii_monitor(&dev) == -ENODATA);
+	assert(ua_strips_stop_mkii(&dev) == -EPERM);
+	ua_strips_teardown(&dev, "quiesce");
+	assert(ua_strips_live(&dev) && !host.strips->teardowns && nputs == puts);
+}
+
+static void change(unsigned input, bool on, int before, int after)
+{
+	unsigned puts = nputs, posts = nbells, reads = reg_reads;
+
+	assert(ua_mkii_direct_mask(&dev) == before);
+	assert(!ua_mkii_direct_stage(&dev, input, on));
+	assert(nputs == puts + 4 && nbells == posts);
+	assert(ua_mkii_direct_mask(&dev) == -EBUSY);
+	assert(ua_mkii_direct_stage(&dev, input, on) == -EBUSY);
+	for (unsigned i = 0; i < 2; i++) {
+		for (unsigned side = 0; side < 2; side++) {
+			u32 *w = slots[2*i][(pos[2*i] + side) & 1023];
+
+			assert(w[0] == 0x001d0004 && w[1] == input);
+			assert(w[2] == side << 24 && w[3] == (on ? 0x3f3504f3 : 0));
+			assert(!dev.dspx.bus_coef[i][0][side]);
+		}
+	}
+	assert(!ua_mkii_direct_publish(&dev, true));
+	assert(nbells == posts + 2 && bells[posts & 15] == 2 && bells[(posts+1) & 15] == 0);
+	assert(ua_mkii_direct_publish(&dev, false) == -EINVAL);
+	retained();
+	per_tick = 1;
+	for (unsigned i = 0; i < 4; i++) {
+		assert(ua_mkii_direct_poll(&dev, 100) == -EAGAIN);
+		assert(host.strips->direct.mask == before && ua_mkii_direct_mask(&dev) == -EBUSY);
+		mutex_unlock(&dev.lock);
+		fpga_tick_dsp((i / 2) ^ input);
+		mutex_lock(&dev.lock);
+	}
+	assert(!ua_mkii_direct_poll(&dev, 100));
+	assert(ua_mkii_direct_mask(&dev) == -EBUSY && host.strips->direct.mask == before);
+	assert(!ua_mkii_direct_finish(&dev, true));
+	assert(ua_mkii_direct_mask(&dev) == after);
+	assert(nraw == 2 && direct_calls == 4 && reg_reads == reads && nputs == puts + 4);
+	if (after)
+		retained();
+	else
+		assert(!ua_strips_mkii_monitor(&dev));
+}
+
+int main(void)
+{
+	live();
+	unsigned posts = nbells, puts = nputs;
+	atomic_set(&dev.shutdown, 1);
+	assert(ua_mkii_direct_mask(&dev) == -ENODATA);
+	atomic_set(&dev.shutdown, 0);
+	assert(ua_mkii_direct_stage(&dev, 2, true) == -EINVAL);
+	assert(ua_mkii_direct_stage(&dev, 0, false) == -EALREADY);
+	for (unsigned i = 0; i < 2; i++) {
+		struct ua_dsp_ring *r = &dev.dsp[i].cmd;
+
+		r->gen++;
+		assert(ua_mkii_direct_stage(&dev, 1, true) == -ENODATA);
+		r->gen--;
+		bus_owner[i] = 0;
+		assert(ua_mkii_direct_stage(&dev, 1, true) == -ENODATA);
+		bus_owner[i] = 1;
+		pos[2*i]--;
+		assert(ua_mkii_direct_stage(&dev, 1, true) == -EBUSY);
+		pos[2*i]++;
+	}
+	assert(nputs == puts);
+	for (unsigned i = 0; i < 4; i++) {
+		fail_put_at = nputs + i;
+		assert(ua_mkii_direct_stage(&dev, 0, true) == -ENOSPC);
+		assert(!ua_strips_mkii_monitor(&dev));
+		assert(dev.dsp[0].cmd.write_ptr == 1023 && dev.dsp[1].cmd.write_ptr == 1023);
+	}
+	assert(!ua_mkii_direct_stage(&dev, 0, true));
+	assert(ua_mkii_direct_publish(&dev, false) == -ESTALE);
+	assert(nbells == posts && target[0] == 1023 && target[2] == 1023);
+	assert(dev.dsp[0].cmd.write_ptr == 1023 && dev.dsp[1].cmd.write_ptr == 1023);
+	change(0, true, 0, 1);
+	change(1, true, 1, 3);
+	change(0, false, 3, 2);
+	change(1, false, 2, 0);
+	mutex_unlock(&dev.lock);
+	mutex_unlock(&host.mutex);
+
+	for (unsigned fault = 0; fault <= 11; fault++) {
+		live();
+		assert(!ua_mkii_direct_stage(&dev, 1, true));
+		assert(!ua_mkii_direct_publish(&dev, true));
+		pos[0] = target[0];
+		assert(ua_mkii_direct_poll(&dev, 100) == -EAGAIN);
+		u64 expires = 100;
+		switch (fault) {
+		case 0: expires = 0; break; /* forced withdrawal */
+		case 1: host.epoch++; break;
+		case 2: host.strips->gen++; break;
+		case 3: dev.dsp[1].cmd.gen++; break;
+		case 4: dev.dsp[0].cmd.write_ptr = pos[0] = 2; break;
+		case 5: pos[0] = 0; break; /* consumer regressed */
+		case 6: dev.dsp[1].cmd.live = false; break;
+		case 7: atomic_set(&dev.shutdown, 1); break;
+		case 8: expires = now_ns; break; /* one ring stalled */
+		case 9: expires = now_ns + 2; pos[2] = target[2]; break; /* late drain */
+		case 10: case 11:
+			pos[2] = target[2];
+			assert(!ua_mkii_direct_poll(&dev, expires));
+			if (fault == 11)
+				atomic_set(&dev.shutdown, 1);
+			assert(ua_mkii_direct_finish(&dev, fault == 11) == -EIO);
+			break;
+		}
+		if (fault < 10)
+			assert(ua_mkii_direct_poll(&dev, expires) == (fault >= 8 ? -ETIMEDOUT : -EIO));
+		assert(dev.dsp[0].cmd.publication_blocked && dev.dsp[1].cmd.publication_blocked);
+		assert(!dev.dsp[0].resp.publication_blocked && !dev.dsp[1].resp.publication_blocked);
+		assert(host.dsp[0].quarantined && host.dsp[1].quarantined);
+		assert(ua_mkii_direct_mask(&dev) == -EIO);
+		assert(ua_mkii_direct_stage(&dev, 1, false) == -EIO);
+		retained();
+		mutex_unlock(&dev.lock);
+		mutex_unlock(&host.mutex);
+		/* Do not leave an invalid consumer in the simulator. */
+		pos[0] = target[0];
+		ua_plugin_device_lost(&dev, "removed");
+		assert(!ua_strips_live(&dev));
+	}
+	teardown_host();
+	assert(!k_objects && !dma_live);
+	return 0;
+}
+''')
+
+
+def test_twin_mkii_duo_analog_only():
+    """Replay the native TB2 DUO cold boot words and pool geometry."""
+    build_host(MKII_HOST + r'''
 int main(void)
 {
 	/* The ordinary profile still connects automatically and builds

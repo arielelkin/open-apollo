@@ -721,6 +721,8 @@ static int ua_dsp_ring_put_entry(struct ua_device *ua,
 	struct ua_ring_entry *slot;
 	int ret;
 
+	if (ring->publication_blocked)
+		return -EIO;
 	if (!ua_dsp_ring_free_slots(ring)) {
 		ret = ua_dsp_ring_update_pos(ua, ring);
 		if (ret)
@@ -775,6 +777,8 @@ int ua_dsp_ring_put_words(struct ua_device *ua, struct ua_dsp_ring *ring,
 void ua_dsp_ring_doorbell(struct ua_device *ua, struct ua_dsp_ring *ring,
 			  u32 ring_base)
 {
+	if (ring->publication_blocked)
+		return;
 	/* Ensure all ring writes are visible before doorbell */
 	wmb();
 
@@ -3721,7 +3725,6 @@ int ua_dsp_activate_plugin_chain(struct ua_device *ua)
  * which use mask/value paired writes to mixer setting registers.
  * ---------------------------------------------------------------- */
 
-#define UA_DSP_CMD_BUS_PARAM	0x001D0004
 #define UA_DSP_CMD_INPUT_PARAM	0x001E0004
 #define UA_DSP_CMD_BUS_ENABLE	0x001C0003
 
@@ -3822,18 +3825,10 @@ static int ua_dsp_bus_cmd_send(struct ua_device *ua, unsigned int dsp,
 			       bool wait)
 {
 	struct ua_dsp_state *ds = &ua->dsp[dsp];
-	struct ua_ring_entry entry;
 	int ret;
 
 	if (!ds->rings_allocated)
 		return -ENODEV;
-
-	entry = (struct ua_ring_entry){
-		.word0 = cpu_to_le32(UA_DSP_CMD_BUS_PARAM),
-		.word1 = cpu_to_le32(bus_id),
-		.word2 = cpu_to_le32((side << 24) | param),
-		.word3 = cpu_to_le32(value),
-	};
 
 	if (wait) {
 		ret = ua_dsp_ring_wait_space(ua, &ds->cmd, 1, 50);
@@ -3846,7 +3841,7 @@ static int ua_dsp_bus_cmd_send(struct ua_device *ua, unsigned int dsp,
 	 * it, so this only fails if the DSP has stopped consuming (1023
 	 * entries outstanding) — not after ~1024 fader moves per boot.
 	 */
-	ret = ua_dsp_ring_put_entry(ua, &ds->cmd, &entry);
+	ret = ua_dsp_ring_put_bus(ua, &ds->cmd, bus_id, param, side, value);
 	if (ret)
 		return ret;
 

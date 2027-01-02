@@ -108,6 +108,62 @@ def test_raw_ring_sends():
     csrc.build_and_run(PREFIX + code + MAIN)
 
 
+def test_disconnect_cannot_ring_a_quarantined_command_again():
+    """Keep the original cursor when the GO of an earlier batch is uncertain."""
+    dsp = csrc.source('ua_dsp.c')
+    code = '\n'.join(csrc.extract(dsp, sig) for sig in (
+        'static int ua_dsp_ring_put_entry(', 'void ua_dsp_ring_doorbell(',
+        'int ua_dsp_ring_send_raw(', 'int ua_dsp_disconnect_notify('))
+    csrc.build_and_run(r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <errno.h>
+typedef uint32_t u32;
+typedef uint8_t u8;
+#define UA_RING_CMD_OFFSET 0
+#define UA_RING_DMA_REF (1U << 31)
+#define UA_RING_ENTRIES_PER_PAGE 256
+#define UA_RING_ENTRY_SIZE 16
+#define UA_RING_DOORBELL 36
+#define UA_RING_WRITE_PTR 32
+#define UA_DSP_CMD_FINALIZE 0x00100002
+#define cpu_to_le32(v) (v)
+#define dev_dbg(...) ((void)0)
+#define wmb() ((void)0)
+struct ua_ring_entry { u32 word0, word1, word2, word3; };
+struct ua_dsp_ring { void *pages[1]; unsigned int write_ptr, capacity; bool publication_blocked; };
+struct ua_dsp_state { struct ua_dsp_ring cmd; bool rings_allocated; };
+struct ua_device { unsigned int num_dsps; bool dsps_connected; struct ua_dsp_state dsp[1]; };
+static const bool ua_kext_connect = true;
+static int writes;
+static u32 ua_dsp_base(unsigned int n) { return n * 128; }
+static u32 ua_dsp_connect_date(void) { return 123; }
+static unsigned int ua_dsp_ring_free_slots(struct ua_dsp_ring *r) { return r->capacity - 1; }
+static int ua_dsp_ring_update_pos(struct ua_device *u, struct ua_dsp_ring *r)
+{ (void)u; (void)r; assert(0); return -EIO; }
+static void ua_write(struct ua_device *u, u32 offset, u32 v)
+{ (void)u; (void)offset; (void)v; writes++; }
+''' + code + r'''
+int main(void)
+{
+	struct ua_ring_entry page[256] = {0};
+	struct ua_device ua = { .num_dsps = 1, .dsps_connected = true };
+	struct ua_dsp_ring *r = &ua.dsp[0].cmd;
+
+	ua.dsp[0].rings_allocated = true;
+	*r = (struct ua_dsp_ring){ .pages = {page}, .capacity = 256 };
+	assert(!ua_dsp_disconnect_notify(&ua));
+	assert(writes == 2 && r->write_ptr == 1 && page[0].word0 == UA_DSP_CMD_FINALIZE);
+	r->publication_blocked = true;
+	assert(ua_dsp_disconnect_notify(&ua) == -EIO);
+	ua_dsp_ring_doorbell(&ua, r, 0);
+	assert(writes == 2 && r->write_ptr == 1 && !page[1].word0);
+	return 0;
+}
+''')
+
+
 def test_internal_callers_send_inline_entries():
     """Every driver caller of ua_dsp_ring_send_raw() passes an inline
     command constant (bit 31 clear)."""

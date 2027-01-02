@@ -71,6 +71,7 @@
 #include <linux/moduleparam.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 #include <sound/core.h>
 #include <sound/info.h>
@@ -846,7 +847,20 @@ struct ua_strip {
 	unsigned int ack_ms;
 };
 
+/* Only the one cold pass establishes the binding. A failed live pair
+ * retains its old mask for diagnosis but can never authorize another edit.
+ */
+struct ua_mkii_direct {
+	u64 epoch;
+	u32 strip_gen, gen[2];
+	unsigned int start[2], end[2], pending[2];
+	u8 mask, target;
+	enum { UA_DIRECT_IDLE, UA_DIRECT_STAGED, UA_DIRECT_PUBLISHED,
+	       UA_DIRECT_DRAINED, UA_DIRECT_UNKNOWN } state;
+};
+
 struct ua_strips {
+	struct ua_mkii_direct direct;
 	enum ua_strips_state state;
 	const char *off_why;
 	struct ua_cat_entry *mod[UA_STRIP_MODS];	/* catalog references */
@@ -1079,30 +1093,51 @@ bool ua_strips_live(struct ua_device *ua)
 	return st && st->state == UA_STRIPS_LIVE;
 }
 
-/* A live pass proves both command rings drained. Check that the retained
- * routing state still has both analog control-room sends off.
+/* Always require the original zero cache and owner, including while
+ * inspecting a live send. The replay cache is never a hardware receipt.
  */
-int ua_strips_mkii_monitor(struct ua_device *ua)
+static bool ua_mkii_direct_bound(struct ua_device *ua, const struct ua_strips *st)
 {
-	struct ua_plugin_host *h = ua->host;
-	struct ua_strips *st = h ? h->strips : NULL;
 	unsigned int i;
 
-	lockdep_assert_held(&ua->lock);
-	if (!ua->mkii_duplex || !st || !ua->dsps_connected ||
-	    st->state != UA_STRIPS_LIVE || st->epoch != h->epoch ||
+	if (atomic_read(&ua->shutdown) || !ua->mkii_duplex ||
+	    ua->num_dsps != 2 || !ua->dsps_connected ||
+	    st->state != UA_STRIPS_LIVE || st->epoch != ua->host->epoch ||
+	    st->direct.epoch != st->epoch || st->direct.strip_gen != st->gen ||
 	    st->n_mic != 2 || st->n != 2)
-		return -ENODATA;
+		return false;
 	for (i = 0; i < 2; i++) {
 		const struct ua_strip *strip = &st->strip[i];
+		const struct ua_dsp_ring *r = &ua->dsp[i].cmd;
 
-		if (!ua_plugin_dsp_admitted(ua, i) ||
+		if (!ua_plugin_dsp_admitted(ua, i) || !ua->dsp[i].rings_allocated ||
+		    !r->live || !r->capacity || r->gen != st->direct.gen[i] ||
 		    strip->kind != UA_STRIP_KIND_MIC || strip->input != i ||
 		    strip->synch != i || strip->state != UA_STRIP_LIVE ||
 		    !ua_dsp_cr_matches(ua, strip->synch, 0))
-			return -ENODATA;
+			return false;
 	}
-	return 0;
+	return true;
+}
+
+int ua_mkii_direct_mask(struct ua_device *ua)
+{
+	struct ua_strips *st = ua->host ? ua->host->strips : NULL;
+
+	lockdep_assert_held(&ua->lock);
+	if (!st)
+		return -ENODATA;
+	if (st->direct.state == UA_DIRECT_UNKNOWN)
+		return -EIO;
+	if (st->direct.state != UA_DIRECT_IDLE)
+		return -EBUSY;
+	return ua_mkii_direct_bound(ua, st) ? st->direct.mask : -ENODATA;
+}
+
+/* Ordinary PCM, panel controls and manual stop require confirmed silence. */
+int ua_strips_mkii_monitor(struct ua_device *ua)
+{
+	return ua_mkii_direct_mask(ua) == 0 ? 0 : -ENODATA;
 }
 
 /*
@@ -1749,6 +1784,177 @@ static int ua_strips_upload(struct ua_device *ua, struct ua_strips *st,
 	return 0;
 }
 
+/* The cold pass alone uses the cached setter, with a fresh link check
+ * before each zero. A live pair only stages uncached parameter-0 words.
+ */
+static int ua_mkii_cr_pair(struct ua_device *ua, u32 bus, const struct ua_mkii_direct *live)
+{
+	unsigned int side;
+	int ret;
+
+	if (bus >= 2)
+		return -EINVAL;
+	for (side = 0; side < 2; side++) {
+		if (live) {
+			u32 gain = live->target & BIT(bus) ? 0x3f3504f3 : 0;
+
+			ret = ua_dsp_ring_put_bus(ua, &ua->dsp[1].cmd, bus, 0, side, gain);
+			if (!ret)
+				ret = ua_dsp_ring_put_bus(ua, &ua->dsp[0].cmd, bus, 0, side, gain);
+		} else {
+			if (!ua->dsp[1].rings_allocated || !ua->host->payload_ready(ua, false))
+				return -EIO;
+			ret = ua_dsp_set_bus_param(ua, bus, 0, side, 0);
+		}
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* No device can see staged entries until the first doorbell. */
+static void ua_mkii_direct_undo(struct ua_device *ua, struct ua_mkii_direct *d)
+{
+	ua->dsp[0].cmd.write_ptr = d->start[0];
+	ua->dsp[1].cmd.write_ptr = d->start[1];
+	d->state = UA_DIRECT_IDLE;
+}
+
+int ua_mkii_direct_stage(struct ua_device *ua, unsigned int input, bool on)
+{
+	struct ua_mkii_direct *d;
+	unsigned int i;
+	int mask, ret;
+
+	if (input >= 2)
+		return -EINVAL;
+	mask = ua_mkii_direct_mask(ua);
+	if (mask < 0)
+		return mask;
+	lockdep_assert_held(&ua->host->mutex);
+	if (!!(mask & BIT(input)) == on)
+		return -EALREADY;
+	if (atomic_read(&ua->shutdown))
+		return -ENODEV;
+	d = &ua->host->strips->direct;
+	for (i = 0; i < 2; i++) {
+		struct ua_dsp_ring *r = &ua->dsp[i].cmd;
+
+		ret = ua_dsp_ring_update_pos(ua, r);
+		if (ret)
+			return ret;
+		if (ua_dsp_ring_pending(r) || ua_dsp_ring_free_slots(r) < 4)
+			return -EBUSY;
+		d->start[i] = r->write_ptr;
+		d->end[i] = (r->write_ptr + 2) & (r->capacity - 1);
+		d->pending[i] = 2;
+	}
+	d->target = mask ^ BIT(input);
+	ret = ua_mkii_cr_pair(ua, input, d);
+	if (ret) {
+		ua_mkii_direct_undo(ua, d);
+		return ret;
+	}
+	d->state = UA_DIRECT_STAGED;
+	return 0;
+}
+
+/* No POSITION reads or waits in the caller's final fence. There is no
+ * atomic hardware commit across DSPs. Once published, always finish proof.
+ */
+int ua_mkii_direct_publish(struct ua_device *ua, bool allowed)
+{
+	struct ua_strips *st = ua->host->strips;
+	struct ua_mkii_direct *d = &st->direct;
+
+	lockdep_assert_held(&ua->host->mutex);
+	lockdep_assert_held(&ua->lock);
+	if (d->state != UA_DIRECT_STAGED)
+		return -EINVAL;
+	if (!allowed || atomic_read(&ua->shutdown) || !ua_mkii_direct_bound(ua, st) ||
+	    ua->dsp[0].cmd.write_ptr != d->end[0] || ua->dsp[1].cmd.write_ptr != d->end[1]) {
+		ua_mkii_direct_undo(ua, d);
+		return -ESTALE;
+	}
+	d->state = UA_DIRECT_PUBLISHED;
+	ua_dsp_ring_doorbell(ua, &ua->dsp[1].cmd, ua->dsp[1].cmd.reg_base);
+	ua_dsp_ring_doorbell(ua, &ua->dsp[0].cmd, ua->dsp[0].cmd.reg_base);
+	return 0;
+}
+
+static int ua_mkii_direct_unknown(struct ua_device *ua, int ret)
+{
+	unsigned int i;
+
+	ua->host->strips->direct.state = UA_DIRECT_UNKNOWN;
+	for (i = 0; i < 2; i++) {
+		/* Even a disconnect date appended during quiesce could
+		 * re-publish a missed doorbell. Neutralizing to POSITION
+		 * and stopping DMA remain independent of submissions.
+		 */
+		ua->dsp[i].cmd.publication_blocked = true;
+		ua_plugin_quarantine(ua, i, "unconfirmed direct send", ret);
+	}
+	return ret;
+}
+
+int ua_mkii_direct_poll(struct ua_device *ua, u64 expires_ns)
+{
+	struct ua_strips *st = ua->host->strips;
+	struct ua_mkii_direct *d = &st->direct;
+	unsigned int i;
+	int ret = -EIO;
+
+	lockdep_assert_held(&ua->host->mutex);
+	lockdep_assert_held(&ua->lock);
+	if (d->state != UA_DIRECT_PUBLISHED)
+		return -EINVAL;
+	if (!expires_ns || atomic_read(&ua->shutdown) || !ua_mkii_direct_bound(ua, st))
+		goto unknown;
+	for (i = 0; i < 2; i++) {
+		struct ua_dsp_ring *r = &ua->dsp[i].cmd;
+		unsigned int pending;
+
+		if (ktime_get_boottime_ns() >= expires_ns)
+			goto timeout;
+		if (r->write_ptr != d->end[i] || ua_dsp_ring_update_pos(ua, r))
+			goto unknown;
+		pending = ua_dsp_ring_pending(r);
+		if (pending > d->pending[i])
+			goto unknown;
+		d->pending[i] = pending;
+	}
+	if (ktime_get_boottime_ns() >= expires_ns)
+		goto timeout;
+	if (atomic_read(&ua->shutdown))
+		goto unknown;
+	if (d->pending[0] || d->pending[1])
+		return -EAGAIN;
+	d->state = UA_DIRECT_DRAINED;
+	return 0;
+
+timeout:
+	ret = -ETIMEDOUT;
+unknown:
+	return ua_mkii_direct_unknown(ua, ret);
+}
+
+int ua_mkii_direct_finish(struct ua_device *ua, bool transport_valid)
+{
+	struct ua_strips *st = ua->host->strips;
+	struct ua_mkii_direct *d = &st->direct;
+
+	lockdep_assert_held(&ua->host->mutex);
+	lockdep_assert_held(&ua->lock);
+	if (d->state != UA_DIRECT_DRAINED)
+		return -EINVAL;
+	if (!transport_valid || !ua_mkii_direct_bound(ua, st))
+		return ua_mkii_direct_unknown(ua, -EIO);
+	d->mask = d->target;
+	d->state = UA_DIRECT_IDLE;
+	return 0;
+}
+
 /*
  * The MkII DUO hosts both inputs on DSP 1. Zero gain on parameter 0 mutes the
  * control-room send on the strip owner and DSP 0, leaving the record
@@ -1761,17 +1967,20 @@ static int ua_mkii_route_strip(struct ua_device *ua, u32 bus)
 	struct ua_plugin_host *h = ua->host;
 	u32 gen[2] = { ua->dsp[0].cmd.gen, ua->dsp[1].cmd.gen };
 	u64 epoch = h->epoch;
-	unsigned int side;
 	int ret;
 
 	lockdep_assert_held(&ua->lock);
-	for (side = 0; side < 2; side++) {
-		if (!ua->dsp[1].rings_allocated || !h->payload_ready(ua, false))
-			return -EIO;
-		ret = ua_dsp_set_bus_param(ua, bus, 0, side, 0);
-		if (ret)
-			return ret;
+	if (!bus) {
+		struct ua_mkii_direct *d = &h->strips->direct;
+
+		d->epoch = epoch;
+		d->strip_gen = h->strips->gen;
+		d->gen[0] = gen[0];
+		d->gen[1] = gen[1];
 	}
+	ret = ua_mkii_cr_pair(ua, bus, NULL);
+	if (ret)
+		return ret;
 	if (!ua->dsp[0].rings_allocated || !h->payload_ready(ua, false))
 		return -EIO;
 	ret = ua_dsp_ring_send_raw(ua, 0, UA_STRIP_CMD_INPUT, bus,
@@ -2025,6 +2234,11 @@ void ua_strips_teardown(struct ua_device *ua, const char *why)
 		return;
 	lockdep_assert_held(&ua->lock);
 
+	/* Strip removal cannot silence an active or unproven send. Retain
+	 * the resources. Device loss has its own no-command forget path.
+	 */
+	if (st->direct.mask || st->direct.state != UA_DIRECT_IDLE)
+		return;
 	if (st->state == UA_STRIPS_ARMED) {
 		st->state = UA_STRIPS_IDLE;
 		return;

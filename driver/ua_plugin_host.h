@@ -113,6 +113,15 @@ int ua_dsp_ring_update_pos(struct ua_device *ua, struct ua_dsp_ring *ring);
 unsigned int ua_dsp_ring_pending(const struct ua_dsp_ring *ring);
 int ua_dsp_ring_put_words(struct ua_device *ua, struct ua_dsp_ring *ring,
 			  u32 w0, u32 w1, u32 w2, u32 w3);
+/* One SEL130 word group. No cache update, wait or doorbell. */
+#define UA_DSP_CMD_BUS_PARAM	0x001D0004
+static inline int ua_dsp_ring_put_bus(struct ua_device *ua, struct ua_dsp_ring *ring,
+				      u32 bus, u32 param, u32 side, u32 value)
+{
+	return ua_dsp_ring_put_words(ua, ring, UA_DSP_CMD_BUS_PARAM, bus,
+				     (side << 24) | param, value);
+}
+
 void ua_dsp_ring_doorbell(struct ua_device *ua, struct ua_dsp_ring *ring,
 			  u32 ring_base);
 void ua_dsp_ring_program(struct ua_device *ua, struct ua_dsp_ring *ring,
@@ -428,6 +437,23 @@ int ua_strips_restore(struct ua_device *ua, struct ua_xact *x,
 bool ua_strips_live(struct ua_device *ua);		/* ua->lock */
 int ua_strips_mkii_monitor(struct ua_device *ua); /* ua->lock, zero or -errno */
 void ua_strips_proc(struct ua_device *ua, struct snd_info_buffer *buf);
+
+/* MkII DUO, ua->lock. Mask bits 0/1 are confirmed sends. An invalid
+ * binding, busy pair or unknown outcome returns a negative errno.
+ * Writers also hold host->mutex throughout. Keep ua->lock from stage
+ * through publish. The caller supplies the final PCM fence and either
+ * publishes both rings inside it or passes false to undo staging.
+ * Drop ua->lock between polls. -EAGAIN means still pending. A zero
+ * BOOTTIME deadline abandons proof without MMIO, quarantining both DSPs.
+ * A successful poll proves consumption only. Without releasing ua->lock,
+ * finish inside the final transport fence. It must still be safe to rely
+ * on both command endpoints, even if the caller now owes a zero send.
+ */
+int ua_mkii_direct_mask(struct ua_device *ua);
+int ua_mkii_direct_stage(struct ua_device *ua, unsigned int input, bool on);
+int ua_mkii_direct_publish(struct ua_device *ua, bool allowed);
+int ua_mkii_direct_poll(struct ua_device *ua, u64 expires_ns);
+int ua_mkii_direct_finish(struct ua_device *ua, bool transport_valid);
 
 /* ---- epoch and quarantine (ua_plugin_host.c) ---- */
 void ua_plugin_epoch_bump(struct ua_device *ua, const char *why); /* ua->lock */

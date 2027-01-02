@@ -975,6 +975,7 @@ struct ua_dsp_ring {
 	u32 reg_base;               /* BAR0 offset of this ring's registers */
 	u32 gen;                    /* bumped when a resync abandons entries */
 	bool live;                  /* indices valid since the last (re)program */
+	bool publication_blocked;   /* never advance an unconfirmed command again */
 };
 
 struct ua_dsp_state {
