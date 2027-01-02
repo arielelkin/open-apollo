@@ -1556,6 +1556,7 @@ struct ua_mkii_output {
 	u64 manual;     /* last panel change other than the requested field */
 	u32 rd;         /* highest mailbox acknowledgement during a request */
 	u32 gain_mask;  /* ordinary lanes eligible on the latest page */
+	u32 relay;      /* requested source/PAD grant bit, otherwise zero */
 	struct ua_mkii_setting batch[3]; /* observable field first */
 	u64 pending;    /* exact settings expected on the zero pass */
 	unsigned int count, channel;
@@ -1934,7 +1935,7 @@ int ua_audio_reprogram_dma(struct ua_device *ua);
 int ua_audio_init(struct ua_device *ua);
 bool ua_mkii_mute_pcm_ready(struct ua_device *ua);
 void ua_mkii_mute_observe(struct ua_device *ua);
-enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since);
+enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since, u32 *relays);
 bool ua_mkii_mute_sequence(struct ua_device *ua, u32 wr, u32 rd);
 int ua_mkii_mute_init(struct ua_device *ua);
 bool ua_mkii_audio_options_ok(void);

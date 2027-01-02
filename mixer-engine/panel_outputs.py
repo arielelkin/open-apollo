@@ -31,12 +31,19 @@ GAINS = {
     "gain1": (8, "preamp_0_gain", 65),
     "gain2": (9, "preamp_1_gain", 65),
 }
+SOURCES = ("source1", "source2")
+PADS = ("pad1", "pad2")
+RELAY_MOTION = {"hp1_level_raw", "front_panel_focus", "front_panel_input"}
 ACTIONS = {
     **OUTPUTS, **GAINS,
     "lowcut1": (12, "preamp_0_lowcut", 1),
     "lowcut2": (13, "preamp_1_lowcut", 1),
     "phase1": (14, "preamp_0_phase", 1),
     "phase2": (15, "preamp_1_phase", 1),
+    "source1": (16, "preamp_0_micline", 1),
+    "source2": (17, "preamp_1_micline", 1),
+    "pad1": (18, "preamp_0_pad", 1),
+    "pad2": (19, "preamp_1_pad", 1),
 }
 
 
@@ -45,6 +52,11 @@ def _now():
 
 
 def _raw_value(key, text, *, expected=False):
+    if key in SOURCES:
+        # The URL carries a bare name. The SET payload is a JSON string.
+        if expected:
+            return {"Mic": 0, "Line": 1}.get(text)
+        return {'"Mic"': 0, '"Line"': 1}.get(text)
     if key in GAINS:
         if expected and text == "0.0":
             return 0
@@ -66,6 +78,7 @@ class PanelOutputs(LocalMonitor):
         super().__init__(observer, path, write)
         self.preamps = preamps
         self.gain_mask = None
+        self.relay_mask = 0
         mon = observer.profile.mon
         self.actions = {
             mon + "/CRMonitorLevel/value": "level",
@@ -75,9 +88,12 @@ class PanelOutputs(LocalMonitor):
             mon + "/MixToMono/value": "mono",
         }
         if preamps:
-            for base, fields in zip(observer.profile.inputs, PREAMPS, strict=True):
+            for base, fields, source, pad in zip(
+                    observer.profile.inputs, PREAMPS, SOURCES, PADS, strict=True):
                 for name, key in fields.items():
                     self.actions[f"{base}/preamps/0/{name}/value"] = key
+                self.actions[f"{base}/IOType/value"] = source
+                self.actions[f"{base}/preamps/0/Pad/value"] = pad
         for path, action in self.actions.items():
             observer.state.get_prop_dict(path)["panel_action"] = action
         self.sample_ns = 0
@@ -96,8 +112,16 @@ class PanelOutputs(LocalMonitor):
         """A stalled page or a STOP can revoke a grant without a new sample."""
         if not self._live(_now()) or not self.observer.source.outputs_since:
             self.withdraw()
-            if self.busy and (not self.started or self.confirmations):
-                self.lost = True
+            if self.busy:
+                self._withdraw_dispatch()
+
+    def _withdraw_dispatch(self):
+        # A busy driver normally suppresses both masks. Once an eligible
+        # target has returned, another withdrawal breaks continuation even
+        # if the page was armed too early to count as a fresh confirmation.
+        self.dispatch_withdrawn = True
+        self.changed |= self.target_relay_mask is not None
+        self.lost |= not self.started or bool(self.confirmations)
 
     def _grant(self, values, nonce):
         if self.first_grant_ns is None:
@@ -107,11 +131,37 @@ class PanelOutputs(LocalMonitor):
         keys = list(OUTPUTS)
         if self.preamps:
             self.gain_mask = self.observer.source.gain_mask
+            self.relay_mask = self.observer.source.relay_mask
             for i, fields in enumerate(PREAMPS):
                 if self.gain_mask & (1 << i):
                     keys.extend(fields.values())
+                if self.relay_mask & (1 << i):
+                    keys.append(SOURCES[i])
+                if self.relay_mask & (4 << i):
+                    keys.append(PADS[i])
         self.offered_keys = keys
         self._offer(" ".join([nonce, "mixer" if self.preamps else "outputs", *keys]))
+
+    def _same_masks(self):
+        source = self.observer.source
+        return not self.preamps or (self.gain_mask == source.gain_mask
+                                    and self.relay_mask == source.relay_mask)
+
+    def _observe_masks(self, source, at_target):
+        # A busy driver suppresses both masks throughout a relay pulse.
+        if not self.preamps or not source.outputs_since:
+            return
+        expected = self.relay_mask
+        if at_target:
+            if self.target_relay_mask is None:
+                # Only parking MON, crossing a gain limit or changing a
+                # source can change which relays are physically eligible.
+                allowed = (TwinMkII.possible_relays(self.baseline)
+                           ^ TwinMkII.possible_relays(self.target))
+                self.changed |= bool((expected ^ source.relay_mask) & ~allowed)
+                self.target_relay_mask = source.relay_mask
+            expected = self.target_relay_mask
+        self.changed |= self.gain_mask != source.gain_mask or expected != source.relay_mask
 
     def sample(self, values):
         if self.invalid:
@@ -125,30 +175,45 @@ class PanelOutputs(LocalMonitor):
                  and self.observer.profile.can_control_outputs(values))
         if self.busy:
             self.lost |= gap or not valid
+            if not source.outputs_since:
+                self._withdraw_dispatch()
+            if self.lost:
+                # Passive samples can omit the raw gain fields entirely.
+                if self.pending is not None and not self.pending.done():
+                    self.pending.set_result(None)
+                return
             self._observe(values)
         elif not valid or not source.outputs_since:
             self.withdraw()
         elif (gap or not self.offer or source.outputs_since > self.generation
-              or (self.preamps and self.gain_mask != source.gain_mask)
+              or not self._same_masks()
               or self.baseline != values):
             self._grant(values, secrets.token_hex(16))
 
     def _observe(self, values):
         """Track the addressed field even while the worker is in the ioctl."""
         source = self.observer.source
+        # ALSA can still be verifying the card after the worker starts.
+        # Remember a withdrawal through its final check even if the same
+        # values return. During the ioctl the driver normally suppresses
+        # its offer, so this latch alone cannot invalidate confirmation.
+        self.dispatch_withdrawn |= (values != self.baseline or not self._same_masks() or
+                                    not 0 < source.outputs_since <= self.generation)
         if not self.started:
-            self.lost |= (values != self.baseline or
-                          (self.preamps and self.gain_mask != source.gain_mask) or
-                          not 0 < source.outputs_since <= self.generation)
             return
         # The driver records even a manual change and return between polls.
         # An independent physical edit also cancels a held knob's next step.
         physical = source.manual_generation > self.generation
         self.changed |= physical
-        # A busy driver suppresses all capabilities until the post completes.
-        if self.preamps and source.outputs_since and self.gain_mask != source.gain_mask:
-            self.changed = True
-        if all(values[k] == self.target[k] for k in self.fields):
+        at_target = all(values[k] == self.target[k] for k in self.fields)
+        self._observe_masks(source, at_target)
+        if self.relay:
+            expected = self.target if at_target else self.baseline
+            self.lost |= self.seen and not at_target
+            self.lost |= any(values[k] != expected[k] for k in expected if k not in RELAY_MOTION)
+            self.changed |= values != expected
+            self.seen |= at_target
+        elif at_target:
             self.seen = True
             self.changed |= values != self.target
         elif self.seen:
@@ -159,16 +224,18 @@ class PanelOutputs(LocalMonitor):
         if self.pending is None or self.sample_ns < self.completed:
             return
         self.confirmations += 1
-        # A successful ioctl already observed the target twice. A later
-        # physical turn can precede our first poll, even back to baseline.
-        # Only the driver's independent movement marker proves that case.
-        self.lost |= not (self.seen or physical) or source.outputs_since <= self.generation
+        self.measured = values.copy()
+        # A physical turn can precede our first poll after a successful
+        # ioctl. Only the driver can prove it. A relay still needs the
+        # exact target on both fresh samples.
+        confirmed = at_target if self.relay else self.seen or physical
+        self.lost |= not confirmed or source.outputs_since <= self.generation
         if not self.pending.done() and (self.lost or self.confirmations >= 2):
             self.pending.set_result(None)
 
     def output_ready(self):
-        return (self._live(_now()) and not (self.busy and self.lost)
-                and (not self.preamps or self.gain_mask == self.observer.source.gain_mask)
+        return (self._live(_now()) and not (self.busy and (self.lost or self.dispatch_withdrawn))
+                and self._same_masks()
                 and 0 < self.observer.source.outputs_since <= self.generation)
 
     def _dispatch(self, operation, target, deadline):
@@ -214,10 +281,12 @@ class PanelOutputs(LocalMonitor):
         elif key in GAINS:
             self.target[field + "_raw"] = target - 9
         self.fields = [k for k in self.target if self.target[k] != self.baseline[k]]
+        self.relay = key in SOURCES or key in PADS
+        self.target_relay_mask = None
         self.dispatched = {k: v for k, v in self.dispatched.items() if v > now}
         self.attempt = attempt
         self.dispatched[attempt] = deadline
-        self.started = self.lost = self.seen = self.changed = False
+        self.dispatch_withdrawn = self.started = self.lost = self.seen = self.changed = False
         self.confirmations = 0
         self.busy = True
         self.idle.clear()
@@ -257,7 +326,7 @@ class PanelOutputs(LocalMonitor):
             if self.lost or not self._live(now) or now >= limit:
                 raise OSError("output receipt lost")
             if not self.changed:
-                self._grant(self.target, next_nonce)
+                self._grant(self.measured, next_nonce)
         except BaseException:
             # A client can disappear while reading a definite refusal.
             # Only an operation that may have reached the device is ambiguous.

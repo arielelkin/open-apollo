@@ -9277,7 +9277,7 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	u32 rb[UA_MIXER_RB_WORDS];
 	u64 generation, sample_ns, since, manual;
 	enum ua_mkii_offer offer;
-	u32 gain_mask;
+	u32 gain_mask, relays;
 	bool seen;
 	int direct;
 
@@ -9285,7 +9285,7 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	direct = ua->mkii_duplex ? ua_strips_mkii_monitor(ua) : -ENODATA;
 	generation = ua->mixer_rb_generation;
 	sample_ns = ua->mkii_panel_sample_ns;
-	offer = ua_mkii_mute_offer(ua, &since);
+	offer = ua_mkii_mute_offer(ua, &since, &relays);
 	manual = ua->mkii_output.manual;
 	gain_mask = offer == UA_MKII_PANEL && since ? ua->mkii_output.gain_mask : 0;
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
@@ -9322,9 +9322,11 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 			snd_iprintf(buf, "mute since %llu\n", since);
 		else if (offer == UA_MKII_OUTPUTS || offer == UA_MKII_PANEL)
 			snd_iprintf(buf, "outputs since %llu manual %llu\n", since, manual);
-		if (offer == UA_MKII_PANEL)
+		if (offer == UA_MKII_PANEL) {
 			snd_iprintf(buf, "gains mask %u raw %u %u\n", gain_mask,
 				    UA_RB_PREAMP_GAINC(rb[3], 0), UA_RB_PREAMP_GAINC(rb[3], 1));
+			snd_iprintf(buf, "relays mask %u\n", relays);
+		}
 		snd_iprintf(buf, "direct monitor %s\n", direct == 0 ? "off" : "unknown");
 		snd_iprintf(buf, "monitor raw %u mute %u dim %u mono %u\n",
 			    UA_RB_MON_VOLUME(rb[2]), UA_RB_MON_MUTE(rb[2]),

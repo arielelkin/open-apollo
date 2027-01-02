@@ -288,14 +288,17 @@ def test_preamp_lease_shares_outputs_and_rechecks_after_binding(synthetic_alsa):
     lib, source, _ = synthetic_alsa
     ready = Mock(return_value=True)
     with panel_alsa.control(SYNTHETIC_CARD, source, outputs=True, preamps=True, output_ready=ready) as write:
-        for op, target in [(8, 65), (9, 10), (12, 1), (13, 0), (14, 0), (15, 1), (2, 1)]:
+        edits = [(8, 65), (9, 10), (12, 1), (13, 0), (14, 0), (15, 1),
+                 (16, 1), (17, 0), (18, 0), (19, 1), (2, 1)]
+        for op, target in edits:
             assert write(op, target, GENERATION, DEADLINE)
             calls = lib.snd_ctl_elem_value_set_integer64.call_args_list
             assert [entry.args[2].value for entry in calls] == [op, target, GENERATION, DEADLINE]
             lib.snd_ctl_elem_value_set_integer64.reset_mock()
         ready.return_value = False
         assert write(8, 10, GENERATION, DEADLINE) is False
-        assert lib.snd_ctl_elem_write.call_count == 7
+        assert write(16, 1, GENERATION, DEADLINE) is False
+        assert lib.snd_ctl_elem_write.call_count == len(edits)
     lib.snd_ctl_elem_lock.assert_called_once()
     lib.snd_ctl_close.assert_called_once()
 

@@ -21,6 +21,7 @@ HP = "/devices/0/outputs/5"
     pytest.param("artwork", id="artwork-engine"),
     pytest.param("override", id="manual-engine"),
     pytest.param("gains", id="gains-both-layouts"),
+    pytest.param("relays", id="relays-both-layouts"),
 ])
 def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
     from panel_outputs import PanelOutputs
@@ -32,6 +33,7 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
     if console and not binary:
         pytest.skip("set OA_TEST_PANEL_LOCAL to the matching Console binary")
     source = observer.source
+    source.relay_mask = 0
     values, meters = source.sample
     values.update(preamp_0_48v=False, preamp_1_48v=False, preamp_0_link=False, preamp_1_link=False)
     if console == "gains":
@@ -39,6 +41,12 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
         values.update(front_panel_focus="monitor",
                       preamp_0_micline=False, preamp_0_gain=38, preamp_0_gain_raw=29,
                       preamp_1_micline=True, preamp_1_gain=0, preamp_1_gain_raw=0)
+    if console == "relays":
+        source.gain_mask = source.relay_mask = 3
+        values.update(front_panel_focus="unset", front_panel_input=1,
+                      monitor_mute=True, monitor_mono=False, monitor_dim=False,
+                      preamp_0_micline=True, preamp_0_pad=False, preamp_0_gain=47, preamp_0_gain_raw=38,
+                      preamp_1_micline=True, preamp_1_pad=False, preamp_1_gain=37, preamp_1_gain_raw=28)
     if console == "artwork":
         values.update(monitor_level_raw=32, monitor_level_tapered=monitor_hw_to_tapered(32))
     if console == "override":
@@ -89,8 +97,10 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
                      6: "monitor_dim", 7: "monitor_mono",
                      8: "preamp_0_gain", 9: "preamp_1_gain",
                      12: "preamp_0_lowcut", 13: "preamp_1_lowcut",
-                     14: "preamp_0_phase", 15: "preamp_1_phase"}[operation]
-            values[field] = bool(target) if operation in (2, 6, 7, 12, 13, 14, 15) else target
+                     14: "preamp_0_phase", 15: "preamp_1_phase",
+                     16: "preamp_0_micline", 17: "preamp_1_micline",
+                     18: "preamp_0_pad", 19: "preamp_1_pad"}[operation]
+            values[field] = target if operation in (1, 5, 8, 9) else bool(target)
             if operation in (8, 9):
                 values[field + "_raw"] = target - 9
             if operation == 1:
@@ -100,6 +110,8 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
                     source.manual_generation = source.generation + 1
                     target = values["monitor_level_raw"] = 2
                 values["monitor_level_tapered"] = monitor_hw_to_tapered(target)
+            if console == "relays":
+                source.relay_mask = observer.profile.possible_relays(values)
             source.outputs_since = source.generation + 1
 
         def write(operation, target, generation, deadline):
@@ -107,7 +119,7 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
             asyncio.run_coroutine_threadsafe(finish_write(operation, target), loop).result(timeout=2)
             return True
 
-        async with PanelOutputs(observer, path, write, preamps=console == "gains") as owner:
+        async with PanelOutputs(observer, path, write, preamps=console in ("gains", "relays")) as owner:
             service = asyncio.create_task(observer.start())
             try:
                 while observer.server is None or not owner.server.is_serving():
@@ -124,6 +136,53 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
                            CONSOLE_RESOURCES=str(TOOL.parent.parent /
                                                  "console-rs/tools/drive/fixtures/panel"))
                 layout = "console" if console == "artwork" else "panel"
+                if console == "relays":
+                    async def preamp(lane, key, value, prop, measured):
+                        out = await run_client(sys.executable, "-B", TOOL, "--engine-socket", path,
+                                               "panel", "--set-preamp", str(lane), key, value, "--json")
+                        reading = f"/devices/0/inputs/{lane - 1}/{prop}/value"
+                        assert json.loads(out) == {
+                            "device": "0", "result": "confirmed", "snapshot": {reading: measured},
+                        }
+
+                    await preamp(1, "source", "mic", "IOType", "Mic")
+                    await preamp(1, "pad", "on", "preamps/0/Pad", True)
+                    for layout, sequence in [
+                        ("panel", """await hits panel:MicPad(0) 1
+await hits panel:MicPad(1) 0
+click panel:MicPad(0)
+await controls ready
+text Mixer controls
+click panel:MicLine(0)
+await controls ready
+text Mixer controls
+await hits panel:MicPad(0) 0
+click panel:MicLine(1)
+await controls ready
+text Mixer controls
+await hits panel:MicPad(1) 1
+"""),
+                        ("console", """await hits panel:MicPad(1) 1
+click panel:MicPad(1)
+await controls ready
+text Mixer controls
+rclick /devices/0/inputs/1:PreampPlate
+menu LINE
+await controls ready
+text Mixer controls
+await hits panel:MicPad(1) 0
+click /devices/0/inputs/0:Preamp("input_source")
+click panel:MicLine(0)
+await controls ready
+text Mixer controls
+await hits panel:MicPad(0) 1
+"""),
+                    ]:
+                        script = tmp_path / f"relays-{layout}.drive"
+                        script.write_text(sequence)
+                        await run_client(binary, "--engine-socket", path, "--writes",
+                                         "--layout", layout, "--drive", script, env=env)
+                    return
                 if console == "gains":
                     out = await run_client(sys.executable, "-B", TOOL, "--engine-socket", path,
                                            "panel", "--set-gain", "1", "37", "--json")
@@ -253,6 +312,11 @@ await text MON MUTE
         assert changes == [(5, 47), (8, 37), (13, 0), (14, 1),
                            (9, 10), (8, 36), (13, 1), (14, 0),
                            (9, 11), (8, 35), (13, 0), (14, 1), (14, 0), (13, 1)]
+    elif console == "relays":
+        assert changes == [(5, 47), (16, 0), (18, 1),
+                           (18, 0), (16, 1), (17, 0),
+                           (19, 1), (17, 1), (16, 0)]
+        assert values["preamp_1_pad"] is True  # stored and unavailable on LINE
     elif console == "override":
         assert changes[0] == (5, 47)
         assert len(changes) == 2 and changes[1][0] == 1 and changes[1][1] > 4

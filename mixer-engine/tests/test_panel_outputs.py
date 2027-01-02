@@ -20,7 +20,7 @@ from hardware import preamp_db_to_tapered
 from test_console_gain import MemoryWriter, decode
 from ua_mixer_daemon import MixerClient
 from test_panel_observer import observer  # noqa: F401
-from test_panel_readback import TEXT, source  # noqa: F401
+from test_panel_readback import PARKED, RELAY_ROW, TEXT, source  # noqa: F401
 
 
 BASE = TEXT.replace("phantom 1", "phantom 0").replace("link 1", "link 0")
@@ -31,6 +31,10 @@ GAIN2 = "/devices/0/inputs/1/preamps/0/Gain/value"
 LANE1 = " gain1 lowcut1 phase1"
 LANE2 = " gain2 lowcut2 phase2"
 GAIN65 = MIXER.replace("gain 38", "gain 65").replace("raw 29", "raw 56")
+SOURCE1 = "/devices/0/inputs/0/IOType/value"
+PAD1 = GAIN1.replace("Gain", "Pad")
+RELAYS = PARKED + RELAY_ROW
+LINES = RELAYS.replace("line 0", "line 1").replace("mask 7", "mask 3")
 
 
 def advance(ctl, text=BASE, since=41, manual=41, *, steps=1):
@@ -810,4 +814,305 @@ def test_switch_interruption_prevents_continuation(session, old, new):
             assert reply(client)["error"] == "openapollo.panel_changed"
             assert not ctl.invalid and not ctl.offer
             ctl.write.assert_called_once()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("lane", [1, 2])
+def test_relays_both_directions_with_opposite_input_selected(session, monkeypatch, lane):
+    source = f"/devices/0/inputs/{lane - 1}/IOType/value"
+    pad = f"/devices/0/inputs/{lane - 1}/preamps/0/Pad/value"
+    mic = PARKED.replace("line 1", "line 0").replace("pad 1", "pad 0")
+    mic = mic.replace("selected_input\t1", f"selected_input\t{2 - lane}") + "relays mask 15\n"
+    padded = mic.replace(f"switches {lane} pad 0", f"switches {lane} pad 1")
+    line = padded.replace(f"input {lane} line 0", f"input {lane} line 1")
+    line = line.replace("mask 15", f"mask {11 if lane == 1 else 7}")
+    full = " mixer level mute hp dim mono" + LANE1 + " source1 pad1" + LANE2 + " source2 pad2"
+
+    async def run():
+        async with session(initial=mic, preamps=True) as ctl:
+            state = ctl.observer.state
+            assert state.get_prop_dict(source)["values"] == ["Line", "Mic"]
+            client, other = peer(ctl), peer(ctl)
+            for path, key in [(source, "source"), (pad, "pad")]:
+                prop = state.get_prop_dict(path)
+                assert prop["panel_action"] == f"{key}{lane}"
+                assert prop["panel_readback"] and prop["readonly"]
+            previous = mic
+            for path, before, target, operation, raw, sample in [
+                (pad, "false", True, 17 + lane, 1, padded),
+                (source, "Mic", "Line", 15 + lane, 1, line),
+                (source, "Line", "Mic", 15 + lane, 0, padded),
+                (pad, "true", False, 17 + lane, 0, mic),
+            ]:
+                async def worker(fn, *args):
+                    result = fn(*args)
+                    for page in (previous, sample):
+                        # The driver hides eligibility throughout the relay pulse.
+                        advance(ctl, re.sub(r"mask \d+", "mask 0", page), since=0)
+                        assert not ctl.offer and not ctl.confirmations
+                    return result
+
+                monkeypatch.setattr(asyncio, "to_thread", worker)
+                nonce, gen = ctl.offer[:32], ctl.generation
+                deadline = panel_readback.time.now + 2_000_000_000
+                request = edit(ctl, path, before, json.dumps(target))
+                competing = edit(ctl, GAIN1, "38.0", "37.0")
+                send(ctl, client, request)
+                send(ctl, other, competing)
+                assert reply(other)["error"] == "openapollo.panel_declined"
+                assert not ctl.offer and state.get_value(path) != target
+                await wait_pending(ctl)
+                ctl.write.assert_called_once_with(operation, raw, gen, deadline)
+                advance(ctl, sample, since=gen + 3)
+                assert not ctl.offer and not ctl.pending.done()
+                advance(ctl, sample, since=gen + 3)
+                await ctl.task
+                assert ctl.offer[32:] == (full.replace(f" pad{lane}", "") if sample == line else full)
+                assert ctl.offer[:32] != nonce
+                params = dict(if_panel=nonce, expected=before, until_ns=str(deadline),
+                              func_id=7, next_panel=ctl.offer[:32])
+                assert reply(client) == dict(path=path, parameters=params, data=target)
+                assert type(reply(client)["data"]) is type(target)
+                assert state.get_value(path) == target
+                assert state.get_value(pad) is (sample != mic)
+                send(ctl, other, request)
+                assert reply(other)["error"] == "openapollo.panel_unknown"
+                ctl.write.assert_called_once()
+                ctl.write.reset_mock()
+                previous = sample
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("preamps", [False, True])
+def test_relays_require_driver_evidence_exact_paths_and_canonical_literals(session, preamps):
+    async def run():
+        async with session(initial=RELAYS, preamps=preamps) as ctl:
+            client = peer(ctl)
+            for path in (SOURCE1, PAD1):
+                assert ("panel_action" in ctl.observer.state.get_prop_dict(path)) is preamps
+            valid = edit(ctl, SOURCE1, "Mic", '"Line"')
+            public = peer(ctl, local=False)
+            send(ctl, public, valid)
+            assert "read-only" in reply(public)["error"]
+            for old, bad in [
+                ('"Line"', "Line"), ('"Line"', '"line"'), ('"Line"', '"Hi-Z"'),
+                ('"Line"', '"L\\u0069ne"'), ('"Line"', "true"), ('"Line"', "1.0"),
+                ("Mic", '"Mic"'), ("Mic", "%4Dic"), ("Mic", "mic"), ("Mic", "false"),
+                ("inputs/0", "inputs/2"), ("IOType", "preamps/0/IOType"),
+                ("IOType", "Stereo"), ("IOType", "preamps/0/48V"),
+            ]:
+                send(ctl, client, valid.replace(old, bad))
+                assert reply(client)["error"] == "openapollo.panel_declined"
+                assert ctl.offer
+            for path, before, target in [
+                (PAD1, "true", '"false"'), (PAD1, "true", "0.0"), (PAD1, "1", "false"),
+                (PAD1, "false", "true"), (PAD1, "true", "true"),
+                (SOURCE1, "Line", '"Mic"'), (SOURCE1, "Mic", '"Mic"'),
+                (GAIN2.replace("Gain", "Pad"), "false", "true"),
+            ]:
+                send(ctl, client, edit(ctl, path, before, target))
+                assert reply(client)["error"] == "openapollo.panel_declined"
+                advance(ctl, RELAYS)
+            if not preamps:
+                send(ctl, client, edit(ctl, SOURCE1, "Mic", '"Line"'))
+                assert reply(client)["error"] == "openapollo.panel_declined"
+            for page in (PARKED, PARKED + "relays mask 0\n"):
+                advance(ctl, page)
+                assert "source" not in ctl.offer and "pad" not in ctl.offer
+                send(ctl, client, edit(ctl, SOURCE1, "Mic", '"Line"'))
+                assert reply(client)["error"] == "openapollo.panel_declined"
+            ctl.write.assert_not_called()
+    asyncio.run(run())
+
+
+def test_stale_relay_mask_withdraws_even_a_queued_edit(session, monkeypatch):
+    async def run():
+        async with session(initial=RELAYS, preamps=True) as ctl:
+            client = peer(ctl)
+            stale = edit(ctl, PAD1, "true", "false")
+            advance(ctl, RELAYS.replace("mask 7", "mask 3"))
+            send(ctl, client, stale)
+            assert reply(client)["error"] == "openapollo.panel_declined"
+            advance(ctl, RELAYS)
+
+            async def delay(fn, *args):
+                path = ctl.observer.source.path
+                page = path.read_text()
+                for sample in (page.replace(RELAY_ROW, ""), page):
+                    path.write_text(sample)
+                    assert not ctl.observer.refresh_panel() and not ctl.offer
+                return fn(*args)
+
+            monkeypatch.setattr(asyncio, "to_thread", delay)
+            send(ctl, client, edit(ctl, SOURCE1, "Mic", '"Line"'))
+            await ctl.task
+            assert reply(client)["error"] == "openapollo.panel_declined"
+            assert not ctl.invalid and not ctl.offer
+            ctl.write.assert_not_called()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("same_page", [True, False])
+def test_relay_withdrawn_while_binding_card_is_not_written(session, monkeypatch, same_page):
+    async def run():
+        async with session(initial=RELAYS, preamps=True) as ctl:
+            client = peer(ctl)
+            would_write = []
+
+            def bind(*args):
+                # The worker is running, but libasound has not passed the
+                # second card check. Withhold then restore the same mask.
+                if same_page:
+                    path = ctl.observer.source.path
+                    path.write_text(path.read_text().replace(RELAY_ROW, ""))
+                    assert not ctl.observer.refresh_panel()
+                else:
+                    advance(ctl, RELAYS.replace("mask 7", "mask 0"))
+                advance(ctl, RELAYS)
+                would_write.append(ctl.output_ready())
+                return False
+
+            async def worker(fn, *args):
+                return fn(*args)
+
+            monkeypatch.setattr(asyncio, "to_thread", worker)
+            ctl.write.side_effect = bind
+            send(ctl, client, edit(ctl, SOURCE1, "Mic", '"Line"'))
+            await ctl.task
+            assert would_write == [False]
+            assert reply(client)["error"] == "openapollo.panel_declined"
+            assert not ctl.invalid
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("gain", [True, False])
+def test_missing_preamp_evidence_leaves_passive_observation_live(session, gain):
+    async def run():
+        async with session(initial=RELAYS, preamps=True) as ctl:
+            client = peer(ctl)
+            command = (edit(ctl, GAIN1, "38.0", "37.0") if gain
+                       else edit(ctl, SOURCE1, "Mic", '"Line"'))
+            send(ctl, client, command)
+            await wait_pending(ctl)
+            advance(ctl, re.sub(r"(?m)^(?:gains|relays) mask .*\n", "", RELAYS))
+            await ctl.task
+            assert reply(client)["error"] == "openapollo.panel_unknown"
+            advance(ctl, LINES, since=44)
+            assert ctl.invalid and not ctl.offer
+            assert ctl.observer.state.get_value(SOURCE1) == "Line"
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("motion", ["busy", "late-mask", "withdrawn", "withdrawn-page", "none"])
+def test_source_pins_measured_pad_eligibility_and_remembers_busy_motion(session, monkeypatch, motion):
+    async def run():
+        async with session(initial=LINES, preamps=True) as ctl:
+            client = peer(ctl)
+
+            async def worker(fn, *args):
+                result = fn(*args)
+                if motion == "busy":
+                    moved = RELAYS.replace("raw 44", "raw 45").replace("unset", "monitor")
+                    advance(ctl, re.sub(r"mask \d+", "mask 0", moved), since=0)
+                if motion.startswith("withdrawn"):
+                    advance(ctl, limited, since=42)
+                    if motion == "withdrawn":
+                        advance(ctl, re.sub(r"mask \d+", "mask 0", limited), since=0)
+                    else:
+                        path = ctl.observer.source.path
+                        path.write_text(path.read_text().replace("relays mask 3", "relays mask 0"))
+                        assert not ctl.observer.refresh_panel()
+                return result
+
+            limited = RELAYS.replace("mask 7", "mask 3")
+            monkeypatch.setattr(asyncio, "to_thread", worker)
+            send(ctl, client, edit(ctl, SOURCE1, "Line", '"Mic"'))
+            await wait_pending(ctl)
+            # The driver may still withhold the PAD bit on a MIC input.
+            advance(ctl, limited, since=44)
+            advance(ctl, RELAYS if motion == "late-mask" else limited, since=44)
+            await ctl.task
+            if motion == "none":
+                assert ctl.offer and reply(client)["parameters"]["next_panel"] == ctl.offer[:32]
+                assert "source1" in ctl.offer and "pad1" not in ctl.offer
+            else:
+                assert reply(client)["error"] == "openapollo.panel_changed"
+                assert not ctl.invalid and not ctl.offer
+            ctl.write.assert_called_once()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("old,new,manual", [
+    ("raw 44", "raw 192", 44), ("unset", "headphone", 41),
+    ("selected_input\t1", "selected_input\t0", 44),
+    ("mask 3\n", "mask 0\n", 41), ("", "", 44),  # lost capability or hidden motion
+])
+def test_relay_independent_motion_or_eligibility_change_cancel_successor(session, old, new, manual):
+    async def run():
+        async with session(initial=RELAYS, preamps=True) as ctl:
+            client = peer(ctl)
+            send(ctl, client, edit(ctl, SOURCE1, "Mic", '"Line"'))
+            await wait_pending(ctl)
+            advance(ctl, LINES.replace(old, new), since=44, manual=manual)
+            advance(ctl, LINES, since=44, manual=manual)
+            await ctl.task
+            assert reply(client)["error"] == "openapollo.panel_changed"
+            assert not ctl.offer and not ctl.invalid
+            advance(ctl, LINES, since=44, manual=manual)
+            assert ctl.offer and "pad1" not in ctl.offer
+            ctl.write.assert_called_once()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("first,second", [
+    (RELAYS, LINES), (LINES, RELAYS),
+    (LINES.replace("pad 1", "pad 0"), LINES),
+    (LINES.replace("phase 1", "phase 0"), LINES),
+    (LINES.replace("gain 39", "gain 38").replace("29 30", "29 29"), LINES),
+    (LINES.replace("mute 1", "mute 0").replace("relays mask 3", "relays mask 0"), LINES),
+])
+def test_manual_marker_cannot_replace_exact_relay_confirmation(session, first, second):
+    async def run():
+        async with session(initial=RELAYS, preamps=True) as ctl:
+            client = peer(ctl)
+            send(ctl, client, edit(ctl, SOURCE1, "Mic", '"Line"'))
+            await wait_pending(ctl)
+            for page in (first, second):
+                advance(ctl, page, since=44, manual=44)
+            await ctl.task
+            assert reply(client)["error"] == "openapollo.panel_unknown"
+            advance(ctl, LINES, since=44, manual=44)
+            assert ctl.invalid and not ctl.offer
+            assert ctl.observer.state.get_value(SOURCE1) == "Line"
+            ctl.write.assert_called_once()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action,before,target,old,new", [
+    ("gain2", "47.0", "48.0", "gain 47", "gain 48"),
+    ("level", "-96.0", "-95.5", "monitor raw 0", "monitor raw 1"),
+    ("mute", "true", "false", "mute 1", "mute 0"),
+    ("dim", "false", "true", "dim 0", "dim 1"),
+    ("mono", "false", "true", "mono 0", "mono 1"),
+])
+def test_expected_relay_mask_boundaries_preserve_ordinary_edits(session, action, before, target, old, new):
+    parked = RELAYS.replace("gain 39", "gain 47").replace("29 30", "29 38")
+    unparked = parked.replace(old, new).replace("mask 7", "mask 0")
+    if action == "gain2":
+        unparked = unparked.replace("29 38", "29 39")
+
+    async def run():
+        async with session(initial=parked, preamps=True) as ctl:
+            client = peer(ctl)
+            path, = [path for path, key in ctl.actions.items() if key == action]
+            for initial, goal, page in [(before, target, unparked), (target, before, parked)]:
+                gen = ctl.generation
+                send(ctl, client, edit(ctl, path, initial, goal))
+                await wait_pending(ctl)
+                advance(ctl, page, since=gen + 1)
+                advance(ctl, page, since=gen + 1)
+                await ctl.task
+                assert ctl.offer and reply(client)["parameters"]["next_panel"] == ctl.offer[:32]
+                assert ("source1" in ctl.offer) is (page == parked)
+            assert ctl.write.call_count == 2
     asyncio.run(run())

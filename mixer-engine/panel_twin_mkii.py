@@ -21,6 +21,17 @@ class TwinMkII:
                 and not any(state[f"preamp_{i}_{key}"]
                             for i in (0, 1) for key in ("link", "48v")))
 
+    @classmethod
+    def possible_relays(cls, state):
+        """Upper bound only. Clock, ownership and transition checks live in the driver."""
+        if (not cls.can_control_outputs(state) or not state["monitor_mute"]
+                or state["monitor_level_raw"] or state["monitor_dim"] or state["monitor_mono"]
+                or not all(1 <= state[f"preamp_{i}_gain_raw"] <= 38 for i in (0, 1))):
+            return 0
+        # Source is independent on each rear input. A stored PAD on LINE
+        # is still reported, but the PAD relay may only be edited on MIC.
+        return 3 | sum(4 << i for i in (0, 1) if not state[f"preamp_{i}_micline"])
+
     def __init__(self, topology, state, descriptor):
         # Resolve roles while the map still contains its topology hints.
         mon = topology.monitor_output_index()
@@ -31,6 +42,10 @@ class TwinMkII:
                 or topology.preamp_inputs() != {0, 1} or mon is None or hp is None):
             raise ValueError("unexpected Twin MkII panel map")
         self.inputs = tuple(f"/devices/0/inputs/{i}" for i in sorted(topology.preamp_inputs()))
+        # The generic input template also lists Dante. Only the two rear
+        # source choices are meaningful here. The jack selects Hi-Z.
+        for base in self.inputs:
+            state.get_prop_dict(base + "/IOType")["values"] = ["Line", "Mic"]
         self.mon = f"/devices/0/outputs/{mon}"
         self.hp = f"/devices/0/outputs/{hp}"
         self.cue = f"/devices/0/outputs/{cue}" if cue is not None else None

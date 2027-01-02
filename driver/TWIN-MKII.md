@@ -125,28 +125,31 @@ of either stream retires writes even if it restarts. Closing the owner
 does not restore levels. The streaming check below leaves all write
 options disabled.
 
-## Optional MIC and LINE gain, low cut and polarity
+## Optional preamp controls
 
 `mkii_preamps=1` extends `mkii_outputs=1` on the same cold DUO profile.
 It defaults off and module initialization rejects it without the output
 profile. The owner must lock the single CARD element `Twin MkII Preamps`.
 It retains the five output operations, four INTEGER64 fields, original
 deadline and first uninterrupted duplex requirement. Each operation sets
-an absolute value on the current MIC or LINE source of one physical input.
-Encoder focus, MON mute and HP level do not select or limit that edit.
-All cold provisioning checks still apply.
+an absolute value on one physical input. The encoder can point elsewhere
+and HP1 can be at any valid level. Gain, LowCut and Phase work on the
+current MIC or LINE source at any valid MON setting. Source and PAD have
+additional restrictions below. All cold provisioning checks still apply.
 
 | Operation | Input 1 ID | Input 2 ID | Target |
 | --- | --- | --- | --- |
 | Gain | 8 | 9 | Integer 10–65 dB |
 | LowCut | 12 | 13 | 0 off, 1 on |
 | Phase | 14 | 15 | 0 normal polarity, 1 inverted |
+| Source | 16 | 17 | 0 MIC, 1 LINE |
+| MIC PAD | 18 | 19 | 0 off, 1 on |
 
-Only this profile adds a row after `outputs since N manual M` in
+Only this profile adds two rows after `outputs since N manual M` in
 `mixer_state`. For example, `gains mask 3 raw 28 29` reports both inputs
 eligible with GainC codes for 37 and 38 dB from the same locked page.
-Bit 0 covers input 1 and bit 1 covers input 2 for all three operations.
-N equal to zero always withdraws both bits. Codes 1–56 map to 10–65 dB.
+Bit 0 covers input 1 and bit 1 covers input 2 for Gain, LowCut and Phase.
+N equal to zero always withdraws both masks. Codes 1–56 map to 10–65 dB.
 Code 0 reads as zero and is an eligible starting point only on LINE.
 Codes 57–63 display as 65 dB and never qualify. Always use the mask and
 raw evidence together.
@@ -155,7 +158,10 @@ Link, phantom power or a front Hi-Z connection still excludes the session
 from edits. Either relay transition withholds both preamps. Custom or Unison
 ownership withholds the affected input. Source or eligibility changes
 invalidate the previous generation even if the state changes back.
-The driver never switches sources or restores preamp settings.
+The driver never restores preamp settings. LINK, 48V and retired IDs
+10 and 11 remain unavailable.
+
+### Gain, LowCut and Phase
 
 For gain the waiter stages C, A and B together in settings 3, 17 and 16.
 At 65 dB the codes are 56, 55 and 55. Only GainC has physical readback.
@@ -171,6 +177,34 @@ or a reversal after publication retires all writes for this probe. Keep
 outputs isolated and follow the same abort procedure for any uncertainty.
 This extension has only simulated host coverage. Physical response and
 channel isolation on this build remain unverified.
+
+### Source and MIC PAD relays
+
+The `relays mask` row grants source changes on inputs 1 and 2 with bits
+0 and 1, and PAD changes on MIC inputs 1 and 2 with bits 2 and 3. For
+example, `relays mask 11` permits both source selectors and PAD on input 2.
+Require a positive grant for the requested operation. A stored PAD on LINE
+remains visible and cannot be changed there. Either peer source is valid.
+Source uses setting 0 bit 0 or 6 and PAD uses bit 1 or 7. A request
+leaves the other bits alone.
+
+Require native internal 48 kHz, both rear inputs unlinked and free of
+custom or Unison ownership, both stored 48V bits off and both GainC codes
+in 1–38 (10–47 dB). Both direct sends must be off. MON must be muted at
+raw zero with DIM, MONO, ALT and talkback off. The driver never parks
+outputs for the caller. Any movement before publication expires the click.
+
+Both word 3 transition bits must start clear. After publication the
+addressed input can pulse bit 12 or 13 once while changing from the old
+state to the target. A pulse alone does not advance the manual marker.
+Valid HP1 and focus changes still advance it and can coexist with relay
+verification. Other changes to words 0, 2, 3 or 6, an early falling edge,
+a late or repeated pulse, a pulse on the other input or reversal retire writes. The
+old value may lag both mailbox acknowledgements. Confirmation needs two
+newer samples armed after the idle fence showing the target with both
+transition bits clear. The original deadline still applies. An uncertain
+write may have physically taken effect. Never retry. This path has only
+host simulation coverage on this build.
 
 ## Build and test
 

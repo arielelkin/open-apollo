@@ -254,6 +254,46 @@ def test_output_evidence_bound_to_generation(source):
 
 OUTPUT_ROW = "outputs since 41 manual 40\n"
 GAIN_ROW = "gains mask 3 raw 29 30\n"
+PARKED = (TEXT.replace("phantom 1", "phantom 0").replace("link 1", "link 0")
+          .replace("mute 0", "mute 1").replace("mono 1", "mono 0") + GAIN_ROW)
+RELAY_ROW = "relays mask 7\n"
+
+
+@pytest.mark.parametrize("old,new", [
+    ("mask 7", "mask 07"), ("mask 7", "mask 16"), ("mask 7", "mask -1"),
+    ("mask 7", "mask 7 0"), (RELAY_ROW, RELAY_ROW * 2), (GAIN_ROW, ""),
+    ("mask 3", "mask 2"), ("mask 7", "mask 15"),  # PAD 2 on LINE
+    ("monitor off", "monitor unknown"), ("mute 1", "mute 0"), ("mono 0", "mono 1"),
+    ("dim 0", "dim 1"), ("monitor raw 0", "monitor raw 1"), ("talk 0", "talk 1"),
+    ("altmon_select\t0", "altmon_select\t1"), ("link 0", "link 1"),
+    ("phantom 0", "phantom 1"), ("hiz1 0", "hiz1 1"),
+])
+def test_invalid_relay_evidence(old, new):
+    with pytest.raises(ValueError):
+        panel.decode((PARKED + OUTPUT_ROW + RELAY_ROW).replace(old, new))
+
+
+@pytest.mark.parametrize("raw,db", [(0, 0), (1, 10), (38, 47), (39, 48)])
+def test_relay_limits_include_peer_gain(raw, db):
+    page = PARKED.replace("gain 39", f"gain {db}").replace("29 30", f"29 {raw}") + OUTPUT_ROW
+    if 1 <= raw <= 38:
+        assert panel.decode(page + RELAY_ROW) == panel.decode(page)
+    else:
+        with pytest.raises(ValueError, match="relay eligibility"):
+            panel.decode(page + RELAY_ROW)
+
+
+def test_relay_evidence_is_neither_cached_nor_reactivated_on_same_page(source):
+    page = PARKED + OUTPUT_ROW
+    source.path.write_text(page + RELAY_ROW)
+    assert source.poll() is None and source.relay_mask == 7
+    for row in ("", RELAY_ROW):
+        source.path.write_text(page + row)
+        assert source.poll() is None and not source.relay_mask and not source.outputs_since
+    source.path.write_text(page.replace("41", "42") + RELAY_ROW)
+    assert source.poll() is not None and source.relay_mask == 7
+    source.path.write_text(page.replace("41", "43"))
+    assert source.poll() is not None and source.gain_mask == 3 and not source.relay_mask
 
 
 def test_all_gain_codes_and_source_eligibility():

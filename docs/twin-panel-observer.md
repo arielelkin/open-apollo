@@ -124,7 +124,7 @@ establish analog silence.
 
 ## Optional physical preamp controls
 
-The [preamp extension](../driver/TWIN-MKII.md#optional-mic-and-line-gain-low-cut-and-polarity)
+The [preamp extension](../driver/TWIN-MKII.md#optional-preamp-controls)
 uses the same observer, lease and connection as output control. This path
 has software coverage only. Keep the outputs isolated for initial validation.
 
@@ -152,3 +152,28 @@ The first upward step requests 10 dB. The controller checks the reported
 source, available preamps and readback again before continuing a gesture.
 A gain response confirms the device's GainC field. It cannot verify the
 analog level, the other gain fields or channel isolation.
+
+### Input source and PAD
+
+The self-contained panel uses the MIC and LINE segments. In the artwork
+layout click the input source to open its picker, or use the preamp
+context menu. A change targets one physical input. If another client or
+the front panel changes the current selection, choose the new target
+again. PAD can be changed on MIC only. Returning to LINE preserves the
+stored MIC pad setting.
+
+The corresponding absolute requests for input 1 are shown below.
+
+```sh
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --set-preamp 1 source mic --json
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --set-preamp 1 pad on --json
+```
+
+Use the matching driver, observer and clients. The [relay profile](../driver/TWIN-MKII.md#source-and-mic-pad-relays)
+requires both rear inputs unlinked at 10–47 dB, 48V off, no direct
+monitoring, MON muted at minimum and DIM, MONO, ALT and talkback off.
+Neither HP level nor the selected encoder determines availability. The
+observer never changes another setting to satisfy those conditions.
+Without the driver's relay mask, neither relay action is offered. A
+source change needs new measured readback. A missing confirmation can
+mean that the relay already switched. Inspect the panel before proceeding.

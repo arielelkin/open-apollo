@@ -3723,8 +3723,9 @@ class MixerDaemon:
             # Panel receipts bind literal fields. Ordinary engine commands
             # accept URL decoding and ignore empty query segments.
             query = "&".join(f"{k}={v}" for k, v in cmd.raw_params.items())
+            source = cmd.path.endswith("/IOType/value") and cmd.value in ("Mic", "Line")
             if (any(k.startswith("if_") for k in cmd.raw_params)
-                    and (type(cmd.value) not in (bool, float)
+                    and ((type(cmd.value) not in (bool, float) and not source)
                          or msg_text != f"set {cmd.path}?{query} {json.dumps(cmd.value)}")):
                 self._send_engine_error(client, cmd.path, "openapollo.panel_declined", cmd.raw_params)
                 return
@@ -5290,8 +5291,8 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                         help="With --engine-socket, enable full-range MON and HP levels, "
                              "mute, DIM and MONO (requires mkii_outputs=1)")
     parser.add_argument("--panel-preamps", action="count", default=0,
-                        help="With --panel-outputs, enable gain, low cut and polarity on "
-                             "eligible MIC and LINE inputs (requires mkii_preamps=1)")
+                        help="With --panel-outputs, enable gain, low cut, polarity, MIC/LINE "
+                             "and MIC pad on eligible inputs (requires mkii_preamps=1)")
     hardware_mode.add_argument("--no-hardware", action="store_true",
                                help="Software-only mode (no hardware writes)")
     hardware_mode.add_argument("--require-hardware", action="store_true",

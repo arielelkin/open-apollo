@@ -106,10 +106,19 @@ def _snapshot(text):
             if gain_mask & (1 << i) and (code > 56 or not (code or values[prefix + "micline"])):
                 raise ValueError("invalid gain eligibility")
             values[prefix + "gain_raw"] = code
+    # Older preamp drivers publish gains alone. Never infer permission
+    # from the displayed source, gain or monitor state.
+    relay_mask = 0
+    if "relays" in rows:
+        relay_mask, = fields("relays", r"mask ([0-9]|1[0-5])")
+        if gain_mask is None:
+            raise ValueError("relay eligibility requires gain evidence")
+        if relay_mask and (gain_mask != 3 or relay_mask & ~TwinMkII.possible_relays(values)):
+            raise ValueError("invalid relay eligibility")
     lanes = fields("meter", r"words ([0-9a-f]{8}) ([0-9a-f]{8})", lambda word: int(word, 16))
     if rows.keys() - {"low_noise", "temperature_raw", "analog_board_id"}:
         raise ValueError("unexpected mixer readback format")
-    return generation, values, lanes, sample_ns, mute_since, outputs_since, manual, gain_mask
+    return generation, values, lanes, sample_ns, mute_since, outputs_since, manual, gain_mask, relay_mask
 
 
 class Panel:
@@ -129,6 +138,7 @@ class Panel:
         self.sample_ns = 0
         self.mute_since = self.outputs_since = self.manual_generation = 0
         self.gain_mask = self._gain_page = None
+        self.relay_mask = 0
         self.started_ns = None
 
     def binding(self):
@@ -158,7 +168,7 @@ class Panel:
                 raise ValueError("panel readback stalled")
             return None
         (generation, values, lanes, sample_ns, mute_since,
-         outputs_since, manual, gain_mask) = _snapshot(text)
+         outputs_since, manual, gain_mask, relay_mask) = _snapshot(text)
         if sample_ns is None:
             raise ValueError("panel sample_ns missing from driver, need a timed Twin MkII readback")
         if generation < self.generation:
@@ -193,9 +203,11 @@ class Panel:
             # STOP can withdraw eligibility even before a new page arrives.
             if not mute_since:
                 self.mute_since = 0
-            if outputs_since != self.outputs_since or gain_mask != self.gain_mask:
+            if (outputs_since != self.outputs_since or gain_mask != self.gain_mask
+                    or relay_mask != self.relay_mask):
                 self.outputs_since = 0
                 self.gain_mask = None if gain_mask is None else 0
+                self.relay_mask = 0
             return None
         if sample_ns <= self.sample_ns:
             raise ValueError("panel timestamp did not advance")
@@ -205,5 +217,6 @@ class Panel:
         self.outputs_since, self.manual_generation = outputs_since, manual
         # A busy ioctl can temporarily suppress the mask on an unchanged page.
         self.gain_mask = gain_mask
+        self.relay_mask = relay_mask
         self._gain_page = values if gain_mask is not None else None
         return None if first else (values, lanes)
