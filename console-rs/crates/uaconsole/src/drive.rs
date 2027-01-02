@@ -21,11 +21,14 @@
 //! press T [MODS] / move T|@X,Y [MODS] / release   (press's MODS hold until the release)
 //! drag T DX DY [N] [MODS]   press T, move by (DX, DY) in N steps (default 8), release
 //! dragto T1 T2 [copy] press T1, move onto T2's centre, release (Console's drag and drop)
-//! wheel T LINES [MODS]      scroll wheel over T (with `alt` it adjusts T; else it scrolls)
+//! wheel T LINES [MODS]      wheel over T (plain on encoders, Alt on other knobs and faders)
 //! menu LABEL          click the row LABEL of the open menu (opens submenus on the way)
 //! key TEXT|enter|escape|backspace   text to the focused field
 //! command ID          a Console command id (`show_browser`, `undo`, …)
+//! close               detach from a CLI session or request desktop shutdown
+//! controls ready|idle|pending   check write readiness or pending readback
 //! wait MS             pump the model for MS milliseconds
+//! await text TEXT / await monitor MUTE MONO READOUT   pump until matched (≤ 5 s)
 //! settle              pump until nothing changes for 300 ms (≤ 5 s)
 //! shot PATH           render a PNG of the current frame
 //! hits [PREFIX [N]]   print the names and rects of the hits on screen (the top plug-in
@@ -36,6 +39,8 @@
 //! nolayer PREFIX      fail if a layer's id starts with PREFIX (a window that should have closed)
 //! text TEXT           fail unless TEXT is drawn (texts joined by spaces: wrapped lines match)
 //! notext TEXT         fail if TEXT is drawn
+//! fill T R,G,B        check the last solid fill at T, ignoring text and images
+//! monitor MUTE MONO READOUT   check the model's two flags (true/false) and level text
 //! echo TEXT
 //! ```
 //!
@@ -60,6 +65,8 @@ pub struct Driver {
     mixer: ViewState,
     overlays: OverlayStack,
     interaction: Interaction,
+    panel_keyboard: crate::panel::Keyboard,
+    panel_meters: crate::panel::Meters,
     frame: Frame,
     cursor: (f32, f32),
     deferred_tap: Option<Hit>,
@@ -73,6 +80,11 @@ pub struct Driver {
 }
 
 pub fn name(id: &ControlId) -> String {
+    if id.strip.starts_with("surface/")
+        && let Some(kind) = engine_model::PanelControl::from_surface_id(id)
+    {
+        return format!("panel:{kind:?}");
+    }
     let c = format!("{:?}", id.control);
     format!("{}:{}", id.strip, c.split_whitespace().collect::<String>())
 }
@@ -97,15 +109,20 @@ fn centre(r: Rect) -> (f32, f32) {
 
 impl Driver {
     pub fn new(assets: Assets, model: Box<dyn MixerModel>, scale: f32) -> Self {
-        let mut overlays = OverlayStack::new(Box::new(crate::plugin::PluginUiHook::new(&assets.images)));
+        let mut overlays = crate::panel::overlays(&assets, &*model);
         let mixer = ViewState { window: Some((1920.0, 1050.0)), menu_bar: true, ..ViewState::default() };
-        let frame = build_frame(&assets, &*model, &mixer, &mut overlays, Rect::new(0.0, 0.0, 1.0, 1.0), None);
+        let mut panel_meters = Default::default();
+        let mut panel_keyboard = Default::default();
+        let frame = build_frame(&assets, &*model, &mixer, &mut overlays,
+                                Rect::new(0.0, 0.0, 1.0, 1.0), None, &mut panel_meters, &mut panel_keyboard);
         let mut d = Self {
             assets,
             model,
             mixer,
             overlays,
             interaction: Interaction::default(),
+            panel_keyboard,
+            panel_meters,
             frame,
             cursor: (0.0, 0.0),
             deferred_tap: None,
@@ -122,7 +139,15 @@ impl Driver {
     fn rebuild(&mut self) {
         let (w, h) = layout_for(&*self.model, &self.mixer).size();
         self.overlays.sync(&mut *self.model);
-        self.frame = build_frame(&self.assets, &*self.model, &self.mixer, &mut self.overlays, Rect::new(0.0, 0.0, w, h), None);
+        self.overlays.input_editor.sync_power(&*self.model, &mut self.mixer.input_menu);
+        self.frame = build_frame(&self.assets, &*self.model, &self.mixer, &mut self.overlays,
+                                 Rect::new(0.0, 0.0, w, h), None,
+                                 &mut self.panel_meters, &mut self.panel_keyboard);
+        if let Some(panel) = crate::panel::observer(&*self.model) {
+            self.panel_keyboard.sync_menu(&mut self.mixer, &self.frame.hits);
+            if !panel.surface_ready() { self.panel_keyboard.clear(); }
+            self.panel_keyboard.draw(&self.frame.hits, &mut self.frame.list);
+        }
     }
 
     fn pump(&mut self, for_: Duration) {
@@ -171,7 +196,11 @@ impl Driver {
     // MARK: pointer (as App does it)
 
     fn apply(&mut self, actions: Vec<Action>) {
+        if self.mixer.input_menu.is_none() {
+            self.panel_keyboard.follow_gesture(&actions);
+        }
         for a in actions {
+            if self.overlays.input_editor.route(&mut *self.model, self.mixer.input_menu.as_ref(), &a) { continue; }
             for effect in self.mixer.route(a, &*self.model) {
                 match effect {
                     Effect::Model(Action::Tap(ControlId { strip, control: Control::Insert(slot) })) => {
@@ -204,10 +233,14 @@ impl Driver {
     }
 
     fn down(&mut self, double: bool) {
+        self.panel_keyboard.clear();
         let (x, y) = self.cursor;
         if self.route(PointerEvent::Down { x, y, double }) {
             return;
         }
+        if double && crate::panel::phantom_at(&self.frame.hits, x, y).is_some() { return; }
+        let selected = self.mixer.input_menu.is_none()
+            && crate::panel::input_at(&*self.model, x, y).is_some_and(|index| self.panel_keyboard.click_input(index, x, y));
         let armed = self.mixer.drag_press(&self.frame.hits, x, y, &*self.model);
         self.interaction.controls_mode = rack::ControlsMode::of(&*self.model);
         self.interaction.set_default = self.mixer.modifier == Some(rack::surfaces::Modifier::SetDefault);
@@ -216,9 +249,11 @@ impl Driver {
         if armed {
             if let [Action::Tap(_)] = actions.as_slice() {
                 self.deferred_tap = self.frame.hits.iter().rev().find(|h| h.rect.contains(x, y)).cloned();
+                if selected { self.rebuild(); }
                 return;
             }
         }
+        self.panel_keyboard.follow_editor_click(&self.frame.hits, &actions, x, y);
         self.apply(actions);
     }
 
@@ -324,6 +359,7 @@ impl Driver {
             "#" => {}
             "size" => {
                 self.mixer.window = Some((num(0)?, num(1)?));
+                crate::panel::cancel_drag(&mut *self.model, &mut self.interaction);
                 self.rebuild();
             }
             "view" => {
@@ -394,18 +430,57 @@ impl Driver {
                 let p = self.find(arg(0)?)?;
                 let lines = num(1)?;
                 self.move_to(p, 1);
-                if !self.route(PointerEvent::Wheel { x: p.0, y: p.1, lines, fine: shift }) {
-                    // As App::wheel: Option/Alt adjusts the control, a plain wheel scrolls.
-                    let adjust = keys.alt.then(|| crate::input::wheel_actions(&self.frame.hits, p.0, p.1, lines as f64, shift)).flatten();
+                if !self.route(PointerEvent::Wheel { x: p.0, y: p.1, lines, fine: shift })
+                    && lines != 0.0 && !self.interaction.is_dragging() {
+                    let adjust = crate::input::wheel_actions(&self.frame.hits, p.0, p.1, lines as f64, shift, keys.alt);
                     if let Some(actions) = adjust {
                         self.apply(actions);
-                    } else if self.mixer.wheel(&self.frame.scrolls, p.0, p.1, -lines * crate::app::SCROLL_PER_LINE) {
+                    } else if !crate::panel::observer(&*self.model).is_some_and(|m| m.panel_change_pending())
+                        && self.mixer.wheel(&self.frame.scrolls, p.0, p.1, -lines * crate::app::SCROLL_PER_LINE) {
                         self.rebuild();
                     }
                 }
             }
             "menu" => self.menu_row(&args.join(" "))?,
             "key" => {
+                if crate::panel::observer(&*self.model).is_some() {
+                    use winit::keyboard::NamedKey;
+                    let filter = match arg(0)? {
+                        "text" => self.panel_keyboard.filter(&mut self.mixer, Some(&args[1..].join(" "))),
+                        "space" => self.panel_keyboard.filter(&mut self.mixer, Some(" ")),
+                        "backspace" => self.panel_keyboard.filter(&mut self.mixer, None),
+                        _ => false,
+                    };
+                    if filter {
+                        self.rebuild();
+                        return Ok(());
+                    }
+                    let key = match arg(0)? {
+                        "tab" => NamedKey::Tab,
+                        "enter" => NamedKey::Enter,
+                        "space" => NamedKey::Space,
+                        "up" => NamedKey::ArrowUp,
+                        "down" => NamedKey::ArrowDown,
+                        "left" => NamedKey::ArrowLeft,
+                        "right" => NamedKey::ArrowRight,
+                        "escape" => {
+                            crate::panel::cancel_drag(&mut *self.model, &mut self.interaction);
+                            self.overlays.input_editor.cancel();
+                            self.panel_keyboard.cancel_hold();
+                            if !self.overlays.input_editor.close_options() {
+                                self.panel_keyboard.escape(&mut self.mixer);
+                            }
+                            self.rebuild();
+                            return Ok(());
+                        }
+                        _ => return Err(format!("unknown panel key {args:?}")),
+                    };
+                    if !self.interaction.is_dragging() && !keys.alt && !keys.cmd {
+                        let actions = self.panel_keyboard.key(&self.frame.hits, key, shift);
+                        self.apply(actions);
+                    }
+                    return Ok(());
+                }
                 match arg(0)? {
                     "enter" => self.mixer.key_enter(&mut *self.model),
                     "escape" => self.mixer.key_escape(),
@@ -421,8 +496,63 @@ impl Driver {
                 self.rebuild();
             }
             "wait" => self.pump(Duration::from_millis(num(0)? as u64)),
+            "await" => {
+                // Retry only observations. Never replay a click or an edit.
+                if !matches!(arg(0)?, "text" | "monitor" | "fill" | "hits" | "controls") || args.len() < 2 {
+                    return Err("await requires a text, monitor, fill, hits or controls assertion".into());
+                }
+                let check = args.join(" ");
+                let start = Instant::now();
+                loop {
+                    self.pump(Duration::from_millis(40));
+                    let result = self.run_line(&check);
+                    if result.is_ok() || start.elapsed() >= Duration::from_secs(5) {
+                        return result;
+                    }
+                }
+            }
             "settle" => self.settle(),
+            "close" => {
+                crate::panel::cancel_drag(&mut *self.model, &mut self.interaction);
+                self.model.pump();
+                loop {
+                    let panel = crate::panel::observer(&*self.model).ok_or("close requires a desktop session")?;
+                    let session = panel.desktop().ok_or("close requires a desktop session")?;
+                    if session.request_close(panel.panel_change_pending()) || !session.attached() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    self.model.pump();
+                }
+                self.rebuild();
+            }
+            "controls" => {
+                let panel = crate::panel::observer(&*self.model).ok_or("expected a mixer panel")?;
+                let ok = match arg(0)? {
+                    "ready" => panel.panel_controls_ready(),
+                    "pending" => panel.panel_change_pending(),
+                    "idle" => !panel.panel_change_pending(),
+                    "fx-pending" => {
+                        let input = arg(1)?.parse().map_err(|_| "expected input index")?;
+                        let generation = arg(2)?.parse().map_err(|_| "expected editor generation")?;
+                        panel.desktop().and_then(|d| d.input_fx(input))
+                            .and_then(|s| s.editor_for(generation)).is_some_and(|e| e.pending)
+                    }
+                    _ => return Err("expected controls ready, idle, pending or fx-pending".into()),
+                };
+                if !ok {
+                    return Err(format!("expected {}, got {:?}", args[0], panel.panel_monitor_status()));
+                }
+            }
             "shot" => self.shot(Path::new(arg(0)?))?,
+            "monitor" => {
+                let state = self.model.monitor();
+                let actual = format!("{} {} {}", state.mute, state.mono, state.readout);
+                let expected = args.join(" ");
+                if actual != expected || state.readout.is_empty() || state.readout == "OFFLINE" {
+                    return Err(format!("monitor: got {actual:?}, expected active {expected:?}"));
+                }
+            }
             "hits" => {
                 let prefix = args.first().copied().unwrap_or("");
                 let mut names = std::collections::BTreeSet::new();
@@ -473,6 +603,15 @@ impl Driver {
                         return Err(format!("{w0}x{h0} -> {}x{} is not {word}", now.0, now.1));
                     }
                 }
+            }
+            "fill" => {
+                let (x, y) = self.find(arg(0)?)?;
+                let want = houston::Rgba::parse(arg(1)?).ok_or("expected R,G,B")?;
+                let got = self.frame.list.items.iter().rev().find_map(|draw| match draw {
+                    rack::Draw::Fill { rect, color } if rect.contains(x, y) => Some(*color),
+                    _ => None,
+                });
+                if got != Some(want) { return Err(format!("fill at {x},{y}: {got:?}, expected {want:?}")); }
             }
             "text" | "notext" => {
                 let want = args.join(" ");

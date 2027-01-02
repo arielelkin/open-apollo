@@ -1,0 +1,994 @@
+//! The desktop owner publishes the live DSP route. A normal mixer can
+//! also publish saved inserts without a host. Show those as settings.
+use super::*;
+pub mod editor;
+use engine_model::{InputFx, InputFxState};
+use rack::{Control, ControlId, Hit};
+
+fn fit_label(ui: &mut Ui, rect: Rect, text: &str, size: f32, color: Rgba, align: Align) {
+    // Scale longer catalog captions to the available space on small displays.
+    let units: f32 = text.chars().map(|c| match c {
+        ' ' | 'i' | 'l' | '·' | '.' => 0.36,
+        'm' | 'w' | 'M' | 'W' | '%' => 1.,
+        c if c.is_uppercase() => 0.8,
+        _ => 0.67,
+    }).sum();
+    // The renderer can also condense glyphs horizontally by up to 30%.
+    let size = size.min(rect.h * 0.75).min(rect.w / (0.77 * units).max(1.));
+    if size > 0. { label(ui, rect, text, size, color, align); }
+}
+
+fn action(revision: &str, name: &str) -> ControlId {
+    ControlId { strip: revision.into(), control: Control::Desktop(name.into()) }
+}
+
+// Keep the menu local. A saved name, power flag or MON/REC selection is
+// not evidence for a running processor or a particular recording tap.
+pub(super) fn engine_chain(ui: &mut Ui, row: Rect, mixer: &EngineMixer, strip: &InputStrip) {
+    let slots = mixer.surface_inserts(strip.index);
+    let caption = if slots.iter().any(|s| s.loading) {
+        "Loading FX…".into()
+    } else {
+        let mut names = slots.iter().filter_map(|s| s.name.filter(|n| !n.is_empty()));
+        let Some(first) = names.next() else { return };
+        match names.count() {
+            0 => format!("FX  ·  {first}"),
+            n => format!("FX  ·  {first}  +{n}"),
+        }
+    };
+    ui.fill(row, BASE);
+    fit_label(ui, row.inset(6., 0., 6., 0.), &caption, 13., TEXT, Align::Center);
+    ui.hit(row, action(&strip.base, &format!("input-menu {} chain", strip.index)), HitKind::Tap);
+}
+
+fn inspect_engine_chain(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input: usize) {
+    let slots = mixer.surface_inserts(input);
+    let Some(first) = slots.first() else { return };
+    let row = menu_rows(ui, rect, area, &first.slot.base, slots.len() + 1, 352., false);
+    let policy = match first.record_pre_effects {
+        Some(true) => "  ·  MON selected",
+        Some(false) => "  ·  REC selected",
+        None => "",
+    };
+    let heading = format!("Input {}  ·  FX settings{policy}", first.leader.saturating_add(1));
+    label(ui, row(0), &heading, 13., DIM, Align::Center);
+    for (pos, slot) in slots.iter().enumerate() {
+        let name = match slot.name { Some("") => "Empty", None => "Unknown", Some(n) => n };
+        let state = if slot.loading { "Loading…" }
+            else if slot.name == Some("") { "" }
+            else if let Some(reason) = slot.status.filter(|s| !s.is_empty()) { reason }
+            else if slot.instance.is_none() { "Unverified" }
+            else if slot.power == Some(false) { "Power off" }
+            else { "Loaded" };
+        let r = row(pos + 1).inset(5., 0., 5., 0.);
+        let title = format!("{}   {name}", slot.slot.index.saturating_add(1));
+        fit_label(ui, Rect { w: r.w - 105., ..r }, &title, 14., TEXT, Align::Left);
+        fit_label(ui, Rect { x: r.max_x() - 96., w: 96., ..r }, state, 12., DIM, Align::Right);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Picker {
+    Single,
+    Slot(usize),
+    Chain,
+}
+
+pub(super) fn picker(id: &ControlId) -> Option<(usize, Picker)> {
+    let Control::Desktop(name) = &id.control else { return None };
+    let mut parts = name.strip_prefix("input-menu ")?.split(' ');
+    let input = parts.next()?.parse().ok()?;
+    let picker = match parts.next() {
+        None => Picker::Single,
+        Some("chain") => Picker::Chain,
+        Some(value) => Picker::Slot(value.parse().ok()?),
+    };
+    parts.next().is_none().then_some((input, picker))
+}
+
+pub(crate) fn index(id: &ControlId) -> Option<usize> {
+    let (index, kind) = picker(id)?;
+    (kind != Picker::Chain).then_some(index)
+}
+
+pub fn dismiss(hit: &Hit) -> bool {
+    matches!(&hit.id.control, Control::Desktop(name) if &**name == "input-dismiss")
+}
+
+pub(super) fn explicit_choice(hit: &Hit) -> bool {
+    let Control::Desktop(name) = &hit.id.control else { return false };
+    if name.starts_with("input-page ") { return true; }
+    let Some((_, command)) = name.strip_prefix("input-fx ").and_then(|action| action.split_once(' '))
+        else { return false };
+    let command = command.split_once(' ').map_or(command, |(_, command)| command);
+    matches!(command, "off" | "recall-rec") || command.starts_with("insert-") || command.starts_with("move-")
+}
+
+fn alert_tint(message: &str) -> Rgba {
+    match message {
+        "DSP disconnected" | "Settings incomplete" | "Change declined" => RED,
+        _ => AMBER,
+    }
+}
+
+// A refusal describes this input, never a new active slot. Keep it
+// visible on the add row (or the occupied face when there is no space).
+fn notice(ui: &mut Ui, rect: Rect, fx: &InputFx) -> bool {
+    let Some((message, signal)) = fx.alert else { return false };
+    let tint = alert_tint(message);
+    // A capacity notice can outlive a failed monitored replacement. During
+    // the refusal show what to check, keeping the actual route on line two.
+    let title = match message {
+        "DSP disconnected" => message,
+        _ if fx.state == InputFxState::Declined => fx.reason.unwrap_or(message),
+        "Plug-in deactivated" => fx.reason.or(fx.placement_reason).unwrap_or(message),
+        _ => message,
+    };
+    let half = Rect { h: rect.h / 2., ..rect };
+    fit_label(ui, half, title, 12., tint, Align::Center);
+    fit_label(ui, Rect { y: half.max_y(), ..half }, signal, 11., TEXT, Align::Center);
+    true
+}
+
+// Presses carry the current desktop ID. Only the picker and editor use
+// a stable anchor so unrelated meter updates don't close an open panel.
+pub(super) fn slot(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: usize, fx: &InputFx) {
+    if let Some(slots) = &fx.slots {
+        chain(ui, r, revision, anchor, input, fx, slots);
+        return;
+    }
+    let pick = action(anchor, &format!("input-menu {input}"));
+    let button = |ui: &mut Ui, rect, key: &str| {
+        if fx.allows(key) {
+            ui.hit(rect, action(revision, &format!("input-fx {input} {key}")), HitKind::Tap);
+        }
+    };
+    let confirmed = !fx.unknown && fx.state != InputFxState::Pending;
+    let active = fx.titles().find(|&(key, _)| Some(key) == fx.active);
+    let live = confirmed && active.is_some() && !fx.bypassed;
+    let tint = if live { GREEN } else { DIM };
+    let top = Rect { y: r.y - 29., h: 23., ..r };
+    let caption = if fx.alert.is_some() && confirmed {
+        active.map_or("Audio FX", |(_, title)| title)
+    } else if fx.bypassed && confirmed { "Bypassed" } else { "Audio FX" };
+    fit_label(ui, Rect { w: 70., ..top }, caption, 12., if fx.bypassed { AMBER } else { DIM }, Align::Left);
+    ui.fill(r, if live { GREEN } else { LINE });
+    ui.fill(r.inset(1., 1., 1., 1.), BASE);
+    let arrow = r.inset(r.w - 24., 0., 0., 0.);
+    if !confirmed || fx.state == InputFxState::Declined {
+        let title = if fx.unknown { "Insert state unknown" }
+            else if fx.state == InputFxState::Pending { "Changing insert…" }
+            else { fx.reason.unwrap_or("Change declined") };
+        if !notice(ui, r, fx) {
+            label(ui, r.inset(6., 0., 6., 0.), title, 13., AMBER, Align::Center);
+        }
+    } else if let Some((_, name)) = active {
+        let power = Rect { w: 24., ..r };
+        let face = r.inset(24., 0., 47., 0.);
+        let replace = Rect { x: arrow.x - 23., w: 23., ..r };
+        let bypass = if fx.bypassed { "resume" } else { "bypass" };
+        power_icon(ui, power, if fx.available(bypass) { tint } else { LINE });
+        button(ui, power, bypass);
+        if !notice(ui, face, fx) {
+            label(ui, face, name, 12.5, tint, Align::Left);
+        }
+        if let Some(edit) = fx.editor {
+            ui.hit(face, action(anchor, &format!("input-edit {input} {}", edit.generation)), HitKind::Tap);
+        } else {
+            ui.hit(face, pick.clone(), HitKind::Tap);
+        }
+        label(ui, replace, "▾", 16., TEXT, Align::Center);
+        ui.hit(replace, pick, HitKind::Tap);
+        ui.fill(Rect { w: 1., ..arrow.inset(0., 5., 0., 5.) }, LINE);
+        label(ui, arrow, "×", 17., if fx.available("off") { TEXT } else { LINE }, Align::Center);
+        button(ui, arrow, "off");
+    } else {
+        let face = r.inset(4., 0., 24., 0.);
+        if !notice(ui, face, fx) {
+            label(ui, face, "+  Add plug-in", 13., if fx.reason.is_some() { DIM } else { TEXT }, Align::Left);
+        }
+        label(ui, arrow, "▾", 16., DIM, Align::Center);
+        ui.hit(r, pick, HitKind::Tap);
+    }
+    if !confirmed { return; }
+    if fx.mode.is_none() {
+        // Older readbacks can have an explicit route in the title only.
+        if let Some((_, label_mode @ ("REC" | "MON"))) = active.and_then(|(_, s)| s.rsplit_once(" · ")) {
+            label(ui, top, label_mode, 12., if label_mode == "REC" { RED } else { GREEN }, Align::Right);
+        }
+        return;
+    }
+    mode_buttons(ui, top, revision, input, fx, live);
+}
+
+fn chain(ui: &mut Ui, r: Rect, revision: &str, anchor: &str, input: usize, fx: &InputFx,
+         slots: &[engine_model::InputSlot]) {
+    let confirmed = !fx.unknown && fx.state != InputFxState::Pending;
+    let live = confirmed && slots.iter().any(|slot| !slot.bypassed);
+    let top = Rect { y: r.y - 27., h: 23., ..r };
+    let open = Rect { w: 70., ..top };
+    let caption = if fx.incomplete { "Restore ▾" } else { "Audio FX ▾" };
+    label(ui, open, caption, 11.5, if fx.incomplete { AMBER } else { TEXT }, Align::Left);
+    if confirmed {
+        if fx.state == InputFxState::Idle {
+            ui.hit(open, action(anchor, &format!("input-menu {input} chain")), HitKind::Tap);
+        }
+        mode_buttons(ui, top, revision, input, fx, live);
+    }
+    if !confirmed || fx.state == InputFxState::Declined {
+        if !notice(ui, r, fx) {
+            label(ui, r, fx.reason.unwrap_or("Change declined"), 13., AMBER, Align::Center);
+        }
+        return;
+    }
+    // A full chain has no add row for the message. Keep all four titles.
+    let r = if slots.len() == 4 && fx.alert.is_some() {
+        notice(ui, Rect { y: r.y + 3. * (r.h + 3.), ..r }, fx);
+        Rect { h: (3. * r.h - 3.) / 4., ..r }
+    } else { r };
+    for pos in 0..(slots.len() + 1).min(4) {
+        let row = Rect { y: r.y + pos as f32 * (r.h + 3.), ..r };
+        let pick = action(anchor, &format!("input-menu {input} {pos}"));
+        let Some(slot) = slots.get(pos) else {
+            ui.fill(row, BASE);
+            let caption = fx.reason.or(fx.placement_reason).unwrap_or("+  Add plug-in");
+            let enabled = fx.titles().any(|(key, _)| fx.available(&format!("{pos} {key}")));
+            if notice(ui, row.inset(2., 0., 18., 0.), fx) {
+                if enabled { label(ui, row.inset(row.w - 18., 0., 0., 0.), "+", 15., TEXT, Align::Center); }
+            } else {
+                label(ui, row.inset(8., 0., 4., 0.), caption, 13., if enabled { TEXT } else { DIM }, Align::Left);
+            }
+            if enabled {
+                ui.hit(row, pick, HitKind::Tap);
+            }
+            break;
+        };
+        let tint = if slot.bypassed { DIM } else { GREEN };
+        ui.fill(row, if slot.bypassed { LINE } else { GREEN.with_alpha(0.55) });
+        ui.fill(row.inset(1., 1., 1., 1.), BASE);
+        let power = Rect { w: 25., ..row };
+        let op = if slot.bypassed { "resume" } else { "bypass" };
+        let key = format!("{pos} {op}");
+        power_icon(ui, power, if fx.available(&key) { tint } else { LINE });
+        if fx.allows(&key) {
+            ui.hit(power, action(revision, &format!("input-fx {input} {key}")), HitKind::Tap);
+        }
+        let face = row.inset(25., 0., 24., 0.);
+        let title = fx.titles().find(|&(key, _)| key == slot.active).unwrap().1;
+        fit_label(ui, face, title, 12.5, tint, Align::Left);
+        let arrow = row.inset(row.w - 24., 0., 0., 0.);
+        label(ui, arrow, "▾", 16., TEXT, Align::Center);
+        if let Some(edit) = slot.editor {
+            ui.hit(face, action(anchor, &format!("input-edit {input} {}", edit.generation)), HitKind::Tap);
+            ui.hit(arrow, pick, HitKind::Tap);
+        } else {
+            ui.hit(row.inset(25., 0., 0., 0.), pick, HitKind::Tap);
+        }
+    }
+}
+
+fn power_icon(ui: &mut Ui, power: Rect, icon: Rgba) {
+    // A broken power ring, including on fonts without a power glyph.
+    let (cx, cy) = power.center();
+    label(ui, power, "○", 17., icon, Align::Center);
+    ui.fill(Rect::new(cx - 2.5, cy - 8., 5., 8.), BASE);
+    ui.fill(Rect::new(cx - 1., cy - 7., 2., 7.), icon);
+}
+
+fn mode_buttons(ui: &mut Ui, top: Rect, revision: &str, input: usize, fx: &InputFx, live: bool) {
+    let Some(mode) = fx.mode else { return };
+    for (i, (name, value, key)) in [("MON", "mon", "mode-mon"), ("REC", "rec", "mode-rec")].into_iter().enumerate() {
+        let cell = Rect { x: top.max_x() - 104. + i as f32 * 53., w: 51., ..top };
+        let (fill, color) = if mode != value {
+            (BASE, if fx.available(key) { DIM } else { LINE })
+        } else if value == "mon" {
+            (GREEN, BASE)
+        } else if live {
+            (MUTE_FILL, Rgba::WHITE)
+        } else {
+            // REC is armed for the next load, but an empty or bypassed
+            // strip still records dry. Reserve solid red for actual print.
+            (LINE, RED)
+        };
+        ui.fill(cell, fill);
+        label(ui, cell, name, 12., color, Align::Center);
+        if fx.allows(key) {
+            ui.hit(cell, action(revision, &format!("input-fx {input} {key}")), HitKind::Tap);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Pages {
+    anchor: Option<ControlId>,
+    query: String,
+    page: usize,
+}
+
+impl Pages {
+    // Navigation is local to the same visible picker. It must never reach
+    // the owner as an insert operation or close the search field.
+    fn route(&mut self, anchor: Option<&ControlId>, event: &rack::Action) -> bool {
+        let rack::Action::Tap(ControlId { control: Control::Desktop(name), .. }) = event else { return false };
+        let Some(index) = name.strip_prefix("input-page ") else { return false };
+        if anchor.is_some() && self.anchor.as_ref() == anchor {
+            self.page = index.parse().unwrap_or_default();
+        }
+        true
+    }
+
+    pub fn build(&mut self, ui: &mut Ui, mixer: &EngineMixer, view: &ViewState, area: Rect) {
+        if self.anchor != view.input_menu || self.query != view.input_filter {
+            self.anchor.clone_from(&view.input_menu);
+            self.query.clone_from(&view.input_filter);
+            self.page = 0;
+        }
+        let Some(anchor) = &self.anchor else { return };
+        let Some((input, kind)) = picker(anchor) else { return };
+        let Some(slot) = ui.hit_rect(anchor) else { return };
+        if !mixer.panel_only() {
+            return inspect_engine_chain(ui, slot, area, mixer, input);
+        }
+        let Some(session) = mixer.desktop() else { return };
+        let Some(fx) = session.input_fx(input) else { return };
+        menu(ui, slot, area, &session.id(), input, &fx, kind, &self.query, self.page);
+    }
+}
+
+// The inert search body records ambiguity even when one match is the
+// loaded title and therefore has no enabled action in a full chain.
+pub(super) const MULTIPLE_RESULTS: &str = "input-search-multiple";
+
+fn menu_rows(ui: &mut Ui, slot: Rect, area: Rect, revision: &str, count: usize, width: f32, multiple: bool)
+    -> impl Fn(usize) -> Rect + use<>
+{
+    // Keep the search box stationary while the results narrow.
+    let step = ((area.h - 20.) / count as f32).clamp(0., 31.);
+    let w = width.min(area.w - 8.).max(0.);
+    let h = count as f32 * step + 12.;
+    let x = slot.x.min(area.max_x() - w - 4.).max(area.x + 4.);
+    let y = (slot.y - h - 4.).max(area.y + 4.).min(area.max_y() - h - 4.);
+    let body = Rect::new(x, y, w, h);
+    ui.hits.clear();
+    ui.hit(area, action(revision, "input-dismiss"), HitKind::Tap);
+    ui.hit(body, action(if multiple { MULTIPLE_RESULTS } else { revision }, "input-search"), HitKind::Tap);
+    ui.fill(body.inset(-2., -1., -2., -3.), BASE);
+    ui.fill(body, LINE);
+    ui.fill(body.inset(1., 1., 1., 1.), CARD);
+    move |i: usize| Rect::new(x + 6., y + 6. + i as f32 * step, w - 12., step)
+}
+
+fn search(ui: &mut Ui, search: Rect, query: &str) {
+    ui.fill(search, BASE);
+    ui.fill(Rect { y: search.max_y() - 1., h: 1., ..search }, GREEN);
+    let field = search.inset(9., 0., 9., 0.);
+    if query.is_empty() {
+        label(ui, field, "Search plug-ins…", 14., DIM, Align::Left);
+    } else {
+        fit_label(ui, field, query, 14., TEXT, Align::Left);
+    }
+}
+
+fn menu(ui: &mut Ui, rect: Rect, area: Rect, revision: &str, input: usize, fx: &InputFx, kind: Picker, query: &str, page: usize) {
+    let draw = |ui: &mut Ui, row: Rect, key: &str, text: &str, tint| {
+        fit_label(ui, row.inset(7., 0., 7., 0.), text, 14., if fx.available(key) { tint } else { DIM }, Align::Left);
+        if fx.allows(key) {
+            ui.hit(row, action(revision, &format!("input-fx {input} {key}")), HitKind::Tap);
+        }
+    };
+    if kind == Picker::Chain {
+        let row = menu_rows(ui, rect, area, revision, 5, 314., false);
+        let title = format!("INPUT {}   ·   AUDIO FX", input + 1);
+        label(ui, row(0).inset(9., 0., 0., 0.), &title, 12., GREEN, Align::Left);
+        if fx.incomplete {
+            draw(ui, row(1), "restore", "Finish restoring settings", AMBER);
+        } else {
+            draw(ui, row(1), "save", "Save chain", TEXT);
+        }
+        draw(ui, row(2), "recall", "Recall in MON  ·  Record dry", TEXT);
+        draw(ui, row(3), "recall-rec", "Recall in REC  ·  Print effects", RED);
+        let hint = match fx.saved {
+            None => "No saved chain for this input",
+            Some("rec") => "Saved in REC  ·  Recall replaces the chain",
+            _ => "Saved in MON  ·  Recall replaces the chain",
+        };
+        label(ui, row(4).inset(9., 0., 0., 0.), fx.reason.or(fx.placement_reason).unwrap_or(hint), 12., DIM, Align::Left);
+        return;
+    }
+    let chain = match kind {
+        Picker::Slot(pos) => {
+            let Some(slots) = fx.slots.as_deref() else { return };
+            Some((pos, slots))
+        }
+        _ => None,
+    };
+    let current = chain.and_then(|(pos, slots)| slots.get(pos));
+    let insert = current.is_some() && chain.is_some_and(|(_, slots)| slots.len() < 4);
+    // Reserve fixed rows for header, search, footer and slot actions. Keep
+    // the search field stationary even as the last page becomes shorter.
+    let top = 1 + usize::from(chain.is_some());
+    let reserved = top + 1 + usize::from(current.is_some());
+    let capacity = ((area.h - 20.) / 26.).floor() as usize;
+    let per_page = capacity.saturating_sub(reserved).max(1).min(fx.titles().count().max(1));
+    let count = reserved + per_page;
+    let width = if chain.is_some() { 454. } else { 340. };
+    let filter = query.trim().to_lowercase();
+    let matches: Vec<_> = fx.titles().filter(|(_, title)| {
+        let title = title.to_lowercase();
+        filter.split_whitespace().all(|term| title.contains(term))
+    }).collect();
+    let row = menu_rows(ui, rect, area, revision, count, width, matches.len() > 1);
+    if let Some((pos, _)) = chain {
+        let title = if let Some(slot) = current {
+            let name = fx.titles().find(|&(key, _)| key == slot.active).unwrap().1;
+            format!("{}   ·   {name}{}", pos + 1, if slot.bypassed { "  ·  Bypassed" } else { "" })
+        } else {
+            format!("INPUT {}   ·   SLOT {}", input + 1, pos + 1)
+        };
+        fit_label(ui, row(0).inset(9., 0., 9., 0.), &title, 12., GREEN, Align::Left);
+    }
+    search(ui, row(top - 1), query);
+    let pages = matches.len().div_ceil(per_page).max(1);
+    let page = page.min(pages - 1);
+    for (i, &(key, title)) in matches.iter().skip(page * per_page).take(per_page).enumerate() {
+        let r = row(top + i);
+        if i % 2 == 1 { ui.fill(r, BASE.with_alpha(0.35)); }
+        let Some((pos, _)) = chain else {
+            let selected = !fx.unknown && fx.state != InputFxState::Pending && fx.active == Some(key);
+            let tint = if selected { GREEN } else if fx.available(key) { TEXT } else { DIM };
+            if selected { label(ui, Rect { w: 26., ..r }, "✓", 14., GREEN, Align::Center); }
+            fit_label(ui, r.inset(27., 0., 8., 0.), title, 14., tint, Align::Left);
+            if fx.allows(key) {
+                ui.hit(r, action(revision, &format!("input-fx {input} {key}")), HitKind::Tap);
+            }
+            continue;
+        };
+        if current.is_none() {
+            draw(ui, r, &format!("{pos} {key}"), title, TEXT);
+            continue;
+        }
+        // Keep the title inert on occupied slots. Only clearly labelled,
+        // disjoint actions can replace or insert before an existing effect.
+        let selected = current.is_some_and(|s| s.active == key);
+        let unit = (r.w * 0.21).min(88.);
+        let right = if insert { unit * 1.35 } else { 0. };
+        fit_label(ui, r.inset(8., 0., unit + right + 5., 0.), title, 14.,
+                  if selected { GREEN } else { TEXT }, Align::Left);
+        let replace = r.inset(r.w - unit - right, 1., right, 1.);
+        if selected {
+            fit_label(ui, replace, "✓ Loaded", 12., GREEN, Align::Center);
+        } else {
+            ui.fill(replace, LINE);
+            draw(ui, replace, &format!("{pos} {key}"), "Replace", TEXT);
+        }
+        if insert {
+            let before = r.inset(r.w - right + 2., 1., 0., 1.);
+            ui.fill(before, LINE);
+            draw(ui, before, &format!("{pos} insert-{key}"), "Insert before", TEXT);
+        }
+    }
+    if matches.is_empty() {
+        label(ui, row(top), "No matching plug-ins", 13., DIM, Align::Center);
+    }
+    if filter.is_empty() && current.is_some() && let Some((pos, slots)) = chain {
+        let actions = row(count - 2);
+        ui.fill(Rect { h: 1., ..actions }, LINE);
+        let w = actions.w / slots.len() as f32;
+        let button = |i: usize| Rect { x: actions.x + i as f32 * w, w, ..actions };
+        for (i, dest) in (0..slots.len()).filter(|&dest| dest != pos).enumerate() {
+            draw(ui, button(i), &format!("{pos} move-{dest}"), &format!("Move to {}", dest + 1), TEXT);
+        }
+        draw(ui, button(slots.len() - 1), &format!("{pos} off"), "Remove", RED);
+    }
+    let footer = row(count - 1);
+    ui.fill(Rect { h: 1., ..footer }, LINE);
+    let info = match (chain.is_some(), fx.bypassed, fx.mode) {
+        (true, _, Some("rec")) => "REC prints enabled effects",
+        (true, _, _) => "MON keeps the recording dry",
+        (_, true, _) => "Bypassed · Recording dry",
+        (_, _, Some("rec")) => "Print effects into the recording",
+        (_, _, Some("mon")) => "Keep the recording dry",
+        _ => "REC prints effects · MON records dry",
+    };
+    let reason = fx.reason.or(fx.placement_reason);
+    let nav = if pages > 1 { footer.w.min(300.) * 0.41 } else { 0. };
+    let printing = fx.mode == Some("rec") && (chain.is_some() || !fx.bypassed);
+    fit_label(ui, footer.inset(6., 0., 6. + nav, 0.), reason.unwrap_or(info), 12.,
+              if reason.is_some() { AMBER } else if printing { RED } else { DIM }, Align::Left);
+    if pages > 1 {
+        let bar = footer.inset(footer.w - nav, 0., 0., 0.);
+        let width = bar.w * 0.3;
+        let counter = format!("{} / {pages}", page + 1);
+        fit_label(ui, bar.inset(width, 0., width, 0.), &counter, 12., TEXT, Align::Center);
+        for (x, text, dest) in [(bar.x, "‹", page.checked_sub(1)),
+                                (bar.max_x() - width, "›", (page + 1 < pages).then_some(page + 1))] {
+            let button = Rect { x, w: width, ..bar };
+            if let Some(dest) = dest {
+                ui.fill(button.inset(1., 1., 1., 1.), LINE);
+                ui.hit(button, action(revision, &format!("input-page {dest}")), HitKind::Tap);
+            }
+            label(ui, button, text, 19., if dest.is_some() { TEXT } else { DIM }, Align::Center);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rack::{Action, Draw, Effect, Interaction, PreviewMixer};
+    use winit::keyboard::NamedKey;
+
+    const SLOT: Rect = Rect::new(262., 387., 178., 27.);
+    const AREA: Rect = Rect::new(0., 0., 960., 508.);
+    const REV: &str = "desktop-12";
+    const ANCHOR: &str = "input-menu-4";
+
+    fn insert() -> InputFx<'static> {
+        InputFx {
+            alert: None,
+            choices: vec![
+                ("1176-rec", "1176LN Legacy · REC"), ("1176-mon", "1176LN Legacy · MON"),
+                ("neve88-rec", "Neve 88RS · REC"), ("neve88-mon", "Neve 88RS · MON"),
+                ("neve88legacy-rec", "Neve 88RS Legacy · REC"), ("neve88legacy-mon", "Neve 88RS Legacy · MON"),
+            ],
+            slots: None, saved: None, incomplete: false,
+            editor: None, active: None, mode: Some("mon"), bypassed: false,
+            reason: None, adjusting: false, placement_reason: None, unknown: false, state: InputFxState::Idle,
+        }
+    }
+
+    pub(super) fn labels<'a>(ui: &'a Ui) -> Vec<&'a str> {
+        ui.list.items.iter().filter_map(|draw| match draw {
+            Draw::Text { text, .. } => Some(text.as_str()), _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn saved_engine_chain_is_inspectable_without_claiming_processing_or_exposing_edits() {
+        use ua_engine::{Snapshot, Store, Tree};
+        let mut tree = Tree::new();
+        let strip = "/devices/3/inputs/2";
+        tree.set_value("/devices/3/DeviceTypeID", "Apollo x4".into());
+        tree.set_value(&format!("{strip}/IOType"), "Mic".into());
+        tree.set_value(&format!("{strip}/preamps/0/Gain"), 12.0.into());
+        tree.set_value(&format!("{strip}/RecordPreEffects"), false.into());
+        for (i, title) in [(0, "Compressor"), (2, "EQ")] {
+            tree.set_value(&format!("{strip}/effects/{i}/EffectName"), title.into());
+        }
+        let mut m = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+        m.select_panel_device(3);
+        let assets = assets();
+        let mut ui = Ui::new(&assets);
+        engine_chain(&mut ui, SLOT, &m, &m.panel_surface().inputs[0]);
+        let id = action(strip, "input-menu 2 chain");
+        assert_eq!(ui.hit_rect(&id), Some(SLOT));
+        let mut view = ViewState::default();
+        assert!(view.route(Action::Tap(id), &m).is_empty());
+        Pages::default().build(&mut ui, &m, &view, AREA);
+        let words = labels(&ui);
+        assert!(words.contains(&"Input 3  ·  FX settings  ·  REC selected"));
+        assert!(words.contains(&"1   Compressor") && words.contains(&"3   EQ"));
+        assert_eq!(words.iter().filter(|s| **s == "Unverified").count(), 2);
+        assert!(ui.hits.iter().all(|h| dismiss(h) ||
+            matches!(&h.id.control, Control::Desktop(c) if &**c == "input-search")));
+    }
+
+    #[test]
+    fn every_title_has_disjoint_reachable_actions_even_on_small_pages() {
+        let assets = assets();
+        let routes = (0..34).flat_map(|i| ["mon", "rec"].map(|mode| {
+            (format!("fx{i}-{mode}"), format!("Teletronix LA-2A Legacy {i} · {}", mode.to_uppercase()))
+        })).collect::<Vec<_>>();
+        let mut fx = insert();
+        fx.choices = routes.iter().map(|(key, name)| (key.as_str(), name.as_str())).collect();
+        fx.slots = Some(vec![engine_model::InputSlot { active: "fx0-mon", bypassed: false, editor: None }]);
+        let anchor = action(ANCHOR, "input-menu 1 0");
+        for area in [AREA, Rect::new(75., 58., 308., 245.)] {
+            let mut pages = Pages { anchor: Some(anchor.clone()), ..Pages::default() };
+            let mut seen = std::collections::HashSet::new();
+            let mut keyboard = Keyboard::default();
+            for page in 0..34 {
+                assert_eq!(pages.page, page);
+                let mut ui = Ui::new(&assets);
+                menu(&mut ui, SLOT, area, REV, 1, &fx, Picker::Slot(0), "", pages.page);
+                assert!(keyboard.key(&ui.hits, NamedKey::Enter, false).is_empty());
+                let mut next = None;
+                for hit in &ui.hits[2..] {
+                    let r = hit.rect;
+                    assert!(r.x >= area.x && r.max_x() <= area.max_x());
+                    assert!(r.y >= area.y && r.max_y() <= area.max_y());
+                    assert!(r.h >= 22.);
+                    let (x, y) = r.center();
+                    let tap = Action::Tap(hit.id.clone());
+                    let click = Interaction::default().pointer_down(&ui.hits, x, y, false);
+                    assert_eq!(click, [tap.clone()]);
+                    keyboard.key(&ui.hits, NamedKey::Tab, false);
+                    if hit.id == action(REV, &format!("input-page {}", page + 1)) {
+                        next = Some(tap);
+                        break;
+                    }
+                    seen.insert(hit.id.clone());
+                }
+                let Some(next) = next else { break };
+                let enter = keyboard.key(&ui.hits, NamedKey::Enter, false);
+                assert_eq!(enter, [next]);
+                assert!(pages.route(Some(&anchor), &enter[0]));
+            }
+            for i in 0..34 {
+                assert!(seen.contains(&action(REV, &format!("input-fx 1 0 insert-fx{i}-mon"))));
+                assert_eq!(seen.contains(&action(REV, &format!("input-fx 1 0 fx{i}-mon"))), i != 0);
+            }
+            let mut filtered = Ui::new(&assets);
+            menu(&mut filtered, SLOT, area, REV, 1, &fx, Picker::Slot(0), "legacy 33", 0);
+            assert_eq!(filtered.hits.len(), 4);
+            assert!(filtered.hit_rect(&action(REV, "input-fx 1 0 fx33-mon")).is_some());
+        }
+    }
+
+    #[test]
+    fn stack_has_distinct_keyboard_targets_and_search_never_selects_a_destructive_action() {
+        use engine_model::InputSlot;
+        let assets = assets();
+        let mut ui = Ui::new(&assets);
+        let mut fx = insert();
+        fx.mode = Some("rec");
+        fx.saved = Some("rec");
+        fx.slots = Some(vec![
+            InputSlot { active: "1176-rec", bypassed: true, editor: None },
+            InputSlot { active: "neve88-rec", bypassed: false, editor: None },
+        ]);
+        let start = Rect::new(SLOT.x, 344., 178., 24.);
+        slot(&mut ui, start, REV, ANCHOR, 1, &fx);
+        assert!(ui.list.items.iter().any(|d| matches!(d, Draw::Fill { color, .. } if *color == MUTE_FILL)));
+        let mut keyboard = Keyboard::default();
+        for id in [
+            action(ANCHOR, "input-menu 1 chain"), action(REV, "input-fx 1 mode-mon"),
+            action(REV, "input-fx 1 0 resume"), action(ANCHOR, "input-menu 1 0"),
+            action(REV, "input-fx 1 1 bypass"), action(ANCHOR, "input-menu 1 1"),
+            action(ANCHOR, "input-menu 1 2"),
+        ] {
+            keyboard.key(&ui.hits, NamedKey::Tab, false);
+            let (x, y) = ui.hit_rect(&id).unwrap().center();
+            let press = Interaction::default().pointer_down(&ui.hits, x, y, false);
+            assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false), press);
+            assert_eq!(press, [Action::Tap(id)]);
+        }
+        let has = |ui: &Ui, cmd: &str| ui.hit_rect(&action(REV, &format!("input-fx 1 {cmd}"))).is_some();
+        menu(&mut ui, start, AREA, REV, 1, &fx, Picker::Slot(1), "", 0);
+        for cmd in ["1 move-0", "1 off", "1 1176-rec", "1 insert-neve88-rec"] {
+            assert!(has(&ui, cmd));
+        }
+        assert!(!has(&ui, "1 neve88-rec"));
+        let (x, y) = ui.hit_rect(&action(REV, "input-fx 1 1 off")).unwrap().center();
+        assert!(keyboard.hover(&ui.hits, x, y));
+        assert!(keyboard.key(&ui.hits, NamedKey::Enter, false).is_empty());
+        menu(&mut ui, start, AREA, REV, 1, &fx, Picker::Slot(1), "Unknown", 0);
+        assert_eq!(ui.hits.len(), 2);
+        menu(&mut ui, start, AREA, REV, 1, &fx, Picker::Slot(2), "legacy neve", 0);
+        assert_eq!(ui.hits.len(), 3);
+        assert!(has(&ui, "2 neve88legacy-rec"));
+        menu(&mut ui, start, AREA, REV, 1, &fx, Picker::Chain, "", 0);
+        assert!(has(&ui, "save") && has(&ui, "recall") && has(&ui, "recall-rec"));
+        let rec = action(REV, "input-fx 1 recall-rec");
+        let (x, y) = ui.hit_rect(&rec).unwrap().center();
+        assert!(keyboard.hover(&ui.hits, x, y));
+        assert!(keyboard.key(&ui.hits, NamedKey::Enter, false).is_empty());
+        keyboard.key(&ui.hits, NamedKey::Tab, true);
+        assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false), [Action::Tap(action(REV, "input-fx 1 recall"))]);
+        keyboard.key(&ui.hits, NamedKey::Tab, true);
+        assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false), [Action::Tap(rec)]);
+        fx.saved = Some("mon");
+        fx.incomplete = true;
+        let mut chain_ui = Ui::new(&assets);
+        menu(&mut chain_ui, start, AREA, REV, 1, &fx, Picker::Chain, "", 0);
+        assert!(has(&chain_ui, "restore") && has(&chain_ui, "recall"));
+        assert!(!has(&chain_ui, "save") && !has(&chain_ui, "recall-rec"));
+        let mut view = ViewState::default();
+        view.route(Action::Tap(action(ANCHOR, "input-menu 1 chain")), &PreviewMixer::default());
+        keyboard.sync_menu(&mut view, &chain_ui.hits);
+        assert!(!keyboard.filter(&mut view, Some("1176")));
+        assert!(!keyboard.filter(&mut view, None));
+        assert!(view.input_filter.is_empty());
+        assert!(!labels(&chain_ui).contains(&"Search plug-ins…"));
+        assert!(keyboard.key(&chain_ui.hits, NamedKey::Enter, false).is_empty());
+        keyboard.key(&chain_ui.hits, NamedKey::ArrowDown, false);
+        assert_eq!(keyboard.key(&chain_ui.hits, NamedKey::Enter, false), [Action::Tap(action(REV, "input-fx 1 restore"))]);
+        fx.saved = None;
+        fx.incomplete = false;
+        fx.slots = Some(vec![InputSlot { active: "1176-rec", bypassed: true, editor: None }; 4]);
+        let mut full = Ui::new(&assets);
+        slot(&mut full, start, REV, ANCHOR, 1, &fx);
+        assert!(!labels(&full).contains(&"+  Add plug-in"));
+        assert!(!full.list.items.iter().any(|d| matches!(d, Draw::Fill { color, .. } if *color == MUTE_FILL)));
+        assert!(full.hits.iter().all(|h| h.rect.max_y() < 453.));
+        menu(&mut full, start, AREA, REV, 1, &fx, Picker::Slot(3), "", 0);
+        assert!(!has(&full, "3 insert-neve88-rec"));
+        assert!(has(&full, "3 move-0"));
+    }
+
+    #[test]
+    fn slot_search_requires_explicit_navigation_or_click_to_insert_before() {
+        use engine_model::InputSlot;
+        use NamedKey::*;
+
+        let assets = assets();
+        let mut view = ViewState::default();
+        let model = PreviewMixer::default();
+        let mut keyboard = Keyboard::default();
+        let mut fx = insert();
+        fx.slots = Some(vec![InputSlot { active: "1176-mon", bypassed: false, editor: None }]);
+        let build = |fx: &InputFx<'_>, kind, query: &str| {
+            let mut ui = Ui::new(&assets);
+            menu(&mut ui, SLOT, AREA, REV, 1, fx, kind, query, 0);
+            ui
+        };
+        view.route(Action::Tap(action(ANCHOR, "input-menu 1 0")), &model);
+        let before = action(REV, "input-fx 1 0 insert-1176-mon");
+        assert!(keyboard.filter(&mut view, Some("1176")));
+        let ui = build(&fx, Picker::Slot(0), &view.input_filter);
+        keyboard.sync_menu(&mut view, &ui.hits);
+        assert!(keyboard.key(&ui.hits, Enter, false).is_empty());
+
+        let (x, y) = ui.hit_rect(&before).unwrap().center();
+        assert_eq!(Interaction::default().pointer_down(&ui.hits, x, y, false), [Action::Tap(before.clone())]);
+        keyboard.hover(&ui.hits, x, y);
+        assert!(keyboard.key(&ui.hits, Enter, false).is_empty());
+        for key in [Tab, ArrowDown, ArrowUp] {
+            keyboard.filter(&mut view, None);
+            keyboard.filter(&mut view, Some("6"));
+            keyboard.key(&ui.hits, key, false);
+            assert_eq!(keyboard.key(&ui.hits, Enter, false), [Action::Tap(before.clone())]);
+        }
+        keyboard.key(&ui.hits, Tab, false);
+        fx.slots.as_mut().unwrap()[0].active = "neve88-mon";
+        let changed = build(&fx, Picker::Slot(0), &view.input_filter);
+        keyboard.sync_menu(&mut view, &changed.hits);
+        assert!(keyboard.key(&changed.hits, Enter, false).is_empty());
+
+        view.input_filter.clear();
+        keyboard.filter(&mut view, Some("legacy"));
+        let wide = build(&fx, Picker::Slot(0), &view.input_filter);
+        assert!(keyboard.key(&wide.hits, Enter, false).is_empty());
+        let (x, y) = wide.hit_rect(&action(REV, "input-fx 1 0 1176-mon")).unwrap().center();
+        keyboard.hover(&wide.hits, x, y);
+        assert!(keyboard.key(&wide.hits, Enter, false).is_empty());
+        let mut marks = rack::DrawList::default();
+        keyboard.draw(&wide.hits, &mut marks);
+        assert_eq!(marks.len(), 1);
+
+        let mut full = insert();
+        full.slots = Some(vec![engine_model::InputSlot { active: "1176-mon", bypassed: false, editor: None }; 4]);
+        let ambiguous = build(&full, Picker::Slot(0), &view.input_filter);
+        assert_eq!(ambiguous.hits.len(), 3);
+        keyboard.filter(&mut view, Some(" "));
+        assert!(keyboard.key(&ambiguous.hits, Enter, false).is_empty());
+
+        view.input_filter.clear();
+        keyboard.filter(&mut view, Some("Neve 88RS"));
+        let ambiguous = build(&fx, Picker::Slot(1), &view.input_filter);
+        assert!(keyboard.key(&ambiguous.hits, Enter, false).is_empty());
+        assert_eq!(view.input_filter, "Neve 88RS");
+        keyboard.key(&ambiguous.hits, Tab, false);
+        assert_eq!(keyboard.key(&ambiguous.hits, Enter, false), [Action::Tap(action(REV, "input-fx 1 1 neve88-mon"))]);
+
+        view.input_filter.clear();
+        keyboard.filter(&mut view, Some("neve 88rs legacy"));
+        let ui = build(&fx, Picker::Slot(0), &view.input_filter);
+        assert_eq!(keyboard.key(&ui.hits, Enter, false), [Action::Tap(action(REV, "input-fx 1 0 neve88legacy-mon"))]);
+
+        view.route(Action::Tap(action(ANCHOR, "input-menu 1 1")), &model);
+        keyboard.filter(&mut view, Some("1176"));
+        let ui = build(&fx, Picker::Slot(1), &view.input_filter);
+        assert_eq!(keyboard.key(&ui.hits, Enter, false), [Action::Tap(action(REV, "input-fx 1 1 1176-mon"))]);
+    }
+
+    #[test]
+    fn strip_menu_routes_only_the_selected_physical_input_and_consumes_outside_clicks() {
+        let assets = assets();
+        let mut ui = Ui::new(&assets);
+        let mut view = ViewState::default();
+        let model = PreviewMixer::default();
+        let mut mouse = Interaction::default();
+        let fx = insert();
+        slot(&mut ui, SLOT, REV, ANCHOR, 1, &fx);
+        let mut keyboard = Keyboard::default();
+        keyboard.key(&ui.hits, NamedKey::Tab, false);
+        let open = keyboard.key(&ui.hits, NamedKey::Enter, false);
+        assert_eq!(open, mouse.pointer_down(&ui.hits, 280., 390., false));
+        assert!(view.route(open[0].clone(), &model).is_empty());
+        assert_eq!(view.input_menu, Some(action(ANCHOR, "input-menu 1")));
+        ui.hit(AREA, action(REV, "stop"), HitKind::Tap);
+        menu(&mut ui, SLOT, AREA, REV, 1, &fx, Picker::Single, "", 0);
+        assert_eq!(ui.hits.len(), 5);
+        let outside = mouse.pointer_down(&ui.hits, 300., 456., false);
+        assert!(view.route(outside[0].clone(), &model).is_empty());
+        assert!(view.input_menu.is_none());
+        view.route(open[0].clone(), &model);
+        let (x, _) = ui.hits[1].rect.center();
+        let header = mouse.pointer_down(&ui.hits, x, ui.hits[1].rect.y + 12., false);
+        assert!(view.route(header[0].clone(), &model).is_empty());
+        assert!(view.input_menu.is_some());
+        assert!(keyboard.key(&ui.hits, NamedKey::ArrowDown, false).is_empty());
+        let choose = keyboard.key(&ui.hits, NamedKey::Enter, false);
+        let (x, y) = ui.hits[2].rect.center();
+        assert_eq!(choose, mouse.pointer_down(&ui.hits, x, y, false));
+        let target = action(REV, "input-fx 1 1176-mon");
+        assert_eq!(view.route(choose[0].clone(), &model), vec![Effect::Model(Action::Tap(target))]);
+        assert!(view.input_menu.is_none());
+    }
+
+    #[test]
+    fn search_filters_live_without_carrying_a_previous_choice_to_another_slot() {
+        let assets = assets();
+        let mut view = ViewState::default();
+        let model = PreviewMixer::default();
+        let mut keyboard = Keyboard::default();
+        let mut fx = insert();
+        fx.mode = Some("rec");
+        let open = Action::Tap(action(ANCHOR, "input-menu 1"));
+        view.route(open.clone(), &model);
+        let build = |text: &str| {
+            let mut ui = Ui::new(&assets);
+            menu(&mut ui, SLOT, AREA, REV, 1, &fx, Picker::Single, text, 0);
+            ui
+        };
+        let full = build("");
+        keyboard.sync_menu(&mut view, &full.hits);
+        assert_eq!(&labels(&full)[1..4], ["1176LN Legacy", "Neve 88RS", "Neve 88RS Legacy"]);
+        assert!(keyboard.filter(&mut view, Some("88rS ")));
+        let neve = build(&view.input_filter);
+        assert_eq!(neve.hits.len(), 4);
+        assert!(keyboard.filter(&mut view, Some("LegX")));
+        let none = build(&view.input_filter);
+        assert!(labels(&none).contains(&"No matching plug-ins"));
+        assert_eq!(none.hits.len(), 2);
+        assert!(keyboard.key(&none.hits, NamedKey::Enter, false).is_empty());
+        assert_eq!(view.input_filter, "88rS LegX");
+        assert!(keyboard.filter(&mut view, None));
+        let legacy = build(&view.input_filter);
+        assert_eq!(legacy.hits.len(), 3);
+        assert_eq!(legacy.hits[1].rect, full.hits[1].rect);
+        let choose = keyboard.key(&legacy.hits, NamedKey::Enter, false);
+        assert_eq!(choose, [Action::Tap(action(REV, "input-fx 1 neve88legacy-rec"))]);
+        view.route(choose[0].clone(), &model);
+        assert!(view.input_filter.is_empty());
+        assert!(!keyboard.filter(&mut view, Some("x")));
+        view.route(open, &model);
+        keyboard.sync_menu(&mut view, &full.hits);
+        assert!(keyboard.key(&full.hits, NamedKey::Enter, false).is_empty());
+        assert!(keyboard.filter(&mut view, Some("irrelevant")));
+        assert!(keyboard.escape(&mut view));
+        assert!(view.input_filter.is_empty());
+    }
+
+    #[test]
+    fn inline_actions_and_bypass_never_imply_a_wet_take_when_the_dsp_is_released() {
+        let assets = assets();
+        for bypassed in [false, true] {
+            let fx = InputFx { active: Some("neve88-rec"), mode: Some("rec"), bypassed, ..insert() };
+            let mut ui = Ui::new(&assets);
+            slot(&mut ui, SLOT, REV, ANCHOR, 1, &fx);
+            for name in [if bypassed { "resume" } else { "bypass" }, "mode-mon", "off"] {
+                let id = action(REV, &format!("input-fx 1 {name}"));
+                let (x, y) = ui.hit_rect(&id).unwrap().center();
+                assert_eq!(Interaction::default().pointer_down(&ui.hits, x, y, false), [Action::Tap(id)]);
+            }
+            assert_eq!(labels(&ui).contains(&"Bypassed"), bypassed);
+            let red = ui.list.items.iter().any(|d| matches!(d, Draw::Fill { color, .. } if *color == MUTE_FILL));
+            assert_eq!(red, !bypassed);
+            let area = Rect::new(150.25, 82.5, 308.5, 345.25);
+            menu(&mut ui, SLOT, area, REV, 1, &fx, Picker::Single, "", 0);
+            assert!(dismiss(&ui.hits[0]));
+            assert!(labels(&ui).contains(&"✓"));
+            assert_eq!(labels(&ui).contains(&"Bypassed · Recording dry"), bypassed);
+            assert_eq!(labels(&ui).contains(&"Print effects into the recording"), !bypassed);
+            assert_eq!(ui.hits[2].id, action(REV, "input-fx 1 1176-rec"));
+            assert_eq!(ui.hits[3].id, action(REV, "input-fx 1 neve88legacy-rec"));
+            assert_eq!(ui.hits.len(), 4);
+            for d in &ui.list.items {
+                if let Draw::Text { rect, .. } = d {
+                    assert!(rect.x >= area.x && rect.max_x() <= area.max_x());
+                    assert!(rect.y >= area.y && rect.max_y() <= area.max_y());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn changing_rec_from_the_cli_does_not_transfer_keyboard_focus() {
+        let assets = assets();
+        let mut ui = Ui::new(&assets);
+        slot(&mut ui, SLOT, REV, ANCHOR, 0, &insert());
+        let mut keyboard = Keyboard::default();
+        keyboard.key(&ui.hits, NamedKey::Tab, false);
+        keyboard.key(&ui.hits, NamedKey::Tab, false);
+        assert_eq!(keyboard.key(&ui.hits, NamedKey::Enter, false), [Action::Tap(action(REV, "input-fx 0 mode-rec"))]);
+        let mut next = Ui::new(&assets);
+        let fx = InputFx { mode: Some("rec"), ..insert() };
+        slot(&mut next, SLOT, "desktop-13", "input-menu-5", 0, &fx);
+        assert!(keyboard.key(&next.hits, NamedKey::Enter, false).is_empty());
+    }
+
+    #[test]
+    fn knob_writes_keep_both_fx_strips_identical_without_authorising_another_edit() {
+        let assets = assets();
+        for chain in [false, true] {
+            for active in [Some("1176-mon"), None] {
+                let mut fx = InputFx { active, ..insert() };
+                if chain {
+                    fx.slots = Some(active.into_iter().map(|active| {
+                        engine_model::InputSlot { active, bypassed: false, editor: None }
+                    }).collect());
+                }
+                let paint = |fx: &InputFx| {
+                    let mut ui = Ui::new(&assets);
+                    slot(&mut ui, SLOT, REV, ANCHOR, 0, fx);
+                    let pick = if chain { Picker::Slot(0) } else { Picker::Single };
+                    menu(&mut ui, SLOT, AREA, REV, 0, fx, pick, "", 0);
+                    let commands = ui.hits.iter().filter(|h| matches!(
+                        &h.id.control, Control::Desktop(c) if c.starts_with("input-fx ")
+                    )).count();
+                    (ui.list.items, commands)
+                };
+                let (idle, commands) = paint(&fx);
+                assert!(commands > 0);
+                fx.adjusting = true;
+                let (pending, commands) = paint(&fx);
+                assert_eq!(commands, 0);
+                assert_eq!(idle, pending);
+                fx.adjusting = false;
+                assert_eq!(idle, paint(&fx).0);
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_monitored_replacement_keeps_the_warning_and_actual_route() {
+        let assets = assets();
+        for slots in [None, Some(vec![])] {
+            let mut fx = InputFx {
+                slots, mode: Some("rec"), state: InputFxState::Declined,
+                reason: Some("Recording dry · check input mute"),
+                alert: Some(("DSP capacity exceeded", "Direct silent · Record dry")), ..insert()
+            };
+            let mut ui = Ui::new(&assets);
+            slot(&mut ui, SLOT, REV, ANCHOR, 1, &fx);
+            assert!(labels(&ui).contains(&"Recording dry · check input mute"));
+            assert!(labels(&ui).contains(&"Direct silent · Record dry"));
+            fx.state = InputFxState::Idle;
+            fx.reason = None;
+            let mut ui = Ui::new(&assets);
+            slot(&mut ui, SLOT, REV, ANCHOR, 1, &fx);
+            assert!(labels(&ui).contains(&"DSP capacity exceeded"));
+            fx.alert = Some(("Plug-in deactivated", "Direct silent · Record dry"));
+            fx.placement_reason = Some("Unlink inputs first");
+            let mut ui = Ui::new(&assets);
+            slot(&mut ui, SLOT, REV, ANCHOR, 1, &fx);
+            assert!(labels(&ui).contains(&"Unlink inputs first"));
+        }
+    }
+
+    #[test]
+    fn pending_lost_and_declined_changes_never_offer_writes() {
+        let assets = assets();
+        for (state, unknown, expected) in [
+            (InputFxState::Pending, false, "Changing insert…"),
+            (InputFxState::Declined, false, "Change declined"),
+            (InputFxState::Idle, true, "Insert state unknown"),
+        ] {
+            for active in [Some("1176-rec"), None] {
+                let fx = InputFx { active, mode: Some("rec"), state, unknown, ..insert() };
+                let mut ui = Ui::new(&assets);
+                slot(&mut ui, SLOT, REV, ANCHOR, 1, &fx);
+                assert!(ui.hits.is_empty());
+                assert!(labels(&ui).contains(&expected));
+                let confirmed = state == InputFxState::Declined;
+                assert_eq!(labels(&ui).contains(&"REC"), confirmed);
+                menu(&mut ui, SLOT, AREA, REV, 1, &fx, Picker::Single, "", 0);
+                assert_eq!(labels(&ui).contains(&"✓"), confirmed && active.is_some());
+                assert_eq!(ui.hits.len(), 2);
+                assert!(dismiss(&ui.hits[0]));
+            }
+        }
+    }
+}

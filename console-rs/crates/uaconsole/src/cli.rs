@@ -10,6 +10,10 @@ pub const USAGE: &str = "\
 uaconsole — a native UAD Console for open-apollo
 
 usage:
+  uaconsole --layout panel [--device-index N] [--engine host[:port] [--writes] | --mock FILE]
+  uaconsole --panel [--engine 127.0.0.1:PORT]           local front-panel observer
+             [--monitor-socket PATH]                  use controls offered by a local owner (Linux)
+  uaconsole --panel --desktop-session                  panel managed by a local session owner
   uaconsole [--compact] [--fit|--1to1] [--engine host[:port]] [--mock snapshot.json]
             [--preview] [--writes] [--live-meters] [--stats] [--open-plugin STRIP:SLOT]
             [--open SHEET] [--view SPEC]
@@ -33,10 +37,17 @@ usage:
   insert:STRIP:SLOT, label:STRIP, solo:STRIP, meter:STRIP, preamp:STRIP, browser:N, then >I
   to open submenu entry I; --menu-bar draws Windows Console's in-window menu bar.
 
-window keys: Ctrl+Q quit · F11 fullscreen · Ctrl+0/=/- zoom · Ctrl+1 fit/1:1 · Tab compact ·
-             F1 stats overlay · Esc close panel · wheel pans (or steps a knob/fader under it)
+window keys: Ctrl+Q quit · Ctrl+W or Alt+F4 close window · F11 fullscreen ·
+             Ctrl+0/=/- zoom · Ctrl+1 fit/1:1 · Tab compact ·
+             F1 stats overlay · Esc close panel · wheel pans · Alt+wheel adjusts a knob/fader
+             Panel knobs also accept plain wheel and arrow keys
              right click / long press: Console's context menus; Console's own shortcuts
              (Ctrl+Z, Ctrl+, settings, Ctrl+A auxes, Ctrl+R control room, ←/→ scroll, …)
+
+Use --layout panel for Open Apollo's artwork-free interface with the same mixer engine
+and write permissions as --layout console. A window uses the panel if there is no
+Console artwork and no layout was requested. The panel shows device 0 unless
+--device-index selects another engine device. A --mock snapshot is view-only.
 
 Without --engine/--mock the window connects to the local engine (127.0.0.1:4710); --preview
 forces preview data. Engine writes (set/post) stay off unless --writes is given.";
@@ -98,6 +109,12 @@ impl fmt::Display for EngineAddr {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Layout {
+    Console,
+    Panel,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Args {
     pub render: Option<PathBuf>,
@@ -108,6 +125,12 @@ pub struct Args {
     /// Window size in points for `--render` (Console lays out to its window).
     pub size: Option<(f32, f32)>,
     pub compact: bool,
+    pub layout: Option<Layout>,
+    pub device_index: Option<usize>,
+    /// Strict observer mode, independent of the normal engine layout choice.
+    pub panel: bool,
+    pub monitor_socket: Option<PathBuf>,
+    pub desktop_session: bool,
     pub view: Option<ViewMode>,
     pub engine: Option<EngineAddr>,
     pub mock: Option<PathBuf>,
@@ -150,12 +173,47 @@ pub enum WindowsMode {
 }
 
 impl Args {
+    pub fn panel_device(&self) -> Option<usize> {
+        (self.layout == Some(Layout::Panel)).then_some(self.device_index.unwrap_or(0))
+    }
+
+    fn needs_console_artwork(&self) -> bool {
+        self.preview || self.compact || self.open_plugin.is_some() || self.open.is_some()
+            || self.view_spec.is_some() || self.menu.is_some() || self.menu_bar
+            || self.screen.is_some() || !self.window_pos.is_empty()
+    }
+
+    /// Missing artwork can only change the presentation. Keep headless
+    /// scripts, explicit layout choices and authorization modes intact.
+    pub fn fallback_panel(&self) -> bool {
+        !self.panel && self.layout.is_none() && !self.needs_console_artwork()
+            && self.render.is_none() && self.drive.is_none() && self.bench.is_none()
+            && (self.mock.is_none() || !self.writes)
+    }
+
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut out = Args::default();
         let mut it = args.into_iter();
         while let Some(a) = it.next() {
             let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
             match a.as_str() {
+                "--panel" => out.panel = true,
+                "--layout" => {
+                    if out.layout.is_some() {
+                        return Err("specify --layout only once".into());
+                    }
+                    out.layout = Some(match value("--layout")?.as_str() {
+                        "console" => Layout::Console,
+                        "panel" => Layout::Panel,
+                        _ => return Err("--layout needs console or panel".into()),
+                    });
+                }
+                "--device-index" => {
+                    out.device_index = Some(value("--device-index")?.parse()
+                        .map_err(|_| "--device-index needs a non-negative integer")?);
+                }
+                "--desktop-session" => out.desktop_session = true,
+                "--monitor-socket" => out.monitor_socket = Some(value("--monitor-socket")?.into()),
                 "--render" => out.render = Some(value("--render")?.into()),
                 "--drive" => out.drive = Some(PathBuf::from(value("--drive")?)),
                 "--bench" => {
@@ -219,6 +277,40 @@ impl Args {
         }
         if out.engine.is_some() && out.mock.is_some() {
             return Err("--engine and --mock are exclusive".into());
+        }
+        if (out.desktop_session || out.monitor_socket.is_some()) && !cfg!(all(feature = "panel-compat", target_os = "linux")) {
+            return Err("local desktop attachment requires the panel-compat feature on Linux".into());
+        }
+        if out.desktop_session && !out.panel {
+            return Err("--desktop-session requires --panel".into());
+        }
+        if out.monitor_socket.as_ref().is_some_and(|s| !cfg!(target_os = "linux") || !out.panel || !s.is_absolute()) {
+            return Err("--monitor-socket needs --panel and an absolute Linux socket path".into());
+        }
+        if out.panel && out.layout.is_some() {
+            return Err("--panel selects a dedicated observer and cannot take --layout".into());
+        }
+        if out.device_index.is_some() && out.panel_device().is_none() {
+            return Err("--device-index requires --layout panel".into());
+        }
+        if out.panel_device().is_some() && out.mock.is_some() && out.writes {
+            return Err("a panel snapshot is read only".into());
+        }
+        if out.panel_device().is_some() && out.mock.is_none() && out.engine.is_none()
+            && (out.render.is_some() || out.drive.is_some() || out.bench.is_some())
+        {
+            return Err("headless --layout panel requires --mock or --engine".into());
+        }
+        if out.panel {
+            if out.engine.as_ref().is_some_and(|a| a.host != "127.0.0.1" || a.port == 0) {
+                return Err("--panel requires a local observer at 127.0.0.1:PORT".into());
+            }
+            if out.mock.is_some() || out.writes {
+                return Err("--panel uses live readback only".into());
+            }
+        }
+        if (out.panel || out.panel_device().is_some()) && out.needs_console_artwork() {
+            return Err("these options require the Console artwork layout".into());
         }
         Ok(out)
     }
@@ -297,6 +389,48 @@ mod tests {
             .to_string(),
             "[::1]:9"
         );
+    }
+
+    #[test]
+    fn artwork_fallback_preserves_explicit_choices_and_scripts() {
+        for args in ["", "--writes", "--engine studio:1234", "--mock example.json"] {
+            assert!(parse(args).unwrap().fallback_panel(), "{args}");
+        }
+        for args in ["--panel", "--layout console", "--layout panel", "--compact", "--preview",
+                     "--mock example.json --writes", "--drive script", "--render frame.png"] {
+            assert!(!parse(args).unwrap().fallback_panel(), "{args}");
+        }
+    }
+
+    #[test]
+    fn normal_engine_layout_is_independent_of_observer_authority() {
+        let ordinary = parse("--layout panel --device-index 2 --engine studio:4710 --writes").unwrap();
+        assert_eq!(ordinary.panel_device(), Some(2));
+        assert!(!ordinary.panel && !ordinary.desktop_session && ordinary.writes);
+        assert_eq!(parse("--layout panel --mock file --render out").unwrap().panel_device(), Some(0));
+        assert_eq!(parse("--layout console --engine studio").unwrap().panel_device(), None);
+        for args in ["--panel --layout panel", "--layout panel --desktop-session",
+                     "--layout panel --monitor-socket /run/session", "--layout console --device-index 1",
+                     "--device-index 0", "--layout panel --device-index -1", "--layout panel --preview",
+                     "--layout panel --drive file", "--layout panel --mock file --writes",
+                     "--layout panel --layout console", "--layout bogus"] {
+            assert!(parse(args).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn panel() {
+        assert!(parse("--panel --engine 127.0.0.1:14710 --drive test").unwrap().panel);
+        assert!(parse("--monitor-socket /run/session").is_err());
+        assert!(parse("--desktop-session").is_err());
+        assert!(parse("--panel --desktop-session --monitor-socket relative").is_err());
+        assert_eq!(parse("--panel --desktop-session --monitor-socket /run/session").is_ok(), cfg!(all(feature = "panel-compat", target_os = "linux")));
+        assert!(parse("--panel --monitor-socket relative").is_err());
+        assert_eq!(parse("--panel --monitor-socket /run/session").is_ok(), cfg!(all(feature = "panel-compat", target_os = "linux")));
+        for conflict in ["--writes", "--preview", "--mock file", "--engine studio:4710",
+                         "--engine 127.0.0.1:0", "--compact", "--open settings"] {
+            assert!(parse(&format!("--panel {conflict}")).is_err());
+        }
     }
 
     #[test]

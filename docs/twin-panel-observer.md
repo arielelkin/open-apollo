@@ -16,7 +16,8 @@ Connect clients to the same loopback endpoint. The Python client needs
 the explicit port because its default differs from the mixer's.
 
 ```sh
-uaconsole --engine 127.0.0.1:4710
+uaconsole --layout panel --engine 127.0.0.1:4710
+uaconsole --layout console --engine 127.0.0.1:4710
 python3 tools/oa-daemon-client.py --host 127.0.0.1 --port 4710 panel --meters --watch
 ```
 

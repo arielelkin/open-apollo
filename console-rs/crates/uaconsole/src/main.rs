@@ -7,6 +7,7 @@ mod drive;
 mod frame;
 mod input;
 mod overlay;
+mod panel;
 mod plugin;
 mod popups;
 mod settings;
@@ -36,11 +37,23 @@ fn main() -> ExitCode {
         println!("{}", cli::USAGE);
         return ExitCode::SUCCESS;
     }
-    let Some(assets) = load_assets() else {
-        return ExitCode::from(2);
+    let mut panel_device = args.panel_device();
+    let assets = if args.panel || panel_device.is_some() {
+        panel::assets()
+    } else {
+        let resources = Resources::locate();
+        if resources.is_none() && args.fallback_panel() {
+            eprintln!("uaconsole: Console artwork unavailable. Opening the built-in panel. Use --layout console for artwork setup details.");
+            panel_device = Some(0);
+            panel::assets()
+        } else {
+            let Some(assets) = load_assets(resources) else { return ExitCode::from(2) };
+            assets
+        }
     };
+    let panel_layout = args.panel || panel_device.is_some();
     let headless = args.render.is_some() || args.bench.is_some() || args.drive.is_some();
-    let settings = Settings::load();
+    let settings = if panel_layout { Settings::default() } else { Settings::load() };
 
     // The window connects to the local engine unless told otherwise; headless modes use
     // preview data unless --engine/--mock is given.
@@ -49,11 +62,15 @@ fn main() -> ExitCode {
         .clone()
         .or_else(|| (!headless).then(cli::EngineAddr::local));
     let source = match (&args.mock, engine) {
+        (_, addr) if args.panel => ModelSource::Panel(
+            addr.unwrap_or_else(cli::EngineAddr::local), args.monitor_socket.clone(), args.desktop_session,
+        ),
         _ if args.preview => ModelSource::Preview,
-        (Some(path), _) => ModelSource::Mock(path.clone()),
+        (Some(path), _) => ModelSource::Mock(path.clone(), panel_device),
         (None, Some(addr)) => ModelSource::Engine {
             addr,
             writes: args.writes,
+            panel_device,
         },
         (None, None) => ModelSource::Preview,
     };
@@ -62,21 +79,31 @@ fn main() -> ExitCode {
     }
 
     if headless {
-        let mut opened = source.open().unwrap_or_else(|e| {
-            eprintln!("uaconsole: {e}; showing preview data");
-            source::preview("preview")
-        });
-        if matches!(source, ModelSource::Engine { .. }) {
+        let mut opened = match source.open_or_preview() {
+            Ok(model) => model,
+            Err(error) => {
+                eprintln!("uaconsole: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        if !args.desktop_session && matches!(source, ModelSource::Engine { .. } | ModelSource::Panel(..)) {
             // Headless frames from a live engine: wait (≤10 s) for the tree and first pushes.
             let deadline = Instant::now() + std::time::Duration::from_secs(10);
             while Instant::now() < deadline {
                 opened.model.pump();
-                if !opened.model.inputs().is_empty() {
+                if panel::observer(&*opened.model).is_some_and(|p| p.surface_live())
+                    || (!panel_layout && !opened.model.inputs().is_empty()) {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                     opened.model.pump();
-                    break;
+                    if !panel_layout || panel::observer(&*opened.model).is_some_and(|p| p.surface_live()) {
+                        break;
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if panel_layout && !panel::observer(&*opened.model).is_some_and(|p| p.surface_live()) {
+                eprintln!("uaconsole: timed out waiting for a live front panel");
+                return ExitCode::from(3);
             }
             eprintln!("engine: {} inputs, {} auxes", opened.model.inputs().len(), opened.model.auxes().len());
         }
@@ -136,12 +163,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn load_assets() -> Option<Assets> {
-    let Some(resources) = Resources::locate() else {
+fn load_assets(resources: Option<Resources>) -> Option<Assets> {
+    let Some(resources) = resources else {
         eprintln!("uaconsole: UAD Console resources not found. Looked in:");
         for c in Resources::candidates() {
             eprintln!("  {}", c.display());
         }
+        eprintln!("For the artwork-free interface, try uaconsole --layout panel");
         return None;
     };
     let t = Instant::now();

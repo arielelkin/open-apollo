@@ -15,12 +15,12 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::cli::WindowsMode;
 use crate::frame::{Frame, FrameTimes, Hud, build_frame, layout_for};
 use crate::popups::Popups;
-use crate::input::{ClickTracker, Command, PIXELS_PER_LINE, shortcut, wheel_actions};
+use crate::input::{ClickTracker, Command, PIXELS_PER_LINE, Wheel, close_window, shortcut};
 use crate::overlay::{OverlayStack, PointerEvent, Routed};
 use crate::settings::{MixerPrefs, Settings};
 use crate::source::{ModelSource, OpenedModel};
@@ -90,6 +90,22 @@ struct Gpu {
     window: Arc<Window>,
     surface: gfx::SurfaceGpu,
     renderer: gfx::Renderer,
+    panel_cache: Option<crate::panel::PanelCache>,
+}
+
+// Size once from the actual topology. A real engine may publish that tree
+// after the window is mapped, whereas a snapshot already has it.
+fn fitted_size(layout: (f32, f32), scale: f64, screen: Option<LogicalSize<f64>>) -> LogicalSize<f64> {
+    let (w, h) = (layout.0 as f64 * scale, layout.1 as f64 * scale);
+    let k = screen.map_or(1., |max| (max.width * 0.9 / w).min(max.height * 0.9 / h).min(1.));
+    LogicalSize::new((w * k).round(), (h * k).round())
+}
+
+// Wayland can report the output and its scale after the first frame.
+// Compare the initial logical size at the new scale, allowing pixel rounding.
+fn at_launch_size(initial: LogicalSize<f64>, current: PhysicalSize<u32>, scale: f64) -> bool {
+    let expected = initial.to_physical::<u32>(scale);
+    current.width.abs_diff(expected.width) <= 1 && current.height.abs_diff(expected.height) <= 1
 }
 
 pub struct App {
@@ -108,6 +124,11 @@ pub struct App {
     interaction: Interaction,
     clicks: ClickTracker,
     cursor: (f64, f64),
+    panel_cursor: CursorIcon,
+    panel_keyboard: crate::panel::Keyboard,
+    encoder_wheel: Wheel,
+    panel_meters: crate::panel::Meters,
+    panel_initial_size: Option<LogicalSize<f64>>,
     /// Middle-button drag pans.
     panning: bool,
     mods: ModifiersState,
@@ -182,7 +203,7 @@ pub fn run(assets: Assets, opts: Options) -> Result<(), String> {
     }
     let event_loop = builder.build().map_err(|e| format!("event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App::new(assets, opts);
+    let mut app = App::new(assets, opts)?;
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("event loop: {e}"))?;
@@ -193,16 +214,13 @@ pub fn run(assets: Assets, opts: Options) -> Result<(), String> {
 }
 
 impl App {
-    pub fn new(assets: Assets, opts: Options) -> Self {
+    pub fn new(assets: Assets, opts: Options) -> Result<Self, String> {
         let OpenedModel {
             mut model,
             live_meters,
             label,
-        } = opts.source.open().unwrap_or_else(|e| {
-            eprintln!("uaconsole: {e}; showing preview data");
-            crate::source::preview("preview")
-        });
-        let mut overlays = OverlayStack::new(Box::new(crate::plugin::PluginUiHook::new(&assets.images)));
+        } = opts.source.open_or_preview()?;
+        let mut overlays = crate::panel::overlays(&assets, &*model);
         let mut pending_open = None;
         if let Some((strip, slot)) = &opts.open_plugin {
             if !overlays.on_open_plugin(strip, *slot, &*model) {
@@ -220,8 +238,10 @@ impl App {
         if let Some(name) = &opts.open {
             mixer.open_named(name);
         }
-        let frame = build_frame(&assets, &*model, &mixer, &mut overlays, area, None);
-        Self {
+        let mut panel_meters = Default::default();
+        let mut panel_keyboard = Default::default();
+        let frame = build_frame(&assets, &*model, &mixer, &mut overlays, area, None, &mut panel_meters, &mut panel_keyboard);
+        Ok(Self {
             assets,
             source: opts.source,
             model,
@@ -238,6 +258,11 @@ impl App {
             deferred_tap: None,
             hidden_floating: None,
             cursor: (0.0, 0.0),
+            panel_cursor: CursorIcon::Default,
+            panel_keyboard,
+            encoder_wheel: Default::default(),
+            panel_meters,
+            panel_initial_size: None,
             panning: false,
             mods: ModifiersState::empty(),
             overlays,
@@ -262,7 +287,7 @@ impl App {
             pending_menu: opts.menu,
             pending_open,
             save_at: None,
-        }
+        })
     }
 
     fn surface_size(&self) -> (u32, u32) {
@@ -342,12 +367,35 @@ impl App {
         self.request_redraw();
     }
 
+    // Meter pushes bypass pump() on the network thread. Rebuild hit regions
+    // even for a status revision, but only present visible changes. This also
+    // covers knob motion between steps or beyond the allowed target.
+    fn refresh_panel(&mut self) {
+        self.model.pump();
+        let dirty = self.dirty;
+        let previous = std::mem::take(&mut self.frame.list.items);
+        let base = std::mem::take(&mut self.frame.panel_base);
+        let revision = self.overlays.input_editor.revision;
+        self.rebuild();
+        self.overlays.input_editor.poll(&*self.model, Instant::now());
+        if dirty || self.overlays.input_editor.revision != revision
+            || self.frame.list.items != previous || self.frame.panel_base != base
+        {
+            self.request_redraw();
+        }
+    }
+
     fn rebuild(&mut self) {
         let t = Instant::now();
-        let surface = self.surface_size();
         if let Some(src) = self.model.properties() {
             self.ui_scale = rack::settings::ui_scale(src);
         }
+        if self.panel_initial_size.is_some()
+            && crate::panel::observer(&*self.model).is_some_and(|m| m.surface_live())
+        {
+            self.fit_connected_panel();
+        }
+        let surface = self.surface_size();
         // Console lays out to its window: the mixer follows the surface (in points; at 1:1
         // zoom divides them), down to the layout's minimum size.
         if self.gpu.is_some() {
@@ -379,6 +427,7 @@ impl App {
             }
         }
         self.overlays.sync(&mut *self.model);
+        self.overlays.input_editor.sync_power(&*self.model, &mut self.mixer.input_menu);
         self.frame = build_frame(
             &self.assets,
             &*self.model,
@@ -386,7 +435,29 @@ impl App {
             &mut self.overlays,
             area,
             hud,
+            &mut self.panel_meters,
+            &mut self.panel_keyboard,
         );
+        if self.source.uses_panel() {
+            let was_open = self.mixer.input_menu.is_some();
+            let held = self.panel_keyboard.holding();
+            self.panel_keyboard.sync_menu(&mut self.mixer, &self.frame.hits);
+            if self.encoder_wheel.editing_insert() && !self.overlays.input_editor.turning() {
+                self.encoder_wheel.finish();
+            }
+            if (held && !self.panel_keyboard.holding())
+                || (was_open && self.mixer.input_menu.is_none() && self.interaction.is_dragging())
+            {
+                self.cancel_panel_drag();
+            }
+            if !crate::panel::observer(&*self.model).is_some_and(|m| m.surface_ready()) {
+                if self.panel_keyboard.holding() { self.cancel_panel_drag(); }
+                self.panel_keyboard.clear();
+            } else if self.panel_keyboard.drop_missing_hold(&self.frame.hits) {
+                self.cancel_panel_drag();
+            }
+            self.panel_keyboard.draw(&self.frame.hits, &mut self.frame.list);
+        }
         self.parts = if self.mixer.windowing.is_some() {
             let from = self.active.and_then(|i| self.popups.wins.get(i)).map(|w| w.id.clone());
             self.parts_of = self.popups.assign(&self.frame.layers, from.as_deref());
@@ -394,13 +465,14 @@ impl App {
         } else {
             Vec::new()
         };
+        self.update_panel_cursor();
         self.times.built(t.elapsed());
         self.dirty = false;
-        let title = format!(
-            "UAD Console — {} — {}",
-            self.label,
-            self.model.session_name()
-        );
+        let title = if crate::panel::observer(&*self.model).is_some() {
+            "Open Apollo Console".to_owned()
+        } else {
+            format!("UAD Console — {} — {}", self.label, self.model.session_name())
+        };
         if title != self.title {
             if let Some(g) = &self.gpu {
                 g.window.set_title(&title);
@@ -443,7 +515,7 @@ impl App {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         // Engine pushes land here once per frame; live meters rebuild every tick (≈0.2 ms).
-        if self.model.pump() || self.live_meters {
+        if self.model.pump() || (self.live_meters && !self.source.uses_panel()) {
             self.dirty = true;
         }
         // Console blinks an outline round CLOCK while the clock is not locked.
@@ -489,23 +561,21 @@ impl App {
         let Some(g) = self.gpu.as_mut() else { return };
         let size = g.surface.size();
         let Some(frame) = g.surface.acquire() else {
+            // Retry on the next tick even if the panel contents stay unchanged.
+            self.dirty = true;
             return;
         };
         let t = Instant::now();
-        let view = frame
-            .texture
-            .create_view(&gfx::wgpu::TextureViewDescriptor::default());
-        let main_list = self.parts.first().map(|p| &p.list).unwrap_or(&self.frame.list);
-        g.renderer.render_at(
-            &g.surface.device,
-            &g.surface.queue,
-            main_list,
-            &view,
-            size,
-            tf.scale,
-            tf.offset,
-            LETTERBOX,
-        );
+        if let Some(cache) = &mut g.panel_cache && self.frame.panel_base.active() {
+            cache.draw(&g.surface.device, &g.surface.queue, &mut g.renderer, &self.frame, &frame.texture, tf);
+        } else {
+            let view = frame.texture.create_view(&Default::default());
+            let main_list = self.parts.first().map(|p| &p.list).unwrap_or(&self.frame.list);
+            g.renderer.render_at(
+                &g.surface.device, &g.surface.queue, main_list, &view,
+                size, tf.scale, tf.offset, LETTERBOX,
+            );
+        }
         g.window.pre_present_notify();
         g.surface.present(frame);
         // Each separate window: its part of the frame, its rect's origin at the window's corner.
@@ -528,7 +598,11 @@ impl App {
         if actions.is_empty() {
             return;
         }
+        if self.mixer.input_menu.is_none() {
+            self.panel_keyboard.follow_gesture(&actions);
+        }
         for a in actions {
+            if self.overlays.input_editor.route(&mut *self.model, self.mixer.input_menu.as_ref(), &a) { continue; }
             for effect in self.mixer.route(a, &*self.model) {
                 match effect {
                     Effect::Model(Action::Tap(ControlId {
@@ -552,11 +626,21 @@ impl App {
                 }
             }
         }
-        self.changed();
+        if self.interaction.is_dragging() && self.source.uses_panel() {
+            self.refresh_panel();
+        } else {
+            self.changed();
+        }
     }
 
     /// Right click / long press: insert context menu, browser assign mode.
     fn context_click(&mut self) {
+        if self.mixer.input_menu.take().is_some() {
+            self.cancel_panel_drag();
+            self.panel_keyboard.clear();
+            self.changed();
+            return;
+        }
         let (x, y) = self.cursor_pt();
         if self.dirty {
             self.rebuild();
@@ -614,15 +698,36 @@ impl App {
     }
 
     fn pointer_down(&mut self) {
-        let double = self
-            .clicks
-            .press(Instant::now(), self.cursor, 4.0 * self.scale_factor);
+        if self.panel_keyboard.holding() || self.encoder_wheel.active() { self.cancel_panel_drag(); }
+        if self.panel_keyboard.clear() { self.changed(); }
+        let now = Instant::now();
+        let rapid = self.clicks.rapid(now);
+        let double = self.clicks.press(now, self.cursor, 4.0 * self.scale_factor);
         let (x, y) = self.cursor_pt();
         if self.route(PointerEvent::Down { x, y, double }) {
             return;
         }
+        let menu_open = self.mixer.input_menu.is_some();
+        let phantom = crate::panel::phantom_at(active_hits!(self), x, y).cloned();
         if self.dirty {
             self.rebuild(); // hit values must match what the model holds now
+        }
+        // Never reinterpret a displayed OFF request as ON, including
+        // later presses in a burst after a fast readback.
+        if (rapid && phantom.is_some()) || phantom.as_ref() != crate::panel::phantom_at(active_hits!(self), x, y) {
+            return;
+        }
+        // Consume a click in the letterbox or on a menu that just expired.
+        if menu_open && !self.frame.hits.first().is_some_and(|h| crate::panel::inserts::dismiss(h) && h.rect.contains(x, y)) {
+            self.mixer.input_menu = None;
+            self.changed();
+            return;
+        }
+        if !menu_open && self.active.is_none()
+            && let Some(index) = crate::panel::input_at(&*self.model, x, y)
+            && self.panel_keyboard.click_input(index, x, y)
+        {
+            self.changed();
         }
         // A loaded insert or a browser row: the tap waits for the release (it may be a drag);
         // a double-click still activates the row now (as the FFI host does).
@@ -639,6 +744,7 @@ impl App {
                 return;
             }
         }
+        self.panel_keyboard.follow_editor_click(&self.frame.hits, &actions, x, y);
         self.apply(actions);
     }
 
@@ -664,6 +770,49 @@ impl App {
         self.changed();
     }
 
+    fn update_panel_cursor(&mut self) {
+        if !self.source.uses_panel() { return; }
+        let Some(gpu) = &self.gpu else { return };
+        let (x, y) = self.cursor_pt();
+        let hit = self.frame.hits.iter().rev().find(|h| h.rect.contains(x, y));
+        let icon = if self.interaction.is_dragging_horizontal()
+            || (!self.interaction.is_dragging() && hit.is_some_and(|h| matches!(h.kind, rack::HitKind::Horizontal { .. }))) {
+            CursorIcon::EwResize
+        } else if self.interaction.is_dragging() || hit.is_some_and(|h| matches!(h.kind,
+            rack::HitKind::Knob { .. } | rack::HitKind::Encoder { .. })) {
+            CursorIcon::NsResize
+        } else if hit.is_some_and(|h| !crate::panel::inserts::dismiss(h))
+            || (self.mixer.input_menu.is_none() && crate::panel::input_at(&*self.model, x, y).is_some())
+        {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        };
+        if self.panel_cursor != icon {
+            gpu.window.set_cursor(icon);
+            self.panel_cursor = icon;
+        }
+    }
+
+    fn cancel_panel_drag(&mut self) {
+        if self.overlays.input_editor.turning() {
+            self.overlays.input_editor.cancel();
+            self.changed();
+        }
+        self.panel_keyboard.cancel_hold();
+        self.encoder_wheel.finish();
+        if crate::panel::cancel_drag(&mut *self.model, &mut self.interaction) {
+            self.changed();
+        }
+    }
+
+    // Knob deltas use the logical coordinates at press time. After zooming,
+    // panning or resizing, even a stationary pointer could change the level.
+    fn view_changed(&mut self) {
+        self.cancel_panel_drag();
+        self.changed();
+    }
+
     fn pointer_moved(&mut self, pos: (f64, f64)) {
         if let Some(w) = self.active.and_then(|i| self.popups.wins.get_mut(i)) {
             w.cursor = pos;
@@ -676,11 +825,16 @@ impl App {
             return;
         }
         self.pointer_motion();
+        self.update_panel_cursor();
     }
 
     /// The pointer moved in the active window: overlays, drags, menu hover.
     fn pointer_motion(&mut self) {
         let (x, y) = self.cursor_pt();
+        if self.mixer.input_menu.is_some() && !self.interaction.is_dragging() {
+            if self.panel_keyboard.hover(&self.frame.hits, x, y) { self.changed(); }
+            return;
+        }
         if self.route(PointerEvent::Move {
             x,
             y,
@@ -747,16 +901,28 @@ impl App {
         }) {
             return;
         }
-        if lines.1 != 0.0 && !self.interaction.is_dragging() {
+        // Trackpads interleave horizontal-only packets with vertical
+        // motion. A pan here would cancel the active knob gesture.
+        if self.interaction.is_dragging() || (lines.1 == 0.0 && self.encoder_wheel.active()) {
+            return;
+        }
+        if lines.1 != 0.0 {
+            if self.panel_keyboard.holding() { self.cancel_panel_drag(); }
+            let menu_open = self.mixer.input_menu.is_some();
             if self.dirty {
                 self.rebuild();
             }
-            // Option / Alt + wheel adjusts the control under the pointer; a plain wheel scrolls.
-            if self.mods.alt_key() {
-                if let Some(actions) = wheel_actions(active_hits!(self), x, y, lines.1, fine) {
-                    self.apply(actions);
-                    return;
-                }
+            if menu_open && self.mixer.input_menu.is_none() { return; }
+            let hits = active_hits!(self);
+            if let Some(actions) = self.encoder_wheel.scroll(hits, (x, y), lines.1, fine, self.mods.alt_key()) {
+                self.apply(actions);
+                return;
+            }
+            if self.mixer.input_menu.is_some() { return; }
+            // Independent knobs may still preview. Ignore notches over a
+            // busy knob instead of panning a different one into view.
+            if crate::panel::observer(&*self.model).is_some_and(|m| m.panel_change_pending()) {
+                return;
             }
             if self.mixer.wheel(
                 active_scrolls!(self),
@@ -787,7 +953,7 @@ impl App {
             self.ui_factor(),
         );
         if self.transform() != before {
-            self.changed();
+            self.view_changed();
         }
     }
 
@@ -796,7 +962,7 @@ impl App {
         let anchor = (w as f64 / 2.0, h as f64 / 2.0);
         self.view
             .set_zoom(zoom, anchor, self.logical_size(), (w, h), self.ui_factor());
-        self.changed();
+        self.view_changed();
     }
 
     fn command(&mut self, cmd: Command, repeat: bool, event_loop: &ActiveEventLoop) {
@@ -836,7 +1002,7 @@ impl App {
                 } else {
                     ViewMode::Fit
                 });
-                self.changed();
+                self.view_changed();
             }
             Command::ToggleCompact => {
                 self.mixer.compact = !self.mixer.compact;
@@ -884,6 +1050,9 @@ impl App {
     /// Persists zoom, view mode, compact, the mixer's view state and the engine when they changed.
     fn save_settings(&mut self) {
         self.save_at = None;
+        if self.source.uses_panel() {
+            return;
+        }
         let mut next = self.current_settings();
         if let ModelSource::Engine { addr, .. } = &self.source {
             next.engine = Some(addr.clone());
@@ -965,13 +1134,58 @@ impl App {
     }
 
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        self.cancel_panel_drag();
+        if matches!(self.source, ModelSource::Panel(_, _, true)) {
+            self.model.pump();
+        }
+        if let Some(m) = crate::panel::observer(&*self.model)
+            && let Some(s) = m.desktop()
+            && !s.request_close(m.panel_change_pending())
+        {
+            // The pump above may have consumed the confirmation prompt.
+            self.changed();
+            return;
+        }
         self.save_settings();
         self.model.quit();
         event_loop.exit();
     }
 
+    fn fit_connected_panel(&mut self) {
+        let Some(gpu) = &self.gpu else { return };
+        let window = &gpu.window;
+        // Wait for the compositor to assign an output before consuming
+        // the one-time fit, even if the device list was already available.
+        let Some(monitor) = window.current_monitor() else { return };
+        let Some(initial) = self.panel_initial_size.take() else { return };
+        // A user resize or a window manager decision wins over auto-fit.
+        if !at_launch_size(initial, window.inner_size(), window.scale_factor())
+            || window.is_maximized() || window.fullscreen().is_some()
+        {
+            return;
+        }
+        // Wayland reports physical display modes but the monitor's scale
+        // can be rounded to an integer. The window knows its actual scale.
+        let screen = monitor.size().to_logical(window.scale_factor());
+        let layout = layout_for(&*self.model, &self.mixer).size();
+        let wanted = fitted_size(layout, self.ui_scale.into(), Some(screen));
+        if wanted.width > initial.width + 1.
+            && let Some(size) = window.request_inner_size(wanted)
+        {
+            // Synchronous resizes may deliver no Resized event. Use the actual
+            // surface size for this frame's transform and hit regions.
+            self.resize_window(size);
+        }
+    }
+
+    fn resize_window(&mut self, size: PhysicalSize<u32>) {
+        if let Some(g) = &mut self.gpu {
+            g.surface.resize(size.width, size.height);
+        }
+        self.view_changed();
+    }
+
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        let (lw, lh) = self.logical_size();
         let zoom = if self.view.mode == ViewMode::OneToOne {
             self.view.zoom
         } else {
@@ -980,20 +1194,15 @@ impl App {
         if let Some(src) = self.model.properties() {
             self.ui_scale = rack::settings::ui_scale(src);
         }
-        let k = zoom as f64 * self.ui_scale as f64;
-        let (mut w, mut h) = (lw as f64 * k, lh as f64 * k);
-        if let Some(m) = event_loop
+        let screen = event_loop
             .primary_monitor()
             .or_else(|| event_loop.available_monitors().next())
-        {
-            let max = m.size().to_logical::<f64>(m.scale_factor());
-            let k = (max.width * 0.9 / w).min(max.height * 0.9 / h).min(1.0);
-            (w, h) = (w * k, h * k);
-        }
+            .map(|m| m.size().to_logical(m.scale_factor()));
+        let initial_size = fitted_size(self.logical_size(), zoom as f64 * self.ui_scale as f64, screen);
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
-            .with_title("UAD Console")
-            .with_inner_size(LogicalSize::new(w.round(), h.round()))
+            .with_title(if crate::panel::observer(&*self.model).is_some() { "Open Apollo Console" } else { "UAD Console" })
+            .with_inner_size(initial_size)
             .with_min_inner_size(LogicalSize::new(320.0, 200.0));
         // Wayland app_id and X11 WM_CLASS, for desktop entries, docks and window rules.
         #[cfg(all(
@@ -1014,7 +1223,13 @@ impl App {
         );
         self.scale_factor = window.scale_factor();
         let size = window.inner_size();
-        let surface = gfx::SurfaceGpu::new(
+        if matches!(self.source, ModelSource::Engine { panel_device: Some(_), .. })
+            && self.view.mode == ViewMode::Fit
+            && crate::panel::observer(&*self.model).is_some_and(|m| !m.surface_live())
+        {
+            self.panel_initial_size = Some(size.to_logical(self.scale_factor));
+        }
+        let mut surface = gfx::SurfaceGpu::new(
             Box::new(event_loop.owned_display_handle()),
             window.clone(),
             (size.width, size.height),
@@ -1035,15 +1250,25 @@ impl App {
             surface.format(),
             self.assets.images.clone(),
         );
-        self.meter_period = meter_period(window.current_monitor().and_then(|m| m.refresh_rate_millihertz()));
-        self.gpu = Some(Gpu {
-            window,
-            surface,
-            renderer,
-        });
+        // The panel reads the device every 50 ms. Drawing duplicate samples
+        // at the display refresh rate needlessly loads software renderers.
+        self.meter_period = if self.source.uses_panel() {
+            Duration::from_millis(50)
+        } else {
+            meter_period(window.current_monitor().and_then(|m| m.refresh_rate_millihertz()))
+        };
+        let panel_cache = if self.source.uses_panel() {
+            crate::panel::PanelCache::new(&mut surface)
+        } else {
+            None
+        };
+        self.panel_meters.separate_layer = panel_cache.is_some();
+        self.gpu = Some(Gpu { window, surface, renderer, panel_cache });
         // Console's menus and panels are windows of their own. Native Wayland cannot place
         // them: there only the free windows are (`popups::toplevel`; --x11 places them all).
-        self.separate = self.windows == WindowsMode::Separate;
+        // The built-in front panel never creates secondary windows. Skip the
+        // per-frame screen queries and layer splitting for it.
+        self.separate = self.windows == WindowsMode::Separate && !self.source.uses_panel();
         self.popups.placed = can_place_windows(event_loop);
         self.title.clear();
         self.changed();
@@ -1179,13 +1404,21 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn suspended(&mut self, _: &ActiveEventLoop) {
+        self.cancel_panel_drag();
+    }
+
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
         if let StartCause::ResumeTimeReached {
             requested_resume, ..
         } = cause
         {
             self.next_tick = Some(requested_resume + self.meter_period);
-            self.changed();
+            if self.source.uses_panel() {
+                self.refresh_panel();
+            } else {
+                self.changed();
+            }
         }
     }
 
@@ -1193,6 +1426,15 @@ impl ApplicationHandler for App {
         if std::env::var_os("UACONSOLE_DEBUG_EVENTS").is_some() && !matches!(event, WindowEvent::RedrawRequested) {
             eprintln!("event {} {:?}", if self.popups.index_of(id).is_some() { "popup" } else { "mixer" }, event);
         }
+        let event = match event {
+            WindowEvent::KeyboardInput { ref event, is_synthetic: false, .. }
+                if event.state == ElementState::Pressed && !event.repeat
+                    && close_window(&event.logical_key, event.physical_key, self.mods) =>
+            {
+                WindowEvent::CloseRequested
+            }
+            other => other,
+        };
         if let Some(i) = self.popups.index_of(id) {
             self.popup_event(event_loop, i, event);
         } else {
@@ -1209,7 +1451,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // Changed view state is written once it has been still for SAVE_DELAY.
         let now = Instant::now();
-        if self.current_settings().mixer == self.settings.mixer {
+        if self.source.uses_panel() || self.current_settings().mixer == self.settings.mixer {
             self.save_at = None;
         } else if self.save_at.is_some_and(|t| now >= t) {
             self.save_settings();
@@ -1229,13 +1471,26 @@ impl ApplicationHandler for App {
         if self.mixer.expire_modifier(self.model.as_ref(), Instant::now()) {
             self.changed();
         }
-        let modifier_deadline = [self.mixer.modifier_deadline(self.model.as_ref()), self.save_at]
+        // A wheel has no button release. Close the gesture after a pause.
+        // The desktop owner can already be confirming a live movement.
+        if let Some(end) = self.encoder_wheel.finish_if_due(now) {
+            self.apply(vec![end]);
+        }
+        let wheel_deadline = self.encoder_wheel.deadline();
+        let modifier_deadline = [self.mixer.modifier_deadline(self.model.as_ref()), self.save_at, wheel_deadline]
             .into_iter()
             .flatten()
             .min();
+        // A pending handoff needs its own wakeups, even with no meters or a minimized window.
+        let closing = crate::panel::observer(&*self.model)
+            .and_then(|m| m.desktop().filter(|s| s.close_pending()).map(|s| (m, s)));
+        if closing.is_some_and(|(m, s)| s.request_close(m.panel_change_pending())) {
+            self.quit(event_loop);
+            return;
+        }
         let live =
             (self.live_meters || self.overlays.live()) && self.gpu.is_some() && !self.occluded;
-        if !live {
+        if !live && closing.is_none() {
             self.next_tick = None;
             event_loop.set_control_flow(match modifier_deadline {
                 Some(t) => ControlFlow::WaitUntil(t),
@@ -1249,7 +1504,7 @@ impl ApplicationHandler for App {
             _ => now + self.meter_period,
         };
         self.next_tick = Some(next);
-        event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wheel_deadline.map_or(next, |t| t.min(next))));
     }
 }
 
@@ -1343,22 +1598,19 @@ impl App {
     fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => self.quit(event_loop),
-            WindowEvent::Resized(size) => {
-                if let Some(g) = &mut self.gpu {
-                    g.surface.resize(size.width, size.height);
-                }
-                self.changed();
-            }
+            WindowEvent::Resized(size) => self.resize_window(size),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale_factor = scale_factor;
-                self.changed();
+                self.view_changed();
             }
             WindowEvent::Occluded(occluded) => {
                 if self.occluded != occluded {
                     self.model.set_background(occluded);
                 }
                 self.occluded = occluded;
-                if !occluded {
+                if occluded {
+                    self.cancel_panel_drag();
+                } else {
                     self.changed();
                 }
             }
@@ -1373,16 +1625,92 @@ impl App {
                 // initial unfocused state, which is not a change.
                 self.focus_check |= self.main_focused && self.mixer.menu.is_some();
                 self.main_focused = false;
+                if self.mixer.input_menu.take().is_some() { self.changed(); }
+                if self.panel_keyboard.clear() { self.changed(); }
+                // Discard any unsent positions before pointer_up(). The
+                // compositor may deliver the real release elsewhere.
+                self.cancel_panel_drag();
                 let actions = self.interaction.pointer_up();
                 self.apply(actions);
                 self.panning = false;
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            // Synthetic releases on focus loss must leave cancellation to
+            // Focused(false), which discards the unsent target.
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
+                if event.state == ElementState::Released =>
+            {
+                if let Some(end) = self.encoder_wheel.release_arrow(event.physical_key)
+                    .or_else(|| self.panel_keyboard.release(event.physical_key))
+                {
+                    self.apply(vec![end]);
+                }
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
+                if self.source.uses_panel() {
+                    if event.logical_key == Key::Named(NamedKey::Escape) {
+                        if event.repeat { return; }
+                        self.cancel_panel_drag();
+                        if self.overlays.input_editor.close_options() || self.panel_keyboard.escape(&mut self.mixer) { self.changed(); }
+                    } else if !self.interaction.is_dragging()
+                        && (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)
+                    {
+                        if self.mixer.input_menu.as_ref().and_then(crate::panel::inserts::index).is_some() {
+                            let update = match &event.logical_key {
+                                Key::Character(s) => self.panel_keyboard.filter(&mut self.mixer, Some(s)),
+                                Key::Named(NamedKey::Space) => self.panel_keyboard.filter(&mut self.mixer, Some(" ")),
+                                Key::Named(NamedKey::Backspace) => self.panel_keyboard.filter(&mut self.mixer, None),
+                                _ => false,
+                            };
+                            if update {
+                                self.changed();
+                                return;
+                            }
+                        }
+                        if let Some(key) = crate::input::panel_key(&event.logical_key, &self.encoder_wheel) {
+                            if self.dirty && (self.mixer.input_menu.is_some()
+                                || self.frame.hits.first().is_some_and(crate::panel::inserts::dismiss)) {
+                                let menu = self.mixer.input_menu.is_some();
+                                self.rebuild();
+                                if menu && self.mixer.input_menu.is_none() { return; }
+                            }
+                            if let Some(actions) = self.panel_keyboard.editor_arrow(
+                                &self.frame.hits,
+                                key,
+                                self.mods.shift_key(),
+                                Some((event.physical_key, event.repeat)),
+                                &mut self.encoder_wheel,
+                            ) {
+                                self.apply(actions);
+                                return;
+                            }
+                            // Dispatch only with the token the user saw. If a
+                            // newer sample is pending, the owner rejects the old id.
+                            let desktop = crate::panel::observer(&*self.model)
+                                .is_some_and(|m| crate::panel::interactive(m) && m.surface_ready());
+                            if !desktop && self.panel_keyboard.holding() {
+                                self.cancel_panel_drag();
+                                return;
+                            }
+                            let actions = self.panel_keyboard.press(
+                                &self.frame.hits, key, event.physical_key, self.mods.shift_key(), event.repeat, desktop,
+                            );
+                            if self.mixer.input_menu.is_some() || (key == NamedKey::Tab && !event.repeat) { self.changed(); }
+                            self.apply(actions);
+                            return;
+                        }
+                    }
+                    if let Some(cmd) = shortcut(&event.logical_key, event.physical_key, self.mods)
+                        .filter(|cmd| cmd.panel_shortcut())
+                    {
+                        self.command(cmd, event.repeat, event_loop);
+                    }
+                    return;
+                }
                 if self.text_key(&event) {
                     return;
                 }
@@ -1405,6 +1733,8 @@ impl App {
                 (MouseButton::Middle, ElementState::Released) => self.panning = false,
                 _ => {}
             },
+            WindowEvent::MouseWheel { phase: winit::event::TouchPhase::Cancelled, .. }
+                if self.encoder_wheel.active() => self.cancel_panel_drag(),
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             // Separate windows are placed relative to the mixer: follow it.
@@ -1423,6 +1753,53 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_panel_down_ignores_reversals_until_the_same_physical_key_is_released() {
+        use winit::keyboard::{KeyCode, NamedKey::*, PhysicalKey::Code};
+        let id = ControlId { strip: "panel-live-level".into(), control: rack::Control::MonitorLevel };
+        let hits = [rack::Hit {
+            id: id.clone(), rect: houston::Rect::new(0.0, 0.0, 30.0, 30.0),
+            kind: rack::HitKind::Encoder { value: 100.0 / 192.0, steps: 192, span: 300.0 },
+        }];
+        let mut kb = crate::panel::Keyboard::default();
+        kb.key(&hits, Tab, false);
+        let numpad = Code(KeyCode::Numpad2);
+        let first = kb.press(&hits, ArrowDown, numpad, true, false, true);
+        assert_eq!(first, [Action::GestureBegin(id.clone()), Action::Set(id.clone(), 99.0 / 192.0)]);
+        kb.follow_gesture(&first);
+        for (key, code) in [(ArrowUp, KeyCode::ArrowUp), (ArrowRight, KeyCode::ArrowRight),
+                            (ArrowDown, KeyCode::ArrowDown), (Tab, KeyCode::Tab)] {
+            for repeat in [false, true] {
+                assert!(kb.press(&hits, key, Code(code), false, repeat, true).is_empty());
+            }
+            assert!(kb.release(Code(code)).is_none());
+        }
+        assert_eq!(kb.press(&hits, ArrowDown, numpad, true, true, true),
+                   [Action::Set(id.clone(), 98.0 / 192.0)]);
+        // Lifting Shift first can make the logical release "2".
+        assert!(kb.release(Code(KeyCode::ShiftLeft)).is_none());
+        assert_eq!(kb.release(numpad), Some(Action::GestureEnd(id)));
+        assert!(kb.release(numpad).is_none());
+    }
+
+    #[test]
+    fn new_scale_keeps_one_time_fit_but_manual_resize_cancels_it() {
+        let initial = LogicalSize::new(960., 508.);
+        assert!(at_launch_size(initial, PhysicalSize::new(1920, 1016), 2.));
+        assert!(at_launch_size(initial, PhysicalSize::new(1201, 635), 1.25));
+        assert!(!at_launch_size(initial, PhysicalSize::new(1300, 635), 1.25));
+        assert!(!at_launch_size(initial, PhysicalSize::new(960, 600), 1.));
+    }
+
+    #[test]
+    fn initial_fit_uses_the_same_screen_limits_after_the_device_arrives() {
+        let screen = Some(LogicalSize::new(1920., 1080.));
+        assert_eq!(fitted_size((960., 508.), 1., screen), LogicalSize::new(960., 508.));
+        assert_eq!(fitted_size((1632., 508.), 1., screen), LogicalSize::new(1632., 508.));
+        assert_eq!(fitted_size((2512., 508.), 1., screen), LogicalSize::new(1728., 349.));
+        assert_eq!(fitted_size((960., 508.), 1.5, None), LogicalSize::new(1440., 762.));
+    }
 
     #[test]
     fn meters_redraw_at_the_display_rate() {
