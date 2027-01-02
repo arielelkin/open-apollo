@@ -240,3 +240,100 @@ fn late_host_refreshes_the_catalogue_without_expanding_device_reads() {
     assert_eq!(m.surface_insert_catalog(3, 0)[0].refusal.as_deref(), Some("Loader unknown"));
     assert!(server.write_commands().is_empty());
 }
+
+#[test]
+fn explicit_replace_binds_the_card_previous_load_and_current_offer() {
+    const INPUT: &str = "/devices/0/inputs/2";
+    const TARGET: &str = "/devices/0/inputs/2/effects/0";
+    const CHAIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const LOAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const NEXT: &str = "cccccccccccccccccccccccccccccccc";
+    let mut tree = fixture();
+    tree.set_value("/NativeMaxInstances", 1.into());
+    tree.set_value("/NativeMaxInserts", 4.into());
+    tree.set_value("/NativeChainSupported", true.into());
+    tree.set_value("/NativeReplacementSupported", true.into());
+    tree.set_value("/SampleRate", 48000.into());
+    for (path, value, readonly) in [
+        (format!("{INPUT}/NativeChainId"), CHAIN, true),
+        (format!("{TARGET}/PluginLoadId"), LOAD, true),
+        (format!("{TARGET}/EffectName"), "Old EQ", false),
+    ] {
+        tree.set_property(&path, ua_engine::Property::from_json(&serde_json::json!({
+            "type":"string", "value":value, "readonly":readonly
+        })));
+    }
+    for (p, name) in [(7, "Old EQ"), (8, "New EQ")] {
+        let base = format!("/plugins/{p}");
+        tree.set_value(&format!("{base}/Name"), name.into());
+        tree.set_value(&format!("{base}/Authorized"), true.into());
+        tree.set_value(&format!("{base}/NativeSampleRate"), 48000.into());
+        tree.set_value(&format!("{base}/NativeLoadSupported"), true.into());
+        tree.set_value(&format!("{base}/NativeStereoSlots"), TARGET.into());
+    }
+    let server = MockEngine::start(tree, MockOptions::default()).unwrap();
+    let mut m = EngineMixer::connect(server.endpoint(), true);
+    m.select_panel_device(0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let wait = || {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    while m.surface_remove_key(3, 0).is_none() {
+        m.pump();
+        wait();
+    }
+    assert!(m.surface_insert_catalog(3, 0).iter().all(|p|
+        p.refusal.is_some() && p.add_key.is_none() && p.replace_key.is_none()));
+    let offer = |m: &EngineMixer| {
+        let mut rows = m.surface_replace_catalog(3, 0);
+        assert!(rows.iter().all(|p| p.add_key.is_none()));
+        assert!(rows[0].replace_key.is_none());
+        rows.remove(1).replace_key
+    };
+    let original = offer(&m).unwrap();
+    assert!(!m.surface_change_insert(2, 0, &original));
+    assert!(!m.surface_change_insert(3, 2, &original));
+    for (path, denied) in [
+        ("/NativeReplacementSupported", 1.into()),
+        ("/plugins/8/Authorized", false.into()),
+        ("/plugins/8/NativeStereoSlots", "".into()),
+        ("/plugins/8/Name", "Old EQ".into()),
+    ] {
+        let before = offer(&m).unwrap();
+        let value = m.store().value(path).unwrap().clone();
+        m.store_mut().apply([(path.into(), denied)]);
+        assert!(offer(&m).is_none());
+        assert!(!m.surface_change_insert(3, 0, &before));
+        m.store_mut().apply([(path.into(), value)]);
+        assert!(!m.surface_change_insert(3, 0, &before));
+    }
+    // Same title, instance and chain after a coherent refresh. The old
+    // action must still fail because it addressed a different load.
+    let before = offer(&m).unwrap();
+    let mut next = server.current_tree();
+    next.set_value(&format!("{TARGET}/PluginLoadId"), NEXT.into());
+    server.set_node(TARGET, &next.node_json(TARGET));
+    m.store_mut().apply([(format!("{TARGET}/PluginLoadId"), NEXT.into())]);
+    while offer(&m).is_none() {
+        m.pump();
+        wait();
+    }
+    assert!(!m.surface_change_insert(3, 0, &before));
+    assert!(server.raw_write_commands().is_empty());
+    let fresh = offer(&m).unwrap();
+    let revision = m.store().node_revision();
+    assert!(m.store_mut().refresh("/devices/3/inputs/2"));
+    while m.store().node_revision() == revision {
+        m.pump();
+        wait();
+    }
+    assert!(m.surface_change_insert(3, 0, &fresh));
+    assert!(offer(&m).is_none());
+    assert_eq!(m.surface_inserts(3)[0].name, Some("Old EQ"));
+    while server.raw_write_commands().is_empty() { wait(); }
+    let writes = server.raw_write_commands();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].starts_with(&format!("set {TARGET}/EffectName/value?if_chain={CHAIN}&if_plugin={NEXT}&func_id=")));
+    assert!(writes[0].ends_with(r#" "New EQ""#));
+}

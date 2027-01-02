@@ -239,7 +239,11 @@ fn catalog_menu(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input:
                 parent: ControlId, query: &str, page: usize, rejected: bool) {
     let Some(fx) = mixer.surface_inserts(input).into_iter().find(|f| f.slot.index == k && f.hosting.is_some())
         else { return };
-    let mut titles = mixer.surface_insert_catalog(input, k);
+    let mut titles = if fx.name.is_some_and(|name| !name.is_empty()) {
+        mixer.surface_replace_catalog(input, k)
+    } else {
+        mixer.surface_insert_catalog(input, k)
+    };
     let per_page = page_size(area, 4, titles.len());
     let empty = titles.is_empty();
     let filter = query.trim().to_lowercase();
@@ -285,10 +289,11 @@ fn catalog_menu(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input:
         let name = if title.entry.name.trim().is_empty() { "Unnamed plug-in" } else { &title.entry.name };
         fit_label(ui, r.inset(6., 0., width + 4., 0.), name, 14., if here { GREEN } else { TEXT }, Align::Left);
         let button = r.inset(r.w - width, 2., 4., 2.);
-        if let Some(key) = &title.add_key {
+        if let Some(key) = title.add_key.as_ref().or(title.replace_key.as_ref()) {
             ui.fill(button, if rec { MUTE_FILL } else { GREEN });
-            let (label, color) = if rec { ("Add  ·  REC prints FX", Rgba::WHITE) } else { ("Add  ·  MON only", BASE) };
-            fit_label(ui, button.inset(4., 0., 4., 0.), label, 13., color, Align::Center);
+            let verb = if title.replace_key.is_some() { "Replace" } else { "Add" };
+            let (policy, color) = if rec { ("REC prints FX", Rgba::WHITE) } else { ("MON only", BASE) };
+            fit_label(ui, button.inset(4., 0., 4., 0.), &format!("{verb}  ·  {policy}"), 13., color, Align::Center);
             ui.hit(button, action(&parent.strip, &format!("input-change {key}")), HitKind::Tap);
         } else {
             let reason = title.refusal.as_deref().unwrap_or("Matches host map");
@@ -305,7 +310,7 @@ fn catalog_menu(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input:
         fit_label(ui, info.inset(4., 0., 4., 0.), &remove, 13., RED, Align::Center);
         ui.hit(info, action(&parent.strip, &format!("input-change {key}")), HitKind::Tap);
     } else {
-        let help = if titles.iter().any(|p| p.add_key.is_some()) {
+        let help = if titles.iter().any(|p| p.add_key.is_some() || p.replace_key.is_some()) {
             if rec { "REC prints enabled effects" } else { "MON records dry" }
         } else { "Browse only" };
         fit_label(ui, info, help, 12., if rec { RED } else { DIM }, Align::Left);
@@ -981,6 +986,14 @@ mod tests {
             tree.set_value("/plugins/7/NativeLoadSupported", true.into());
             tree.set_value("/plugins/7/NativeStereoSlots", slot.clone().into());
             tree.set_value("/plugins/7/Authorized", true.into());
+            if loaded {
+                tree.set_value("/NativeReplacementSupported", false.into());
+                tree.set_value("/plugins/8/Name", "Other EQ".into());
+                tree.set_value("/plugins/8/NativeSampleRate", 48000.into());
+                tree.set_value("/plugins/8/NativeLoadSupported", true.into());
+                tree.set_value("/plugins/8/NativeStereoSlots", slot.clone().into());
+                tree.set_value("/plugins/8/Authorized", true.into());
+            }
             tree.set_value(&format!("{strip}/effects/1/EffectName"), "".into());
             tree.set_value(&format!("{slot}/Status"), "".into());
             tree.set_value(&format!("{slot}/Power"), false.into());
@@ -1017,22 +1030,44 @@ mod tests {
             let changes: Vec<_> = ui.hits.iter().filter(|h| change_key(&h.id).is_some()).collect();
             assert_eq!(changes.len(), 1);
             let hit = changes[0];
+            let choose = |ui: &Ui, query: &str, hit: &Hit| {
+                let mut view = ViewState::default();
+                view.input_menu = Some(action(&hit.id.strip, "input-menu 3 0"));
+                let mut keyboard = Keyboard::default();
+                keyboard.filter(&mut view, Some(query));
+                keyboard.sync_menu(&mut view, &ui.hits);
+                assert!(keyboard.key(&ui.hits, Enter, false).is_empty());
+                let (x, y) = hit.rect.center();
+                assert_eq!(guarded_at(&ui.hits, x, y), Some(&hit.id));
+                keyboard.hover(&ui.hits, x, y);
+                assert!(keyboard.key(&ui.hits, Enter, false).is_empty());
+                keyboard.clear();
+                keyboard.key(&ui.hits, ArrowUp, false);
+                let press = keyboard.key(&ui.hits, Enter, false);
+                assert_eq!(press, Interaction::default().pointer_down(&ui.hits, x, y, false));
+                assert_eq!(press, [Action::Tap(hit.id.clone())]);
+                (view, press, x, y)
+            };
+            if loaded {
+                server.push("/NativeReplacementSupported", true);
+                while m.store().value("/NativeReplacementSupported") != Some(&ua_engine::Value::Bool(true)) {
+                    assert!(Instant::now() < deadline);
+                    m.pump();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let choices = render(&m, "");
+                assert!(labels(&choices).contains(&"Replace  ·  REC prints FX"));
+                let names: Vec<_> = choices.hits.iter().filter(|h| change_key(&h.id).is_some())
+                    .map(|h| crate::drive::name(&h.id)).collect();
+                assert_eq!(names, [format!("{slot}:replace(3,Other%20EQ)"), format!("{slot}:remove(3,Stereo%20EQ)")]);
+                let filtered = render(&m, "other");
+                let mut hits = filtered.hits.iter().filter(|h| change_key(&h.id).is_some());
+                let replace = hits.next().unwrap();
+                assert!(hits.next().is_none());
+                let _ = choose(&filtered, "other", replace);
+            }
             assert!(labels(&ui).contains(&if loaded { "Remove  ·  Stereo EQ" } else { "Add  ·  REC prints FX" }));
-            let mut view = ViewState::default();
-            view.input_menu = Some(action(&hit.id.strip, "input-menu 3 0"));
-            let mut keyboard = Keyboard::default();
-            keyboard.filter(&mut view, Some(query));
-            keyboard.sync_menu(&mut view, &ui.hits);
-            assert!(keyboard.key(&ui.hits, Enter, false).is_empty());
-            let (x, y) = hit.rect.center();
-            assert_eq!(guarded_at(&ui.hits, x, y), Some(&hit.id));
-            keyboard.hover(&ui.hits, x, y);
-            assert!(keyboard.key(&ui.hits, Enter, false).is_empty());
-            keyboard.clear();
-            keyboard.key(&ui.hits, ArrowUp, false);
-            let press = keyboard.key(&ui.hits, Enter, false);
-            assert_eq!(press, Interaction::default().pointer_down(&ui.hits, x, y, false));
-            assert_eq!(press, [Action::Tap(hit.id.clone())]);
+            let (mut view, press, x, y) = choose(&ui, query, hit);
             let key = change_key(&hit.id).unwrap();
             assert!(!m.surface_change_insert(2, 0, key));
             m.store_mut().set_writes_enabled(false);
@@ -1050,6 +1085,7 @@ mod tests {
             assert!(stack.route_panel(&mut m, &mut view, &press[0]));
             let mon = page(&mut stack.input_editor.pages, &m, &view);
             assert!(labels(&mon).iter().any(|s| s.contains("State changed, try again")));
+            if loaded { assert!(labels(&mon).contains(&"Replace  ·  MON only"), "{:?}", labels(&mon)); }
             let current = guarded_at(&mon.hits, x, y).unwrap();
             assert_ne!(current, &hit.id);
             let (path, replacement) = if loaded {
