@@ -234,8 +234,10 @@ def test_output_lease_uses_distinct_element_and_original_deadline(synthetic_alsa
     lib.snd_ctl_close.assert_called_once_with(handle)
 
 
-@pytest.mark.parametrize("outputs,preamps", [(False, False), (True, False), (True, True)])
-def test_engine_leases_only_explicit_profile(synthetic_alsa, monkeypatch, outputs, preamps):
+@pytest.mark.parametrize("outputs,preamps,direct", [
+    (False, False, False), (True, False, False), (True, True, False), (True, True, True),
+])
+def test_engine_leases_only_explicit_profile(synthetic_alsa, monkeypatch, outputs, preamps, direct):
     from pathlib import Path
     import panel_readback
     import panel_socket
@@ -260,14 +262,43 @@ def test_engine_leases_only_explicit_profile(synthetic_alsa, monkeypatch, output
 
     monkeypatch.setattr(panel_socket, "run_with_monitor", run)
     daemon.observe_panel(SYNTHETIC_CARD, 4710, engine_socket=endpoint, panel_outputs=outputs,
-                         panel_preamps=preamps)
+                         panel_preamps=preamps, panel_direct=direct)
     handle, ident = lib.snd_ctl_elem_lock.call_args.args
     name = panel_alsa.OUTPUTS_NAME if outputs else panel_alsa.NAME
     if preamps:
-        name = b"Twin MkII Preamps"
+        name = b"Twin MkII Mixer" if direct else b"Twin MkII Preamps"
     lib.snd_ctl_elem_id_set_name.assert_called_once_with(ident, name)
     lib.snd_ctl_elem_write.assert_not_called()
     lib.snd_ctl_close.assert_called_once_with(handle)
+
+
+@pytest.mark.parametrize("exit_type", [KeyboardInterrupt, ValueError, OSError])
+def test_direct_profile_only_clears_on_orderly_exit(synthetic_alsa, monkeypatch, exit_type):
+    import panel_readback
+    import panel_socket
+    import ua_mixer_daemon as daemon
+    from panel_outputs import PanelOutputs
+
+    lib, source, _ = synthetic_alsa
+    observer = Mock(source=source, profile=SimpleNamespace(mon="/mon", hp="/hp", inputs=("/a", "/b")))
+    observer.state.get_prop_dict.side_effect = lambda path: {}
+    monkeypatch.setattr(panel_readback, "Panel", lambda card: source)
+    monkeypatch.setattr(daemon, "PanelObserver", Mock(return_value=observer))
+
+    async def interrupt(monitor):
+        raise exit_type
+
+    released = Mock(side_effect=lambda: lib.snd_ctl_close.assert_not_called())
+    monkeypatch.setattr(PanelOutputs, "release_sends", released)
+    monkeypatch.setattr(panel_socket, "run_with_monitor", interrupt)
+    with pytest.raises(exit_type):
+        daemon.observe_panel(SYNTHETIC_CARD, 4710, engine_socket="/mock/engine",
+                             panel_outputs=True, panel_preamps=True, panel_direct=True)
+    if exit_type is KeyboardInterrupt:
+        released.assert_called_once()
+    else:
+        released.assert_not_called()
+    lib.snd_ctl_close.assert_called_once()
 
 
 def test_passive_observer_skips_control_lease(monkeypatch):

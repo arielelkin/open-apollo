@@ -10,6 +10,7 @@ import time
 NAME = b"Twin MkII MON Mute ON"
 OUTPUTS_NAME = b"Twin MkII Outputs"
 PANEL_NAME = b"Twin MkII Preamps"
+MIXER_NAME = b"Twin MkII Mixer"
 INTEGER64 = 6  # SND_CTL_ELEM_TYPE_INTEGER64
 OUTPUT_MAX_AGE_NS = 500_000_000
 OUTPUT_TIMEOUT_NS = 2_000_000_000
@@ -26,8 +27,10 @@ def check(status):
 
 
 @contextmanager
-def control(card, source, *, outputs=False, preamps=False, output_ready=None):
+def control(card, source, *, outputs=False, preamps=False, direct=False, output_ready=None):
     """Use libasound's hardware backend directly, without config or plugins."""
+    if direct and not preamps:
+        raise ValueError("input monitoring requires panel preamps")
     if preamps and not outputs:
         raise ValueError("panel preamps require output control")
     lib = c.CDLL("libasound.so.2")
@@ -42,7 +45,7 @@ def control(card, source, *, outputs=False, preamps=False, output_ready=None):
     ident, info, value = map(allocate, ("id", "info", "value"))
     lib.snd_ctl_elem_id_set_interface(ident, 0)  # SND_CTL_ELEM_IFACE_CARD
     name = PANEL_NAME if preamps else OUTPUTS_NAME if outputs else NAME
-    lib.snd_ctl_elem_id_set_name(ident, name)
+    lib.snd_ctl_elem_id_set_name(ident, MIXER_NAME if direct else name)
     lib.snd_ctl_elem_info_set_id(info, ident)
     lib.snd_ctl_elem_value_set_id(value, ident)
 

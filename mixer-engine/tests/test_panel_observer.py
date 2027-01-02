@@ -14,7 +14,7 @@ from test_panel_readback import TEXT, sends, source  # noqa: F401
 
 
 @pytest.fixture
-def observer(source, tmp_path, monkeypatch):
+def observer(source, tmp_path, monkeypatch, request):
     def forbidden(*args, **kwargs):
         pytest.fail("passive path reached hardware, session setup, editing or persistence")
 
@@ -26,13 +26,15 @@ def observer(source, tmp_path, monkeypatch):
     for key in ("enable_persistence", "save_now", "_schedule_save", "set"):
         monkeypatch.setattr(daemon.StateTree, key, forbidden)
     monkeypatch.setattr(daemon.HardwareRouter, "link_readback", forbidden)
+    initial = getattr(request, "param", TEXT)
+    source.path.write_text(initial)
     obs = daemon.PanelObserver(source, 0, tmp_path)
     assert obs.host == "127.0.0.1" and obs.helper_port == 0
     assert obs.hw_router is obs.state.on_set is obs.helper_tree is None
     assert obs.state.get_value("/devices/0/DeviceOnline") is False
     assert not obs.refresh_panel()
     assert obs.state.get_value("/MeterPulse") is None
-    source.path.write_text(TEXT.replace("41", "42"))
+    source.path.write_text(initial.replace("41", "42"))
     assert obs.refresh_panel()
     yield obs
     assert not obs.state._dirty and obs.state._save_path is None
@@ -190,7 +192,7 @@ def test_explicit_option_precedes_backend_and_state(monkeypatch):
     monkeypatch.setattr(sys, "argv", argv)
     daemon.main()
     observe.assert_called_once_with(0, 4710, False, engine_socket=None, panel_outputs=False,
-                                    panel_preamps=False)
+                                    panel_preamps=False, panel_direct=False)
     for conflict in (["--usb"], ["--preserve-hardware"], ["--no-hardware"],
                      ["--engine-sock=/mock"], ["--engine-socket", "relative"],
                      ["--panel-outputs"], ["--panel-outputs", "--panel-output-socket=/mock"],
@@ -198,6 +200,10 @@ def test_explicit_option_precedes_backend_and_state(monkeypatch):
                      ["--engine-socket=/mock", "--engine-sock=/other"],
                      ["--engine-socket=/mock", "--panel-output"],
                      ["--panel-preamps"], ["--panel-outputs", "--panel-preamps"],
+                     ["--engine-socket=/mock", "--panel-outputs", "--panel-direct"],
+                     ["--engine-socket=/mock", "--panel-outputs", "--panel-preamps", "--panel-dir"],
+                     ["--engine-socket=/mock", "--panel-outputs", "--panel-preamps",
+                      "--panel-direct", "--panel-direct"],
                      ["--engine-socket=/mock", "--panel-preamps"],
                      ["--engine-socket=/mock", "--panel-outputs", "--panel-preamp"],
                      ["--engine-socket=/mock", "--panel-outputs", "--panel-gains"],
@@ -219,12 +225,16 @@ def test_explicit_option_precedes_backend_and_state(monkeypatch):
     monkeypatch.setattr(sys, "argv", argv + ["--engine-socket", "/mock/engine"])
     daemon.main()
     observe.assert_called_with(0, 4710, False, engine_socket=Path("/mock/engine"),
-                               panel_outputs=False, panel_preamps=False)
+                               panel_outputs=False, panel_preamps=False, panel_direct=False)
     monkeypatch.setattr(sys, "argv", argv + ["--engine-socket=/mock/engine", "--panel-outputs"])
     daemon.main()
     observe.assert_called_with(0, 4710, False, engine_socket=Path("/mock/engine"),
-                               panel_outputs=True, panel_preamps=False)
+                               panel_outputs=True, panel_preamps=False, panel_direct=False)
     monkeypatch.setattr(sys, "argv", sys.argv + ["--panel-preamps"])
     daemon.main()
     observe.assert_called_with(0, 4710, False, engine_socket=Path("/mock/engine"),
-                               panel_outputs=True, panel_preamps=True)
+                               panel_outputs=True, panel_preamps=True, panel_direct=False)
+    monkeypatch.setattr(sys, "argv", sys.argv + ["--panel-direct"])
+    daemon.main()
+    observe.assert_called_with(0, 4710, False, engine_socket=Path("/mock/engine"),
+                               panel_outputs=True, panel_preamps=True, panel_direct=True)

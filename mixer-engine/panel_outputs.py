@@ -10,6 +10,7 @@ import time
 from hardware import monitor_hw_to_tapered
 from panel_alsa import OUTPUT_MAX_AGE_NS, OUTPUT_TIMEOUT_NS, fresh_dispatch
 from panel_readback import PANEL_TIMEOUT_NS
+from panel_sends import PAIRS, RENEW, ROUTES, PanelSends, effective
 from panel_socket import LocalMonitor
 from panel_twin_mkii import TwinMkII
 
@@ -51,6 +52,7 @@ ACTIONS = {
     "pad1": (18, "preamp_0_pad", 1),
     "pad2": (19, "preamp_1_pad", 1),
     "link1": (20, "preamp_0_link", 1),
+    **{key: (3 + i, key, 1) for i, pair in enumerate(PAIRS) for key in pair},
 }
 
 
@@ -81,8 +83,10 @@ class PanelOutputs(LocalMonitor):
     profile_type = TwinMkII
     metadata = dict(panel_backend="engine-v1")
 
-    def __init__(self, observer, path, write, *, preamps=False):
+    def __init__(self, observer, path, write, *, preamps=False, direct=False):
         super().__init__(observer, path, write)
+        if direct and not preamps:
+            raise ValueError("input monitoring requires panel preamps")
         self.preamps = preamps
         self.masks = None
         mon = observer.profile.mon
@@ -101,6 +105,8 @@ class PanelOutputs(LocalMonitor):
                     self.actions[f"{base}/preamps/0/{name}/value"] = key
                 self.actions[f"{base}/IOType/value"] = source
                 self.actions[f"{base}/preamps/0/Pad/value"] = pad
+        self.sends = PanelSends(observer, self.actions) if direct else None
+        self.clean_exit = False
         for path, action in self.actions.items():
             observer.state.get_prop_dict(path)["panel_action"] = action
         self.sample_ns = 0
@@ -117,7 +123,11 @@ class PanelOutputs(LocalMonitor):
 
     def check_offer(self):
         """A stalled page or a STOP can revoke a grant without a new sample."""
-        if not self._live(_now()) or not self.observer.source.outputs_since:
+        source = self.observer.source
+        expected = self.target_masks if self.busy and self.target_masks else self.masks
+        check_masks = self.offer or (self.busy and self.intent)
+        if (not self._live(_now()) or not source.outputs_since
+                or (check_masks and expected != self._masks())):
             self.withdraw()
             if self.busy:
                 self._withdraw_dispatch()
@@ -128,7 +138,7 @@ class PanelOutputs(LocalMonitor):
         # if the page was armed too early to count as a fresh confirmation.
         self.dispatch_withdrawn = True
         self.changed |= self.target_masks is not None
-        self.lost |= not self.started or bool(self.confirmations)
+        self.lost |= not self.started or bool(self.confirmations) or (self.intent and not self.route_change)
         if self.link:
             self.lost |= self.observer.source.link_eligible is None
 
@@ -140,7 +150,7 @@ class PanelOutputs(LocalMonitor):
         keys = list(OUTPUTS)
         if self.preamps:
             self.masks = self._masks()
-            gains, relays, link = self.masks
+            gains, relays, link = self.masks[:3]
             for i, fields in enumerate(PREAMPS):
                 if gains & (1 << i):
                     keys.extend(fields.values())
@@ -150,6 +160,8 @@ class PanelOutputs(LocalMonitor):
                     keys.append(PADS[i])
                 if i == 0 and link:
                     keys.append("link1")
+                if self.sends and self.sends.available(self.observer.source, values):
+                    keys.extend(PAIRS[i])
         self.offered_keys = keys
         self._offer(" ".join([nonce, "mixer" if self.preamps else "outputs", *keys]))
 
@@ -157,15 +169,32 @@ class PanelOutputs(LocalMonitor):
         if not self.preamps:
             return None
         source = self.observer.source
-        return source.gain_mask, source.relay_mask, source.link_eligible
+        masks = source.gain_mask, source.relay_mask, source.link_eligible
+        if self.sends:
+            return masks + (source.send_revision, source.send_eligible)
+        return masks
 
     def _observe_masks(self, source, at_target):
         # Busy pages suppress permissions. Pin the first eligible target.
         if not self.preamps or not source.outputs_since:
             return
         current = self._masks()
+        if self.sends and at_target:
+            # Each route edit advances once at publication and once at
+            # completion. Check both samples before claiming a lease.
+            self.lost |= source.send_revision != self.masks[3] + 2 * self.route_change
+            if not self.intent and not self.sends.expires and self.target_masks is None:
+                # With no route active the driver temporarily fences direct
+                # access through the page that drained the mailbox. Pin
+                # permissions on the first *post*-receipt sample instead.
+                if self.pending is None or self.sample_ns < self.completed:
+                    return
+            if self.intent or self.sends.expires:
+                self.lost |= self.masks[4] != source.send_eligible
+            elif not self.link:
+                self.changed |= self.masks[4] != source.send_eligible
         if at_target and self.target_masks is None:
-            gains, relays, link = self.masks
+            gains, relays, link = self.masks[:3]
             if self.link:
                 gains = 0 if self.target["preamp_0_link"] else 3
             self.changed |= gains != source.gain_mask
@@ -180,6 +209,16 @@ class PanelOutputs(LocalMonitor):
     def _admitted(self, source, values):
         if self.preamps and source.gain_mask is None:
             return False
+        if self.sends:
+            if not source.send_revision:
+                return False
+            if not self.busy and source.outputs_since:
+                if ROUTES[effective(self.sends.settings)] != values["direct_monitor"]:
+                    return False
+                if self.sends.expires and not self.sends.owns(source, _now()):
+                    return False
+            if TwinMkII.possible_send(values):
+                return True
         if self.observer.profile.can_control_outputs(values):
             return True
         # A linked pair requires the new preamp profile. A busy ioctl
@@ -195,6 +234,12 @@ class PanelOutputs(LocalMonitor):
         now = _now()
         gap = now - self.sample_ns >= OUTPUT_MAX_AGE_NS
         self.sample_ns = source.sample_ns
+        # An in-flight DSP pair may have its own revision between the
+        # two stable routes. It cannot grant an edit or confirm a send.
+        if (self.busy and self.started and self.route_change and not source.outputs_since
+                and values["direct_monitor"] == "unknown" and self.pending is None):
+            self.lost |= gap or not self._live(now) or source.send_revision != self.masks[3] + 1
+            return
         valid = (self._live(now) and source.generation < 1 << 63
                  and self._admitted(source, values))
         if self.busy:
@@ -217,6 +262,8 @@ class PanelOutputs(LocalMonitor):
               or self.masks != self._masks()
               or self.baseline != values):
             self._grant(values, secrets.token_hex(16))
+        if self.sends and self.offer:
+            self.sends.schedule(self, now)
 
     def _observe(self, values):
         """Track the addressed field even while the worker is in the ioctl."""
@@ -264,21 +311,36 @@ class PanelOutputs(LocalMonitor):
         # A physical turn can precede our first poll after a successful
         # ioctl. Only the driver can prove it. Relays and LINK still
         # need the exact target on both fresh samples.
-        confirmed = at_target if self.relay or self.link else self.seen or physical
-        self.lost |= not confirmed or source.outputs_since <= self.generation
+        confirmed = at_target if self.relay or self.link or self.intent else self.seen or physical
+        if self.intent and not self.route_change:
+            # A muted send can be armed without a DSP command. It still
+            # requires two fresh observations of the unchanged route.
+            self.lost |= self.changed or not source.outputs_since
+        else:
+            self.lost |= not confirmed or source.outputs_since <= self.generation
         if not self.pending.done() and (self.lost or self.confirmations >= 2):
             self.pending.set_result(None)
 
     def output_ready(self):
+        if self.sends and self.sends.stopping:
+            return _now() < self.sends.expires
         return (self._live(_now()) and not (self.busy and (self.lost or self.dispatch_withdrawn))
+                and (not self.sends or not self.sends.expires or
+                     self.sends.owns(self.observer.source, _now()))
                 and self.masks == self._masks()
                 and 0 < self.observer.source.outputs_since <= self.generation)
 
-    def _dispatch(self, operation, target, deadline):
+    def _dispatch(self, operation, target, deadline, generation=None):
         # The executor may have queued us across suspend, withdrawal or exit.
         if not self.output_ready() or not fresh_dispatch(_now(), deadline):
             return False
+        if operation == RENEW:
+            if generation < self.observer.source.outputs_since:
+                return False
+            return self.write(RENEW, target, generation, deadline)
         self.started = True
+        if self.intent and not self.route_change:
+            return True
         return self.write(operation, target, self.generation, deadline)
 
     def _reserve_engine(self, cmd, deadline):
@@ -293,6 +355,7 @@ class PanelOutputs(LocalMonitor):
 
     def _reserve(self, nonce, key, before, target, deadline):
         _, field, maximum = ACTIONS[key]
+        intent = self.sends is not None and key in self.sends.settings
         attempt = nonce, key, before, target, deadline
         now = _now()
         # We can rule out a dispatch only within this owner's history.
@@ -302,7 +365,8 @@ class PanelOutputs(LocalMonitor):
         if attempt in self.dispatched or (not current and (early or deadline <= now)):
             return "unknown"
         if (self.busy or early or not current or key not in self.offered_keys
-                or before != self.baseline[field] or target > maximum or target == before
+                or before != (self.sends.settings[key] if intent else self.baseline[field])
+                or target > maximum or target == before
                 or not self.output_ready() or not fresh_dispatch(now, deadline)):
             # A client treats even a declined gesture as consumed. A new
             # sample can offer the unchanged baseline for a new action.
@@ -311,7 +375,12 @@ class PanelOutputs(LocalMonitor):
             return "declined"
 
         self.target = self.baseline.copy()
-        self.target[field] = bool(target) if maximum == 1 else target
+        self.intent = intent
+        if intent:
+            mask = effective({**self.sends.settings, key: bool(target)})
+            self.target["direct_monitor"] = ROUTES[mask]
+        else:
+            self.target[field] = bool(target) if maximum == 1 else target
         if key == "level":
             self.target["monitor_level_tapered"] = monitor_hw_to_tapered(target)
         elif key in GAINS:
@@ -319,6 +388,7 @@ class PanelOutputs(LocalMonitor):
         elif key == "link1":
             self.target["preamp_1_link"] = bool(target)
         self.fields = [k for k in self.target if self.target[k] != self.baseline[k]]
+        self.route_change = "direct_monitor" in self.fields
         self.relay = key in SOURCES or key in PADS
         self.link = key == "link1"
         self.target_masks = None
@@ -336,7 +406,13 @@ class PanelOutputs(LocalMonitor):
         nonce, key, _, target, _ = self.attempt
         operation = ACTIONS[key][0]
         try:
-            result = await asyncio.to_thread(self._dispatch, operation, target, deadline)
+            if self.sends and self.sends.renewal is not None:
+                await asyncio.shield(self.sends.renewal)
+            signal = target
+            if self.intent:
+                mask = ROUTES.index(self.target["direct_monitor"])
+                signal = int(bool(mask & (1 << (operation - 3))))
+            result = await asyncio.to_thread(self._dispatch, operation, signal, deadline)
             if result is False:
                 del self.dispatched[self.attempt]
                 receipt("declined")
@@ -354,6 +430,8 @@ class PanelOutputs(LocalMonitor):
             next_nonce = secrets.token_hex(16)
             if next_nonce == nonce:
                 raise OSError("output grant did not rotate")
+            if self.intent:
+                self.sends.commit(self.observer, key, target, deadline)
             if self.changed:
                 receipt("changed")
             else:
@@ -366,6 +444,8 @@ class PanelOutputs(LocalMonitor):
                 raise OSError("output receipt lost")
             if not self.changed:
                 self._grant(self.measured, next_nonce)
+                if self.sends:
+                    self.sends.schedule(self, now)
         except BaseException:
             # A client can disappear while reading a definite refusal.
             # Only an operation that may have reached the device is ambiguous.
@@ -377,3 +457,12 @@ class PanelOutputs(LocalMonitor):
             self.pending = None
             self.busy = False
             self.idle.set()
+
+    def close(self):
+        if not self.invalid and not self.busy:
+            self.clean_exit = True
+        super().close()
+
+    def release_sends(self):
+        if self.sends and self.clean_exit:
+            self.sends.release(self.observer.source, self.write, _now)
