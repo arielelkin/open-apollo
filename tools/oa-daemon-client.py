@@ -5,6 +5,8 @@
     oa-daemon-client.py get PATH           print the value at PATH
     oa-daemon-client.py get --plugin PATH  inspect a live input NormalizedValue
     oa-daemon-client.py set --if-plugin ID PATH VALUE  edit that load and print readback
+    oa-daemon-client.py get --chain SLOT_PATH  inspect a live native input insert
+    oa-daemon-client.py set --if-chain ID SLOT_PATH NAME  add to an empty slot or remove with ''
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
     oa-daemon-client.py panel --mute-on /absolute/owner.sock [--json]
     oa-daemon-client.py panel --output /absolute/owner.sock FIELD VALUE [--json]
@@ -38,6 +40,12 @@ pass --port 4710 for a stock start).  A second Apollo is 100 higher per index.
 Guarded SET accepts a normalized number from 0 to 1 and the PluginLoadId
 from get --plugin. It checks the load again before writing and prints a
 fresh parameter snapshot after the echo. A failed readback cannot undo a SET.
+
+For chain edits, use the NativeChainId from get --chain on an input insert
+such as /devices/0/inputs/2/effects/0. Pass the exact plug-in title to add
+to a vacant slot, or pass an empty argument ('') to remove an existing
+load. The client prints fresh chain readback after a confirmed edit. Use
+--timeout to allow extra time for the owner to prepare a plug-in.
 
 For ordinary SET, VALUE is sent as given: true/false, a number, or a string (quote a string
 that contains spaces).  get and set require a numeric func_id echo and
@@ -107,7 +115,7 @@ def show(msg) -> str:
     return msg if isinstance(msg, str) else json.dumps(msg, separators=(",", ":"))
 
 
-def request(conn, verb, target, timeout, value=None):
+def request(conn, verb, target, timeout, value=None, *, tagged_errors_only=False):
     """Match one transaction even if initial pushes include the same path."""
     path, _, query = target.partition("?")
     params = parse_qs(query, keep_blank_values=True)
@@ -129,7 +137,7 @@ def request(conn, verb, target, timeout, value=None):
         if type(tag) is int and tag == expected:
             return msg
         # The daemon omits parameters on some SET refusals.
-        if tag is None and "error" in msg:
+        if not tagged_errors_only and tag is None and "error" in msg:
             return msg
     detail = " (SET outcome unknown)" if verb == "set" else ""
     print(f"no tagged reply for {path}{detail}", file=sys.stderr)
@@ -152,16 +160,18 @@ def cmd_request(conn: Conn, args) -> int:
 
 PLUGIN_FILTER = ("NativePluginHosting,DeviceOnline,Power,PluginLoadId,EffectName,"
                  "Name,NormalizedValue,StringValue,StepValue")
+CHAIN_FILTER = ("NativePluginHosting,NativeChainSupported,NativeMaxInserts,DeviceOnline,"
+                "NativeChainId,RecordPreEffects,EffectName,EffectInstance,PluginLoadId,Status")
+NATIVE_ID = re.compile(r"[0-9a-f]{32}")
 
 
-def plugin_snapshot(conn, args, tag):
-    """Check hosting, load and parameter together, including after a tagged SET."""
-    target = f"/?recursive=1&propfilter={PLUGIN_FILTER}&func_id={tag}"
-    reply = request(conn, "get", target, args.timeout)
+def input_slot_snapshot(conn, timeout, tag, propfilter, indices, operation):
+    target = f"/?recursive=1&propfilter={propfilter}&func_id={tag}"
+    reply = request(conn, "get", target, timeout)
     if not reply or "error" in reply:
-        raise ValueError(f"plug-in snapshot unavailable ({show(reply)})")
+        raise ValueError(f"{operation} snapshot unavailable ({show(reply)})")
     root = reply["data"]
-    device, channel, insert, index = args.plugin_indices
+    device, channel, insert = indices
     tree = root["children"]["devices"]["children"][device]
     if root["properties"]["NativePluginHosting"]["value"] is not True:
         raise ValueError("native plug-in hosting disabled")
@@ -169,11 +179,18 @@ def plugin_snapshot(conn, args, tag):
         raise ValueError("device offline")
     row = tree["children"]["inputs"]["children"][channel]
     slot = row["children"]["effects"]["children"][insert]
+    return root, row, slot
+
+
+def plugin_snapshot(conn, args, tag):
+    """Check hosting, load and parameter together, including after a tagged SET."""
+    *indices, index = args.plugin_indices
+    _, _, slot = input_slot_snapshot(conn, args.timeout, tag, PLUGIN_FILTER, indices, "plug-in")
     props = slot["properties"]
     lease = props["PluginLoadId"]
     load_id = lease["value"]
     if (props["Power"]["value"] is not True or lease.get("readonly") is not True
-            or lease.get("type") != "string" or not re.fullmatch("[0-9a-f]{32}", load_id)
+            or lease.get("type") != "string" or not NATIVE_ID.fullmatch(load_id)
             or (args.if_plugin is not None and load_id != args.if_plugin)):
         raise ValueError("inactive or stale plug-in load")
     param = slot["children"]["parameters"]["children"][index]["properties"]
@@ -215,6 +232,87 @@ def cmd_plugin(conn, args):
             snapshot = plugin_snapshot(conn, args, args.tag + 2)
     except (AttributeError, KeyError, TypeError, ValueError) as e:
         print(f"plug-in {stage} failed ({e})", file=sys.stderr)
+        return 1
+    print(show(snapshot))
+    return 0
+
+
+def chain_snapshot(conn, args, tag):
+    """Check the owner's chain grant and the selected slot in one tree read."""
+    conn.sock.settimeout(args.timeout)
+    root, row, slot = input_slot_snapshot(conn, args.timeout, tag, CHAIN_FILTER,
+                                          args.chain_indices, "chain")
+    maximum = root["properties"]["NativeMaxInserts"]["value"]
+    if (root["properties"]["NativeChainSupported"]["value"] is not True
+            or type(maximum) is not int or int(args.chain_indices[2]) >= maximum):
+        raise ValueError("native chain editing unavailable for this insert")
+    chain = row["properties"]["NativeChainId"]
+    token = chain["value"]
+    if (chain.get("type") != "string" or chain.get("readonly") is not True
+            or not isinstance(token, str) or not NATIVE_ID.fullmatch(token)):
+        raise ValueError("native chain grant unavailable on this input")
+    policy = row["properties"]["RecordPreEffects"]["value"]
+    props = slot["properties"]
+    name = props["EffectName"]
+    effect, instance = name["value"], props["EffectInstance"]["value"]
+    status = props["Status"]["value"]
+    if (type(policy) is not bool or not isinstance(status, str) or not isinstance(effect, str)
+            or type(instance) is not int or instance < 0
+            or name.get("readonly") or name.get("read_only")):
+        raise ValueError("invalid native chain slot")
+    load = props.get("PluginLoadId", {})
+    load_id = load.get("value", "")
+    if effect:
+        if (instance == 0 or load.get("type") != "string" or load.get("readonly") is not True
+                or not isinstance(load_id, str) or not NATIVE_ID.fullmatch(load_id)):
+            raise ValueError("native chain slot has no confirmed plug-in load")
+    elif instance != 0 or load_id != "":
+        raise ValueError("native chain slot is not a confirmed vacancy")
+    return dict(path=args.path, NativeChainId=token, EffectName=effect, PluginLoadId=load_id,
+                RecordPreEffects=policy, Status=status)
+
+
+def cmd_chain(conn, args):
+    stage = "inspection"
+    try:
+        snapshot = chain_snapshot(conn, args, args.tag + 1)
+        if args.verb == "set":
+            if snapshot["NativeChainId"] != args.if_chain:
+                raise ValueError("stale NativeChainId")
+            if snapshot["Status"]:
+                raise ValueError("native chain slot is busy")
+            if args.value and snapshot["EffectName"]:
+                raise ValueError("adding requires a vacant insert")
+            if not args.value and not snapshot["PluginLoadId"]:
+                raise ValueError("removal requires a known plug-in load")
+            target = f"{args.path}/EffectName/value?if_chain={args.if_chain}&func_id={args.tag}"
+            conn.sock.settimeout(args.timeout)
+            stage = "confirmation after SET (outcome unknown)"
+            reply = request(conn, "set", target, args.timeout, json.dumps(args.value),
+                            tagged_errors_only=True)
+            if reply is None:
+                return 1
+            if reply["parameters"].get("if_chain") != args.if_chain:
+                raise ValueError("invalid chain SET reply")
+            if "error" in reply:
+                error = reply["error"]
+                if not isinstance(error, str) or not error or "data" in reply:
+                    raise ValueError("invalid chain SET refusal")
+                # Only a stale precondition guarantees the edit never began.
+                # A retirement error can arrive after the new chain has committed.
+                if error != "openapollo.stale_chain":
+                    raise ValueError(show(reply))
+                print(show(reply), file=sys.stderr)
+                return 1
+            if reply["data"] != args.value:
+                raise ValueError("invalid chain SET echo")
+            after = chain_snapshot(conn, args, args.tag + 2)
+            if (after["NativeChainId"] == args.if_chain or after["EffectName"] != args.value
+                    or after["RecordPreEffects"] != snapshot["RecordPreEffects"] or after["Status"]):
+                raise ValueError("chain readback did not confirm the requested edit")
+            snapshot = after
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, KeyboardInterrupt) as e:
+        print(f"chain {stage} failed ({e})", file=sys.stderr)
         return 1
     print(show(snapshot))
     return 0
@@ -725,16 +823,22 @@ def main(argv=None) -> int:
                    help="daemon port (client default 4711, stock mixer 4710)")
     p.add_argument("--timeout", type=float,
                    help="reply timeout in seconds (default 1, or 4 for local panel actions)")
-    p.set_defaults(plugin=False, if_plugin=None)
+    p.set_defaults(plugin=False, if_plugin=None, chain=False, if_chain=None)
     sub = p.add_subparsers(dest="verb", required=True)
     s = sub.add_parser("set", allow_abbrev=False, help="set PATH VALUE")
-    s.add_argument("--if-plugin", action="append", metavar="ID",
-                   help="require this PluginLoadId for an input NormalizedValue and print readback")
+    set_guard = s.add_mutually_exclusive_group()
+    set_guard.add_argument("--if-plugin", action="append", metavar="ID",
+                           help="require this PluginLoadId for an input NormalizedValue and print readback")
+    set_guard.add_argument("--if-chain", action="append", metavar="ID",
+                           help="use this NativeChainId to add an exact title or remove with an empty value")
     s.add_argument("path")
     s.add_argument("value")
     g = sub.add_parser("get", allow_abbrev=False, help="get PATH")
-    g.add_argument("--plugin", action="store_true",
-                   help="inspect a live input NormalizedValue and its PluginLoadId")
+    inspection = g.add_mutually_exclusive_group()
+    inspection.add_argument("--plugin", action="store_true",
+                            help="inspect a live input NormalizedValue and its PluginLoadId")
+    inspection.add_argument("--chain", action="store_true",
+                            help="inspect a native input insert, its chain grant and slot identity")
     g.add_argument("path")
     w = sub.add_parser("watch", help="watch PATH... (Ctrl-C to stop)")
     w.add_argument("paths", nargs="+")
@@ -801,13 +905,28 @@ def main(argv=None) -> int:
         except ValueError:
             p.error("expected one integer func_id")
 
+        if any(key.lower().startswith("if_chain") and key != "if_chain" for key in params):
+            p.error("expected if_chain for a native chain SET")
         if args.verb == "set":
-            guards = (args.if_plugin or []) + params.get("if_plugin", [])
+            guards = [(key, value) for key in ("if_plugin", "if_chain")
+                      for value in (getattr(args, key) or []) + params.get(key, [])]
             if len(guards) > 1:
-                p.error("expected a single if_plugin")
-            args.if_plugin = guards[0] if guards else None
-        elif "if_plugin" in params:
-            p.error("if_plugin applies to SET only")
+                p.error("expected a single SET guard")
+            args.if_plugin = args.if_chain = None
+            if guards:
+                guard, token = guards[0]
+                setattr(args, guard, token)
+        elif params.keys() & {"if_plugin", "if_chain"}:
+            p.error("if_plugin and if_chain apply to SET only")
+        if args.chain or args.if_chain is not None:
+            handler = cmd_chain
+            match = re.fullmatch(r"(/devices/(0)/inputs/(0|[1-9][0-9]?)/effects/([0-3]))"
+                                 r"(?:/EffectName(?:/value)?)?", path)
+            if not match or params.keys() - {"func_id", "if_chain"}:
+                p.error("expected a device 0 input insert slot path")
+            args.path, *args.chain_indices = match.groups()
+            if args.verb == "set" and not NATIVE_ID.fullmatch(args.if_chain):
+                p.error("expected a NativeChainId of 32 lowercase hex digits")
         if args.plugin or args.if_plugin is not None:
             handler = cmd_plugin
             match = re.fullmatch(r"/devices/([0-9]+)/inputs/([0-9]+)/effects/([0-9]+)/"
@@ -816,7 +935,7 @@ def main(argv=None) -> int:
                 p.error("expected an input insert NormalizedValue path")
             args.path, args.plugin_indices = path, match.groups()
             if args.verb == "set":
-                if not re.fullmatch("[0-9a-f]{32}", args.if_plugin):
+                if not NATIVE_ID.fullmatch(args.if_plugin):
                     p.error("expected a PluginLoadId of 32 lowercase hex digits")
                 try:
                     args.value = float(args.value)
