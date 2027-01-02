@@ -96,6 +96,7 @@ static int atomic_cmpxchg(atomic_t *p, int old, int next)
 	return old;
 }
 static const char *mkii_duplex_bdf = "0000:01:00.0";
+static bool mkii_outputs, mkii_mute_on;
 #define PCI_DEVICE_ID_UA_APOLLO 2
 #define PCI_VENDOR_ID_UA 0x1a00
 #define pci_name(p) ((p)->name)
@@ -204,6 +205,11 @@ int main(void)
 	check(3, 0x81c0b, 0x8000a, 0, 2, 0);
 	check(3, 0x81c0a, 0x8000b, 0, 1, 0);
 	check(3, UINT32_MAX, UINT32_MAX, 0, 1, 0);
+	mkii_outputs = true;
+	check(1, 0x1c03, 3, 0, 2, 1);
+	mkii_mute_on = true;
+	assert(ua_init() == -EINVAL);
+	mkii_mute_on = mkii_outputs = false;
 	/* Each option must be rejected before PCI registration. */
 	for (unsigned int i = 0; i < 8; ++i) {
 		dsp_status_check = i == 0 ? 1 : 2;
@@ -253,6 +259,9 @@ int main(void)
 	check(0, 0, 0, -EBUSY, 0, 0);
 	register_error = 0;
 	mkii_duplex_bdf = NULL;
+	mkii_outputs = true;
+	assert(ua_init() == -EINVAL);
+	mkii_outputs = false;
 	check(1, 0x1c03, 3, 0, 0, 1);
 	strips = false;
 	check(1, 0x81c0b, 0x8000b, 0, 0, 1);

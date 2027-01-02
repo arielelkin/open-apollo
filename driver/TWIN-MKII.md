@@ -29,7 +29,7 @@ Once the DSP consumes a strip, the driver finishes muting both sides on both DSP
 
 The driver queues a 48 kHz acknowledgment on each DSP command ring. The first subsequent `NOTIF_RATE_INFO=0x201` confirms clock lock. An unlocked sample while the clock settles prevents admission until lock is observed. Repeating the acknowledgment at the same rate keeps loss detection armed. A partial send after lock blocks further starts on this probe. The command ring positions separately show whether the DSPs consumed the commands.
 
-After lock confirmation, a rate or lock failure observed during service or admission blocks further starts for this probe, including a previously prepared peer. Unreadable service notification status or a DSP fault detected as a peer joins also blocks starts. A later valid sample cannot clear this failure. A running stream may continue. Close the clients and follow the removal checks below. A stale panel alone cannot prevent a verified strip stop after the streams close.
+After lock confirmation, a rate or lock failure observed during service or admission blocks further starts for this probe, including a previously prepared peer. Unreadable service notification status or a DSP fault detected as a peer joins also blocks starts. A later valid sample cannot clear this failure. While the DUO transport runs, a service poll that sees a lost AX enable, peer clock mode or either AX fault bit also blocks further starts and output edits. This applies even if the poll has no new panel page and the next poll is healthy. A running stream may continue. Close the clients and follow the removal checks below. A stale panel alone cannot prevent a verified strip stop after the streams close.
 
 These additional admission checks have host coverage only. The hardware results below cover the shared transport.
 
@@ -50,7 +50,7 @@ The H5 had different input trims and captured short decays after DROP. The recor
 `mkii_mute_on=1` is a separate, unverified opt-in for this cold duplex
 profile. The module must already be using the specific `mkii_duplex_bdf`
 and the normal mailbox setting. Other models and the default profile
-expose no new control. The hardware check below leaves the option out.
+expose no new control. The hardware check above left the option out.
 
 With the option enabled, a process holding an ALSA element lock can set
 the volatile, write-only CARD element `Twin MkII MON Mute ON`. Its four
@@ -75,6 +75,55 @@ Offline tests exercise the real put and service code against a simulated
 device. Physical validation still needs an isolated, attended cold start
 with speakers and headphones disconnected. Verify physical mute and a
 quiet monitor output separately. Keep the module opt-in until then.
+
+## Optional MON and HP1 outputs
+
+`mkii_outputs=1` is a separate, **off-by-default, host-tested only** profile.
+It requires `mkii_duplex_bdf`. Module initialization rejects combining it
+with `mkii_mute_on=1`. The available range includes full-scale raises,
+unmute and DIM removal at any level. There is no learned volume ceiling.
+Keep speakers and headphones disconnected.
+
+The owner must lock the single volatile, write-only CARD element
+`Twin MkII Outputs`. Its four INTEGER64 fields are the operation, absolute
+target, current panel generation and absolute CLOCK_BOOTTIME deadline in
+nanoseconds, at most two seconds ahead. Both level fields use half-dB
+steps from −96 dB to 0 dB. The driver selects the setting 2 mask.
+
+| Operation | ID | Target | Mask |
+| --- | --- | --- | --- |
+| MON level | 1 | 0–192 | `0x000000ff` |
+| MON mute | 2 | 0 or 1 | `0x00010000` |
+| HP1 level | 5 | 0–192 | `0x0000ff00` |
+| DIM | 6 | 0 or 1 | `0x80000000` |
+| MONO | 7 | 0 or 1 | `0x00020000` |
+
+This profile replaces the `mute since` row in `mixer_state` with
+`outputs since N manual M`. A positive N is the earliest generation of
+the current unchanged eligible panel state, including when MON is muted.
+Zero withdraws eligibility immediately, including while a request is
+busy. M records the last independent panel change or new baseline and
+remains visible during withdrawal. Changes to words 0, 2, 3 or 6 count
+even if reversed before the next poll. Only the posted field reaching its
+exact target is exempt from advancing M. Discard any queued gesture if M
+passes the generation on which the request was based.
+
+The first uninterrupted duplex run, both live strips, zero direct sends,
+valid input and clock state, fresh observations and both mailbox
+acknowledgements are still required. A no-op is refused. After publication,
+independent physical changes can coexist with verification of the addressed
+field. A third value or reversal before confirmation retires writes for
+this probe. Two advancing target samples armed after the idle fence are
+required. A later manual adjustment can supersede a verified result.
+Never retry an uncertain request.
+
+Hardware verification still requires a separate attended cold run with
+independent recordings of MON and HP1, including mute isolation, DIM
+attenuation, mono fold, physical override, duplex continuity and clean
+release. Park the outputs manually before ending duplex. The first STOP
+of either stream retires writes even if it restarts. Closing the owner
+does not restore levels. The streaming check below leaves both write
+options disabled.
 
 ## Build and test
 

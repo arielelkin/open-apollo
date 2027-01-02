@@ -87,6 +87,11 @@ module_param(mkii_mute_on, bool, 0444);
 MODULE_PARM_DESC(mkii_mute_on,
 		 "Allow the exclusive ALSA MON mute-on request during the first Twin MkII DUO duplex run");
 
+static bool mkii_outputs;
+module_param(mkii_outputs, bool, 0444);
+MODULE_PARM_DESC(mkii_outputs,
+		 "Allow full-range MON and HP1 edits during the first Twin MkII DUO duplex run");
+
 static bool full_shutdown;
 module_param(full_shutdown, bool, 0444);
 MODULE_PARM_DESC(full_shutdown,
@@ -1552,7 +1557,7 @@ static void ua_mixer_post_settings(struct ua_device *ua, bool mailbox)
  * ua_mixer_flush_settings - Write all 38 settings + single SEQ bump
  * @ua: device (caller must hold ua->lock)
  *
- * Called from the DSP service loop at 10 Hz.  Matches the kext's
+ * Called from the DSP service loop. Matches the kext's
  * _flushCachedSettings which is called from GetReadback at ~33Hz.
  *
  * With mixer_mailbox (the default) each changed setting is written
@@ -1570,7 +1575,7 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 	/* Only the fenced waiter may post its zero pass. Even a late DSP
 	 * acknowledgement after a timeout must not trigger another write.
 	 */
-	if (ua->mkii_duplex && (ua->mkii_mute_busy || ua->mkii_mute_failed) &&
+	if (ua->mkii_duplex && (ua->mkii_output.busy || ua->mkii_output.failed) &&
 	    (ua->mixer_zero_pending & BIT_ULL(2)))
 		return;
 
@@ -1585,8 +1590,6 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 		"mixer_flush: SEQ_WR=%u (SEQ_RD was %u)\n",
 		ua->mixer_seq_wr, seq_rd);
 }
-
-#include "ua_mkii_mute.h"
 
 static int ua_mixer_read_setting_locked(struct ua_device *ua,
 					unsigned int index,
@@ -2006,7 +2009,7 @@ static bool ua_other_field_lookup(u32 param, u32 value, unsigned int *setting,
 }
 
 /*
- * ua_monitor_set_param - Set a monitor parameter via DSP mixer settings
+ * ua_monitor_setting - Encode a monitor parameter without staging a write
  * @ua: device
  * @ch_idx: monitor channel index (from IOKit captures)
  * @param_id: monitor parameter ID (UA_MON_PARAM_*)
@@ -2021,11 +2024,12 @@ static bool ua_other_field_lookup(u32 param, u32 value, unsigned int *setting,
  * (UAD2System.kext v11.8.1, arm64e).  See the complete mapping in
  * plans/reports/hardware-re-260321-1301-setotherparam-setting-map.md
  *
- * Must be called with ua->lock held.
+ * With ua->lock held, return 1 for a setting, 0 for an accepted
+ * parameter without a write, or a negative error.
  */
-UA_GCC_OPTIMIZE("Os") int
-ua_monitor_set_param(struct ua_device *ua, unsigned int ch_idx,
-		     u32 param_id, u32 value)
+static UA_GCC_OPTIMIZE("Os") int
+ua_monitor_setting(struct ua_device *ua, unsigned int ch_idx, u32 param_id, u32 value,
+		   unsigned int *index, u32 *mask, u32 *encoded)
 {
 	unsigned int setting_idx;
 	u32 hw_val, hw_mask;
@@ -2499,6 +2503,25 @@ ua_monitor_set_param(struct ua_device *ua, unsigned int ch_idx,
 		return 0;
 	}
 
+	*index = setting_idx;
+	*mask = hw_mask;
+	*encoded = hw_val;
+	return 1;
+}
+
+/* Called with ua->lock held. Only mapped parameters enter the write cache. */
+UA_GCC_OPTIMIZE("Os") int
+ua_monitor_set_param(struct ua_device *ua, unsigned int ch_idx,
+		     u32 param_id, u32 value)
+{
+	unsigned int setting_idx;
+	u32 hw_val, hw_mask;
+	int ret;
+
+	ret = ua_monitor_setting(ua, ch_idx, param_id, value, &setting_idx, &hw_mask, &hw_val);
+	if (ret <= 0)
+		return ret;
+
 	dev_dbg(&ua->pdev->dev,
 		"monitor->mixer: setting[%u] val=0x%08x mask=0x%08x "
 		"(ch=%u param=0x%x raw=0x%x)\n",
@@ -2508,6 +2531,8 @@ ua_monitor_set_param(struct ua_device *ua, unsigned int ch_idx,
 	return ua_mixer_write_setting_locked(ua, setting_idx,
 					     hw_val, hw_mask);
 }
+
+#include "ua_mkii_mute.h"
 
 #define UA_PHANTOM_RESYNC_MS	200	/* 48V off before it goes on again */
 
@@ -5791,6 +5816,10 @@ static int __init ua_init(void)
 {
 	int ret;
 
+	if (mkii_outputs && (mkii_mute_on || !mkii_duplex_bdf)) {
+		pr_err(DRIVER_NAME ": mkii_outputs requires mkii_duplex_bdf and excludes mkii_mute_on\n");
+		return -EINVAL;
+	}
 	if (mkii_duplex_bdf) {
 		if (!ua_mkii_audio_options_ok()) {
 			pr_err(DRIVER_NAME ": Twin MkII needs mapped I/O and default audio and PCI settings\n");

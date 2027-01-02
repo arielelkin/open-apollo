@@ -2160,6 +2160,17 @@ static void ua_audio_poll_transport(struct ua_device *ua)
 				     div_u64(dt, 1000));
 	}
 
+	/* A DUO enable or clock-mode fault may recover before the next
+	 * panel page or control waiter. Reuse this running-only sample.
+	 * Arm and intentional stop are serialized with service by ua->lock.
+	 */
+	if (ua->mkii_duplex && !ua->mkii_pcm_failed &&
+	    !ua_mkii_ax_matches(ctrl, UA_AX_CTRL_START)) {
+		WRITE_ONCE(ua->mkii_pcm_failed, true);
+		dev_err_ratelimited(&ua->pdev->dev,
+				    "MkII transport changed (AX_CONTROL %#x), disabling new starts and panel writes\n",
+				    ctrl);
+	}
 	ua_audio_check_ax_faults(ua, ctrl, "service poll");
 }
 
@@ -2399,7 +2410,7 @@ static void ua_clock_list_build(struct ua_device *ua, u16 mask)
  *
  * Hypothesis: the readback drain cycle — read status at 0x3810, read
  * 40 data words at 0x3814+, write 0 to 0x3810 to re-arm — acts as the
- * host liveness signal.  We run this at 10 Hz via delayed_work.
+ * host liveness signal.  The delayed work requests a 10 ms interval.
  * ---------------------------------------------------------------- */
 
 static void ua_dsp_service_handler(struct work_struct *work)
@@ -2512,7 +2523,7 @@ static void ua_dsp_service_handler(struct work_struct *work)
 	}
 
 	/* Flush pending mixer settings (batch protocol).
-	 * Defer flush 5 cycles (~0.5s) to let DSP stabilize after
+	 * Defer flush 5 poll cycles to let DSP stabilize after
 	 * connect.  After rate change, service count resets to 0
 	 * so mixer re-init flushes promptly. */
 	if (audio->dsp_service_count >= 5)
@@ -2523,7 +2534,7 @@ static void ua_dsp_service_handler(struct work_struct *work)
 
 	seq_wr = ua_read(ua, UA_REG_MIXER_SEQ_WR);
 	seq_rd = ua_read(ua, UA_REG_MIXER_SEQ_RD);
-	if (ua->mkii_duplex && ua->mkii_mute_busy)
+	if (ua->mkii_duplex && ua->mkii_output.busy)
 		ua_mkii_mute_sequence(ua, seq_wr, seq_rd);
 
 	mutex_unlock(&ua->lock);
@@ -6397,7 +6408,7 @@ ua_pcm_prepare_locked(struct ua_device *ua, struct snd_pcm_substream *sub)
 		/*
 		 * DSP connected — start periodic readback drain.  This
 		 * also resets dsp_service_count, so after a rate change
-		 * the mixer flush happens after 5 cycles (0.5 s) rather
+		 * the mixer flush happens after 5 poll cycles rather
 		 * than a cold-boot delay.
 		 */
 		ua_dsp_service_start(ua);
@@ -6804,7 +6815,14 @@ static enum hrtimer_restart ua_period_timer_callback(struct hrtimer *timer)
 		 * so userspace re-prepares, where pcm_prepare sees
 		 * FPGA_REV == ~0 and fails cleanly instead of hanging.
 		 */
+		/* Retire DUO writes under the final publication lock. Drop it
+		 * before XRUN can re-enter trigger(STOP) on either stream.
+		 */
+		spin_lock_irqsave(&audio->timer_lock, flags);
+		if (ua->mkii_duplex)
+			audio->mkii_mute_stopped = true;
 		audio->period_timer_running = false;
+		spin_unlock_irqrestore(&audio->timer_lock, flags);
 		if (!atomic_read(&ua->shutdown) && audio->transport_running)
 			dev_err_ratelimited(&ua->pdev->dev,
 					    "period timer: BAR0 reads all-ones (link down), stopping streams\n");
@@ -9257,15 +9275,17 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 {
 	struct ua_device *ua = entry->private_data;
 	u32 rb[UA_MIXER_RB_WORDS];
-	u64 generation, sample_ns, mute_since;
-	bool seen, report_mute;
+	u64 generation, sample_ns, since, manual;
+	enum ua_mkii_offer offer;
+	bool seen;
 	int direct;
 
 	mutex_lock(&ua->lock);
 	direct = ua->mkii_duplex ? ua_strips_mkii_monitor(ua) : -ENODATA;
 	generation = ua->mixer_rb_generation;
 	sample_ns = ua->mkii_panel_sample_ns;
-	report_mute = ua->mkii_duplex && ua_mkii_mute_offer(ua, &mute_since);
+	offer = ua_mkii_mute_offer(ua, &since);
+	manual = ua->mkii_output.manual;
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
 	seen = ua->mixer_rb_seen;
 	mutex_unlock(&ua->lock);
@@ -9296,8 +9316,10 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 		 * can be old, and zero means the first sample has no age bound.
 		 */
 		snd_iprintf(buf, "panel sample_ns %llu\n", sample_ns);
-		if (report_mute)
-			snd_iprintf(buf, "mute since %llu\n", mute_since);
+		if (offer == UA_MKII_MUTE_ONLY)
+			snd_iprintf(buf, "mute since %llu\n", since);
+		else if (offer == UA_MKII_OUTPUTS)
+			snd_iprintf(buf, "outputs since %llu manual %llu\n", since, manual);
 		snd_iprintf(buf, "direct monitor %s\n", direct == 0 ? "off" : "unknown");
 		snd_iprintf(buf, "monitor raw %u mute %u dim %u mono %u\n",
 			    UA_RB_MON_VOLUME(rb[2]), UA_RB_MON_MUTE(rb[2]),

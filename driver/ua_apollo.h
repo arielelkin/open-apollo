@@ -1392,7 +1392,7 @@ struct ua_audio {
 	DECLARE_BITMAP(mkii_silence, UA_MAX_BUF_FRAMES);
 	bool mkii_play_stopped; /* READ/WRITE_ONCE across STOP, the worker and copy */
 	bool mkii_staging;      /* also sampled by a contended silence fill */
-	bool mkii_mute_stopped; /* first STOP retires the mute control under timer_lock */
+	bool mkii_mute_stopped; /* first STOP retires output edits under timer_lock */
 	bool mkii_play_ready;   /* worker released the mapped prefill */
 	bool mkii_first_poll[2];
 	unsigned int mkii_start;     /* logical origin chosen at playback START */
@@ -1527,16 +1527,29 @@ struct ua_dsp_ext {
 
 struct ua_plugin_host;
 
+enum ua_mkii_offer {
+	UA_MKII_NO_CONTROL,
+	UA_MKII_MUTE_ONLY,
+	UA_MKII_OUTPUTS,
+};
+
+/* Shared by the two exclusive CARD profiles, protected by ua->lock. */
+struct ua_mkii_output {
+	u64 generation; /* latest serviced page */
+	u64 since;      /* first unchanged duplex observation, zero if invalid */
+	u64 manual;     /* last panel change other than the requested field */
+	u32 rd;         /* highest mailbox acknowledgement during a request */
+	u32 mask, target;
+	bool busy, published, failed;
+};
+
 struct ua_device {
 	/* Opt-in cold Twin MkII DUO session. Only this endpoint is probed. */
 	bool mkii_duplex;
 	bool mkii_pcm_used, mkii_prepared, mkii_pcm_failed;
 	u64 mkii_panel_arm_ns;    /* previous readback request under ua->lock */
 	u64 mkii_panel_sample_ns; /* earliest possible time of cached snapshot */
-	u64 mkii_mute_since; /* first unchanged duplex observation, under ua->lock */
-	u64 mkii_mute_generation;
-	u32 mkii_mute_rd; /* highest mailbox acknowledgement during a request */
-	bool mkii_mute_busy, mkii_mute_failed;
+	struct ua_mkii_output mkii_output;
 	unsigned int mkii_pcm_open; /* bit per ALSA stream, protected by ua->lock */
 	struct pci_dev *pdev;
 	void __iomem *regs;         /* BAR0 MMIO base */
@@ -1900,7 +1913,7 @@ int ua_audio_reprogram_dma(struct ua_device *ua);
 int ua_audio_init(struct ua_device *ua);
 bool ua_mkii_mute_pcm_ready(struct ua_device *ua);
 void ua_mkii_mute_observe(struct ua_device *ua);
-bool ua_mkii_mute_offer(struct ua_device *ua, u64 *since);
+enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since);
 bool ua_mkii_mute_sequence(struct ua_device *ua, u32 wr, u32 rd);
 int ua_mkii_mute_init(struct ua_device *ua);
 bool ua_mkii_audio_options_ok(void);

@@ -407,6 +407,9 @@ static void check(u32 arm, u32 start, bool present, int failure, u32 poll)
     assert(!ack_pending && writes == ARRAY_SIZE(pcm) - 1);
     assert(ret == ((arm & (BIT(7) | BIT(8))) ? -EIO : 0));
     if (!ret) {
+        /* Armed but not started. The service poll must skip AX_CONTROL. */
+        ua_audio_poll_transport(&ua);
+        assert(!ua.mkii_pcm_failed && !a->stall_samples);
         ret = ua_audio_start_transport(&ua);
         assert(!ack_pending && writes == ARRAY_SIZE(pcm));
     }
@@ -424,7 +427,7 @@ static void check(u32 arm, u32 start, bool present, int failure, u32 poll)
     ua_audio_poll_transport(&ua);
     regs[UA_REG_AX_CONTROL / 4] = 15;
     ua_audio_poll_transport(&ua);
-    bool failed = poll != (15 | BIT(5));
+    bool failed = poll != 15 && poll != (15 | BIT(5));
     assert(ua.mkii_pcm_failed == failed && ua.audio.stall_samples == 2);
     struct snd_pcm_status st = {0};
     struct snd_pcm_runtime rt = { .buffer_size = 8192, .status = &st };
@@ -447,6 +450,20 @@ int main(void)
         check(1, 15, true, 0, 15 | BIT(bit));
     }
     check(1, 15, true, 0, U32_MAX);
+    for (unsigned int bit = 0; bit < 4; bit++)
+        check(1, 15, true, 0, 15 & ~BIT(bit));
+    check(1, 15, true, 0, 0x20f);
+    check(1, 15, true, 0, 15);
     check(1 | BIT(5), 15 | BIT(5), true, 0, 15 | BIT(5));
+
+    struct ua_device other = { .audio.transport_running = true };
+    regs[UA_REG_AX_CONTROL / 4] = 0x20f;
+    ua_audio_poll_transport(&other);
+    assert(!other.mkii_pcm_failed && other.audio.stall_samples == 1);
+    other.mkii_duplex = true;
+    other.audio.transport_running = false;
+    regs[UA_REG_AX_CONTROL / 4] = 0;
+    ua_audio_poll_transport(&other);
+    assert(!other.mkii_pcm_failed && other.audio.stall_samples == 1);
 }
 ''', threads=True)
