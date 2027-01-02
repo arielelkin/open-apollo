@@ -195,10 +195,13 @@ impl EngineMixer {
         };
         let gain = self.panel_number(&p.gain())?;
         if !(0.0..=1.0).contains(&gain) { return None; }
+        let source = self.panel_source(strip)?;
         Some(PreampState {
             gain,
             gain_text: format!("{:.0} dB", self.panel_number(&p.gain_db())?),
-            source: self.panel_source(strip)?,
+            pad_enabled: self.local_panel.is_some() && source == "MIC"
+                && self.surface_switch(PanelControl::MicPad(strip.index)).available,
+            source,
             phantom: switch(&p.phantom())?,
             pad: switch(&p.pad())?,
             low_cut: switch(&p.low_cut())?,

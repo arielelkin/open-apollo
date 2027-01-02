@@ -933,15 +933,33 @@ impl MixerModel for EngineMixer {
 
     fn switch_binding(&self, id: ControlId) -> rack::model::SwitchBinding {
         if self.local_panel.is_some() {
-            let kind = match id.control {
+            let kind = match &id.control {
                 Control::MonitorMute => PanelControl::Mute,
                 Control::MonitorDim => PanelControl::Dim,
                 Control::MonitorMono => PanelControl::Mono,
+                Control::InputSource(_) => {
+                    let Some(input) = self.input(&id.strip) else { return Default::default() };
+                    let binding = self.surface_switch(PanelControl::MicLine(input.index));
+                    // The picker keeps the current source ticked. Bind
+                    // only the choice matching this offer's absolute target.
+                    return if binding.id.as_ref().is_some_and(|hit| hit.control == id.control) {
+                        binding
+                    } else { Default::default() };
+                }
                 Control::Preamp(name) => {
                     let Some(input) = self.input(&id.strip) else { return Default::default() };
-                    match &*name {
+                    match name.as_ref() {
                         "low_cut" => PanelControl::LowCut(input.index),
                         "phase" => PanelControl::Phase(input.index),
+                        "pad" => PanelControl::MicPad(input.index),
+                        "input_source" => {
+                            // Opening the picker takes a real strip ID. Each
+                            // menu choice above carries its own measured grant.
+                            if input.io_type_selectable && self.store.tree().panel_reports(&input.io_type_path()) {
+                                return id.into();
+                            }
+                            return Default::default();
+                        }
                         _ => return Default::default(),
                     }
                 }

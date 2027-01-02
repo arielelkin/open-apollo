@@ -996,3 +996,118 @@ fn source_switch_away_and_back_retires_a_gain_turn() {
     assert!(!next.continues(&before, PanelValue::Db(39.0), NEXT));
     assert!(store.request_panel(&before, PanelValue::Db(25.0), PanelGesture::begin()).is_err());
 }
+
+fn relays(keys: &str) -> Json {
+    let mut tree = mixer(keys);
+    let rows = &mut tree["children"]["devices"]["children"]["0"]["children"]["inputs"]["children"];
+    for (index, n) in [("0", 1), ("3", 4)] {
+        rows[index]["properties"]["IOType"]["panel_action"] = json!(format!("source{n}"));
+        let props = &mut rows[index]["children"]["preamps"]["children"]["0"]["properties"];
+        props["Gain"]["value"] = json!(if n == 4 { 47 } else { 22 });
+        props["Pad"] = json!({"type":"bool","readonly":true,"panel_readback":true,
+                              "panel_action":format!("pad{n}"),"value":true});
+    }
+    tree
+}
+
+const RELAYS: &str = " gain1 source1 gain4 source4 pad4";
+
+#[test]
+fn source_and_pad_use_different_wire_types_and_require_target_readback() {
+    if !same_user() {
+        return;
+    }
+    use PanelRole::{Pad, Source};
+    use PanelValue::{Bool, Line, Mic};
+    for (role, baseline, target, after, wrong, echoed) in [
+        (Source(3), Mic, Line, " gain1 source1 gain4 source4", Bool(true), json!("Line")),
+        (Source(0), Line, Mic, " gain1 source1 pad1 gain4 source4 pad4", Bool(false), json!("Mic")),
+        (Pad(3), Bool(true), Bool(false), RELAYS, Line, json!(false)),
+    ] {
+        let (mut store, mut peer) = gains(relays(RELAYS), true);
+        assert!(store.panel_offer(Pad(0)).is_none());
+        let before = store.panel_offer(role).unwrap();
+        let path = before.property();
+        let expected = match role {
+            Source(3) => "Mic",
+            Source(0) => "Line",
+            Pad(3) => "true",
+            _ => unreachable!(),
+        };
+        assert_eq!(before.current(), baseline);
+        for invalid in [baseline, wrong, PanelValue::Db(10.0)] {
+            assert!(store.request_panel(&before, invalid, PanelGesture::begin()).is_err());
+        }
+        let gesture = PanelGesture::begin();
+        let until = gesture.until_ns();
+        let request = store.request_panel(&before, target, gesture).unwrap();
+        assert_eq!(command(&mut peer),
+            format!("set {path}/value?if_panel={NONCE}&expected={expected}&until_ns={until}&func_id=2 {echoed}"));
+        let ack = json!({"path":format!("{path}/value"),"parameters":{
+            "if_panel":NONCE,"expected":expected,"until_ns":until.to_string(),
+            "func_id":2,"next_panel":NEXT},"data":echoed});
+        write!(peer.get_mut(), "{ack}\0").unwrap();
+        receipt(request, PanelReceipt::Applied(NEXT.into()));
+        assert_eq!(store.panel_offer(role), None);
+        store.apply([
+            (path.into(), Value::from_json(&echoed)),
+            (CONTROLS.into(), format!("{NEXT} {MIXER}{after}").into()),
+        ]);
+        let next = store.panel_offer(role).unwrap();
+        assert!(next.continues(&before, target, NEXT), "{role:?}");
+        assert_eq!(next.same_session(&before), role == Pad(3));
+    }
+}
+
+#[test]
+fn relay_edits_require_consistent_role_metadata_and_cannot_retarget_another_channel() {
+    if !same_user() {
+        return;
+    }
+    let role = PanelRole::Source(0);
+    for keys in [" gain1 source1 pad1 gain4", " source1 source1", " source2", " pad4 source4"] {
+        let (store, _peer) = gains(relays(keys), true);
+        assert!(store.panel_offer(role).is_none());
+    }
+    for (prop, bad) in [("panel_action", "source4"), ("type", "bool"), ("value", "MIC")] {
+        let mut tree = relays(RELAYS);
+        let io = &mut tree["children"]["devices"]["children"]["0"]["children"]["inputs"]["children"]["0"];
+        io["properties"]["IOType"][prop] = json!(bad);
+        let (store, _peer) = gains(tree, true);
+        assert!(store.panel_offer(role).is_none(), "{prop}");
+    }
+    for (keys, motion) in [
+        (" gain1 source1 pad1 gain4 source4", false),
+        (" gain1 source1 pad1 gain4 source4 pad4", true),
+    ] {
+        let (mut store, _peer) = gains(relays(RELAYS), true);
+        let before = store.panel_offer(role).unwrap();
+        if motion {
+            store.apply([(GAIN4.into(), 46.0.into()), (GAIN4.into(), 47.0.into())]);
+        }
+        store.apply([
+            (before.property().into(), "Mic".into()),
+            (CONTROLS.into(), format!("{NEXT} {MIXER}{keys}").into()),
+        ]);
+        let after = store.panel_offer(role).unwrap();
+        assert!(!after.continues(&before, PanelValue::Mic, NEXT));
+    }
+}
+
+#[test]
+fn newly_ineligible_relays_do_not_interrupt_a_gain_gesture() {
+    if !same_user() {
+        return;
+    }
+    for (after_keys, valid) in [(" gain1 gain4", true), (" gain4", false), (" gain1 gain4 source4 pad4", true)] {
+        let (mut store, _peer) = gains(relays(RELAYS), true);
+        let role = PanelRole::Gain(3);
+        let before = store.panel_offer(role).expect("eligible gain at 47 dB");
+        store.apply([
+            (GAIN4.into(), 48.0.into()),
+            (CONTROLS.into(), format!("{NEXT} {MIXER}{after_keys}").into()),
+        ]);
+        let after = store.panel_offer(role).unwrap();
+        assert_eq!(after.continues(&before, PanelValue::Db(48.0), NEXT), valid, "{after_keys}");
+    }
+}

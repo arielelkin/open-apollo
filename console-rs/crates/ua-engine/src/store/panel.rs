@@ -51,6 +51,8 @@ pub enum PanelRole {
     Gain(usize),
     LowCut(usize),
     Phase(usize),
+    Source(usize),
+    Pad(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +73,8 @@ impl PanelRole {
             Self::Gain(index) => return format!("gain{}", index + 1),
             Self::LowCut(index) => return format!("lowcut{}", index + 1),
             Self::Phase(index) => return format!("phase{}", index + 1),
+            Self::Source(index) => return format!("source{}", index + 1),
+            Self::Pad(index) => return format!("pad{}", index + 1),
         }
         .to_owned()
     }
@@ -80,7 +84,7 @@ impl PanelRole {
     }
 
     pub fn is_preamp(self) -> bool {
-        matches!(self, Self::Gain(_) | Self::LowCut(_) | Self::Phase(_))
+        matches!(self, Self::Gain(_) | Self::LowCut(_) | Self::Phase(_) | Self::Source(_) | Self::Pad(_))
     }
 
     fn permission(self, mute_only: bool) -> Permission {
@@ -99,12 +103,15 @@ impl PanelRole {
 pub enum PanelValue {
     Bool(bool),
     Db(f64),
+    Mic,
+    Line,
 }
 
 impl PanelValue {
     fn valid(self, role: PanelRole) -> bool {
         match self {
-            Self::Bool(_) => !role.level(),
+            Self::Mic | Self::Line => matches!(role, PanelRole::Source(_)),
+            Self::Bool(_) => !role.level() && !matches!(role, PanelRole::Source(_)),
             Self::Db(db) if matches!(role, PanelRole::Gain(_)) => {
                 use crate::tapers::preamp::{MAX_DB, MIN_DB};
                 (MIN_DB..=MAX_DB).contains(&db) && db.fract() == 0.0
@@ -118,10 +125,19 @@ impl PanelValue {
         }
     }
 
-    pub(crate) fn wire(self) -> String {
+    pub(crate) fn expected(self) -> String {
         match self {
             Self::Bool(v) => v.to_string(),
             Self::Db(db) => format!("{db:.1}"),
+            Self::Mic => "Mic".into(),
+            Self::Line => "Line".into(),
+        }
+    }
+
+    pub(crate) fn wire(self) -> String {
+        match self {
+            Self::Mic | Self::Line => format!(r#""{}""#, self.expected()),
+            _ => self.expected(),
         }
     }
 
@@ -138,6 +154,8 @@ impl PanelValue {
         let v = match value {
             Value::Bool(v) => Self::Bool(*v),
             Value::Number(db) => Self::Db(*db),
+            Value::String(s) if s == "Mic" => Self::Mic,
+            Value::String(s) if s == "Line" => Self::Line,
             _ => return None,
         };
         v.valid(role).then_some(v)
@@ -347,20 +365,47 @@ impl PanelOffer {
         self.preamps.is_some()
     }
 
-    pub fn same_session(&self, before: &Self) -> bool {
+    fn same_owner(&self, before: &Self) -> bool {
         self.serial == before.serial
             && self.generation == before.generation
             && self.tree_revision == before.tree_revision
-            && self.topology_revision == before.topology_revision
             && self.node_revision == before.node_revision
             && self.mute_only == before.mute_only
+    }
+
+    pub fn same_session(&self, before: &Self) -> bool {
+        self.same_owner(before)
+            && self.topology_revision == before.topology_revision
             && self.preamps == before.preamps
+    }
+
+    // The owner can change a relay's availability as a consequence of the
+    // confirmed edit. A gain turn must continue across that boundary. Only
+    // a source change rebuilds topology, and then only its own PAD can change.
+    fn expected_successor(&self, before: &Self) -> bool {
+        use PanelRole::*;
+        if self.same_session(before) {
+            return true;
+        }
+        let (Some(old), Some(new)) = (&before.preamps, &self.preamps) else { return false };
+        let changed_source = matches!(before.role, Source(_));
+        if !self.same_owner(before)
+            || self.topology_revision != before.topology_revision + u64::from(changed_source)
+        {
+            return false;
+        }
+        let unchanged = |&&action: &&PanelRole| match before.role {
+            Source(i) => action != Pad(i),
+            Level | Mute | Dim | Mono | Gain(_) => !matches!(action, Source(_) | Pad(_)),
+            _ => true,
+        };
+        old.iter().filter(unchanged).eq(new.iter().filter(unchanged))
     }
 
     /// Check the observed successor against an applied receipt. The caller
     /// must still await a later advancing peer pulse within the same deadline.
     pub fn continues(&self, before: &Self, target: PanelValue, successor: &str) -> bool {
-        self.same_session(before)
+        self.expected_successor(before)
             && !self.mute_only
             && self.role == before.role
             && self.property == before.property
@@ -450,7 +495,7 @@ impl PendingPanel {
         if msg.path != format!("{}/value", self.offer.property)
             || p.get("func_id").and_then(Json::as_u64).unwrap_or(0) == 0
             || p.get("if_panel").and_then(Json::as_str) != Some(self.offer.nonce())
-            || p.get("expected").and_then(Json::as_str) != Some(self.offer.current.wire().as_str())
+            || p.get("expected").and_then(Json::as_str) != Some(self.offer.current.expected().as_str())
             || p.get("until_ns").and_then(Json::as_str) != Some(self.gesture.0.to_string().as_str())
         {
             return Unknown;
@@ -570,9 +615,13 @@ impl Store {
                 let start = eligible.len();
                 // Gain identifies the physical lane. Other switches are
                 // optional per lane, independent of input numbering.
-                for (action, path) in
-                    [(Gain(index), preamp.gain_db()), (LowCut(index), preamp.low_cut()), (Phase(index), preamp.phase())]
-                {
+                for (action, path) in [
+                    (Gain(index), preamp.gain_db()),
+                    (LowCut(index), preamp.low_cut()),
+                    (Phase(index), preamp.phase()),
+                    (Source(index), source),
+                    (Pad(index), preamp.pad()),
+                ] {
                     if action != Gain(index)
                         && !self.property(&path).is_some_and(|p| p.extra.contains_key("panel_action"))
                     {
@@ -582,6 +631,9 @@ impl Store {
                     if let Some(tail) = remaining.strip_prefix(&format!(" {}", action.key()))
                         && (tail.is_empty() || tail.starts_with(' '))
                     {
+                        if action == Pad(index) && io != "Mic" {
+                            return None;
+                        }
                         remaining = tail;
                         eligible.push(action);
                     }
@@ -609,7 +661,12 @@ impl Store {
         }
         let mut selected = None;
         for (field, path) in fields {
-            let prop = typed(&path, if field.level() { "float" } else { "bool" })?;
+            let ty = match field {
+                Source(_) => "string",
+                _ if field.level() => "float",
+                _ => "bool",
+            };
+            let prop = typed(&path, ty)?;
             let action = if mute_only { "mute-on".to_owned() } else { field.key() };
             if !tree.panel_reports(&path) || prop.extra.get("panel_action")?.as_str()? != action {
                 return None;

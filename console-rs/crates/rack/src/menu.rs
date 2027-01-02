@@ -1117,11 +1117,17 @@ pub fn input_source_menu(model: &dyn MixerModel, strip: &Arc<str>) -> PopupMenu 
         let sources = model.input_sources(&s);
         for want in ["MIC", "LINE"] {
             if let Some((i, src)) = sources.iter().enumerate().find(|(_, s)| s.eq_ignore_ascii_case(want)) {
-                m.push(PopupItem::new(want, sid(strip, Control::InputSource(i as u8))).ticked(src.eq_ignore_ascii_case(&p.source)));
+                m.push(source_item(model, strip, i, src, &p.source));
             }
         }
     }
     m.finish()
+}
+
+fn source_item(model: &dyn MixerModel, strip: &Arc<str>, i: usize, src: &str, current: &str) -> PopupItem {
+    let id = model.switch_binding(sid(strip, Control::InputSource(i as u8))).id;
+    PopupItem { label: src.to_uppercase(), enabled: id.is_some(), id, ticked: src.eq_ignore_ascii_case(current),
+                toggle: false, shortcut: None, command: None }
 }
 
 /// A Settings combo's choices (captures set-d-*: the options, the current one ticked).
@@ -1273,7 +1279,7 @@ pub fn preamp_menu(model: &dyn MixerModel, strip: &Arc<str>) -> PopupMenu {
             m.push(PopupItem { label: "Hi-Z".into(), id: None, toggle: false, enabled: false, ticked: true, shortcut: None, command: None });
         } else {
             for (i, src) in model.input_sources(&s).iter().enumerate() {
-                m.push(PopupItem::new(src.to_uppercase(), sid(strip, Control::InputSource(i as u8))).ticked(src.eq_ignore_ascii_case(&p.source)));
+                m.push(source_item(model, strip, i, src, &p.source));
             }
         }
         m.header("Settings");

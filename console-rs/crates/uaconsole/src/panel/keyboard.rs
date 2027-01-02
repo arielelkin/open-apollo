@@ -21,6 +21,13 @@ enum Focus {
     Remove(usize),
 }
 
+impl Focus {
+    fn pins_relay(self) -> bool {
+        use PanelControl::{MicLine, MicPad, Phantom};
+        matches!(self, Self::Control(MicLine(_) | MicPad(_) | Phantom(_)))
+    }
+}
+
 fn target(id: &ControlId) -> Option<Focus> {
     if let Some(control) = PanelControl::from_surface_id(id) { return Some(Focus::Control(control)); }
     if let Some((index, kind)) = inserts::picker(id) { return Some(Focus::Insert(index, kind)); }
@@ -42,8 +49,8 @@ fn target(id: &ControlId) -> Option<Focus> {
 #[derive(Default)]
 pub struct Keyboard {
     focus: Option<Focus>,
-    // A Tab stop on 48V must never follow a change of state or owner.
-    phantom_tab: Option<ControlId>,
+    // A tabbed relay must never follow a change of state or owner.
+    relay_tab: Option<ControlId>,
     selected_input: Option<usize>,
     // Informational regions stay outside the action and Tab lists.
     pub(super) disabled: Vec<(Rect, Hint)>,
@@ -158,7 +165,7 @@ impl Keyboard {
     /// A menu row is only meaningful while its original menu is visible.
     /// Preserve the underlying strip's Tab stop on dismissal or expiry.
     pub fn sync_menu(&mut self, view: &mut rack::ViewState, hits: &[Hit]) {
-        if self.phantom_tab.as_ref().is_some_and(|id| !hits.iter().any(|h| &h.id == id)) {
+        if self.relay_tab.as_ref().is_some_and(|id| !hits.iter().any(|h| &h.id == id)) {
             self.clear();
         }
         if !hits.first().is_some_and(inserts::dismiss) { view.input_menu = None; }
@@ -183,7 +190,7 @@ impl Keyboard {
     }
 
     pub fn clear(&mut self) -> bool {
-        self.phantom_tab = None;
+        self.relay_tab = None;
         self.hint = None;
         self.held = None;
         self.tabbed = false;
@@ -198,7 +205,7 @@ impl Keyboard {
             let next = target(id);
             // A pointer gesture owns its own target, even before a
             // fractional scroll advances the first encoder step.
-            self.phantom_tab = None;
+            self.relay_tab = None;
             // A keyboard gesture can span multiple key events. Preserve
             // its Tab indicator, but never leave a box after pointer input.
             self.tabbed &= self.focus == next
@@ -360,8 +367,8 @@ impl Keyboard {
             if shift { order.reverse(); }
             self.focus = order.iter().position(|k| Some(*k) == self.focus)
                 .and_then(|i| order.get(i + 1)).or(order.first()).copied();
-            self.phantom_tab = match self.focus {
-                Some(Focus::Control(PanelControl::Phantom(_))) =>
+            self.relay_tab = match self.focus {
+                Some(focus) if focus.pins_relay() =>
                     hits.iter().find(|h| target(&h.id) == self.focus).map(|h| h.id.clone()),
                 _ => None,
             };
@@ -374,8 +381,8 @@ impl Keyboard {
         };
         match (&hit.kind, key) {
             (HitKind::Tap, Enter | Space) => {
-                if matches!(focus, Focus::Control(PanelControl::Phantom(_))) {
-                    let current = self.phantom_tab.as_ref() == Some(&hit.id);
+                if focus.pins_relay() {
+                    let current = self.relay_tab.as_ref() == Some(&hit.id);
                     self.clear();
                     if !current { return vec![]; }
                 }
@@ -468,12 +475,36 @@ mod tests {
     }
 
     #[test]
+    fn tabbed_relay_cannot_follow_a_source_or_owner_change() {
+        for key in [Enter, Space] {
+            for (control, new_control) in [
+                (Control::InputSource(1), Control::InputSource(0)),
+                (Control::Preamp("pad".into()), Control::Preamp("pad".into())),
+            ] {
+                let mut hits = [hit("surface/0/peer/old", HitKind::Tap)];
+                hits[0].id.control = control;
+                let mut next = [hit("surface/0/peer/new", HitKind::Tap)];
+                next[0].id.control = new_control;
+                let mut kb = Keyboard::default();
+                kb.key(&hits, Tab, false);
+                assert!(kb.key(&next, key, false).is_empty());
+                kb.key(&hits, Tab, false);
+                kb.sync_menu(&mut rack::ViewState::default(), &[]);
+                assert!(kb.key(&hits, key, false).is_empty());
+                kb.key(&hits, Tab, false);
+                assert_eq!(kb.key(&hits, key, false), [Action::Tap(hits[0].id.clone())]);
+                assert!(kb.key(&hits, key, false).is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn retiring_a_previous_phantom_tab_cannot_drop_a_held_gain_gesture() {
         let hits = [hit("panel-old.monitor.1-phantom1", HitKind::Tap),
                     hit("panel-live-gain1", HitKind::Encoder { value: 0.4, steps: 55, span: 300. })];
         let mut kb = Keyboard::default();
         kb.key(&hits, Tab, false);
-        assert!(kb.phantom_tab.is_some());
+        assert!(kb.relay_tab.is_some());
         let id = hits[1].id.clone();
         kb.follow_gesture(&[Action::GestureBegin(id.clone())]);
         let start = kb.press(&hits, ArrowUp, physical(ArrowUp), false, false, true);

@@ -1244,7 +1244,7 @@ impl Task {
                         ),
                         #[cfg(all(feature = "local-socket", target_os = "linux"))]
                         GuardedSet::Panel { nonce, expected, target, until_ns, .. } => (
-                            format!("if_panel={nonce}&expected={}&until_ns={until_ns}", expected.wire()), target.wire(),
+                            format!("if_panel={nonce}&expected={}&until_ns={until_ns}", expected.expected()), target.wire(),
                         ),
                     };
                     let path = format!("{property}/value?{guard}&func_id={id}");

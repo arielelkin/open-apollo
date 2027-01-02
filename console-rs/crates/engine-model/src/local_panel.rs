@@ -257,6 +257,10 @@ impl EngineMixer {
                 (Action::Tap(_) | Action::Toggle(_), PanelValue::Bool(on)) => {
                     peer.issue(&mut self.store, bound, PanelValue::Bool(!on), gesture);
                 }
+                (Action::Tap(_), source @ (PanelValue::Mic | PanelValue::Line)) => {
+                    let target = if source == PanelValue::Mic { PanelValue::Line } else { PanelValue::Mic };
+                    peer.issue(&mut self.store, bound, target, gesture);
+                }
                 _ => (),
             }
         }
@@ -290,6 +294,8 @@ mod live {
             PanelControl::Gain(index) => PanelRole::Gain(index),
             PanelControl::LowCut(index) => PanelRole::LowCut(index),
             PanelControl::Phase(index) => PanelRole::Phase(index),
+            PanelControl::MicLine(index) => PanelRole::Source(index),
+            PanelControl::MicPad(index) => PanelRole::Pad(index),
             _ => return None,
         })
     }
@@ -305,6 +311,17 @@ mod live {
             PanelRole::Gain(index) => (index, Control::Preamp("preamp_gain".into())),
             PanelRole::LowCut(index) => (index, Control::Preamp("low_cut".into())),
             PanelRole::Phase(index) => (index, Control::Preamp("phase".into())),
+            PanelRole::Pad(index) => (index, Control::Preamp("pad".into())),
+            PanelRole::Source(index) => {
+                let strip = store.topology_for_device(0)?.input(index)?;
+                let target = match offer.current() {
+                    PanelValue::Mic => "Line",
+                    PanelValue::Line => "Mic",
+                    _ => return None,
+                };
+                let n = strip.io_type_choices.iter().position(|name| name == target)?;
+                (index, Control::InputSource(n.try_into().ok()?))
+            }
         };
         let strip = format!(
             "surface/{index}/peer/{}/{}/{}/{}/{}/{}/{}",
