@@ -127,3 +127,87 @@ def test_hardware_false_still_notifies_observers(tree):
 
 def test_new_tree_has_no_observers():
     assert StateTree()._change_observers == {}
+
+
+TAP = "/devices/0/inputs/7/RecordPreEffects"
+TAP_VALUE = TAP + "/value"
+
+
+def tap_tree(path, **kwargs):
+    tree = StateTree()
+    tree.add_runtime_property(TAP, {"type": "bool", "value": False})
+    tree.enable_persistence(path, **kwargs)
+    return tree
+
+
+@pytest.mark.parametrize("first,second", [
+    (TAP_VALUE, TAP),
+    (TAP, TAP_VALUE),
+    ("devices//0/inputs/7//RecordPreEffects/values///", TAP),
+])
+def test_last_record_tap_edit_survives_restart(tmp_path, first, second):
+    path = tmp_path / "state.json"
+    tree = tap_tree(path)
+    writes, seen = [], []
+    tree.on_set = lambda p, v: writes.append((p, v))
+    tree.register_callback("client", lambda p, v: seen.append((p, v)))
+    tree.subscribe("client", first)
+    tree.subscribe("client", second)
+    edits = [(first, True), (second, False), (first, True)]
+    for key, value in edits:
+        assert tree.set(key, value)
+    tree.save_now()
+    assert writes == seen == edits
+    assert tree._base == {first: False, second: True}
+    assert tap_tree(path).get_value(TAP) is True
+    assert json.loads(path.read_text()) == {TAP_VALUE: True}
+
+
+@pytest.mark.parametrize("policy", [True, False])
+def test_matching_saved_taps_preserve_choice_and_deferred_intent(tmp_path, policy):
+    path = tmp_path / "state.json"
+    slot = "/devices/0/inputs/7/effects/0/EffectName/value"
+    path.write_text(json.dumps({TAP: policy, TAP + "/values": policy, slot: "fx"}))
+    tree = tap_tree(path, restore_filter=lambda p: p != slot)
+    assert tree.get_value(TAP) is policy
+    assert tree.restored == 1
+    assert tree._deferred_saved == {slot: "fx"}
+    tree.save_now()
+    assert json.loads(path.read_text()) == {TAP_VALUE: policy, slot: "fx"}
+
+
+@pytest.mark.parametrize("saved", [
+    {TAP: True, TAP_VALUE: False},
+    {TAP_VALUE: False, TAP: True},
+    {TAP: 0}, {TAP: "false"}, {TAP: None}, {TAP: True, TAP_VALUE: 1},
+])
+def test_uncertain_saved_tap_warns_and_uses_mon_until_explicit_choice(tmp_path, caplog, saved):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(saved))
+    tree = tap_tree(path)
+    assert tree.get_value(TAP) is True
+    assert TAP in caplog.text and "UAD MON" in caplog.text
+    tree.save_now()
+    restarted = tap_tree(path)
+    assert restarted.get_value(TAP) is True
+    assert restarted.set(TAP, False)
+    restarted.save_now()
+    assert json.loads(path.read_text()) == {TAP_VALUE: False}
+    assert tap_tree(path).get_value(TAP) is False
+
+
+def test_record_tap_restore_is_scoped_to_each_resolved_input(tmp_path):
+    path = tmp_path / "state.json"
+    other = "/devices/1/inputs/7/RecordPreEffects"
+    unrelated = "/devices/0/outputs/7/RecordPreEffects"
+    path.write_text(json.dumps({TAP: False, TAP_VALUE: True, other: False,
+                                unrelated: False}))
+    tree = StateTree()
+    for key in (TAP, other, unrelated):
+        tree.add_runtime_property(key, {"type": "bool", "value": True})
+    tree.enable_persistence(path)
+    tree.save_now()
+    assert tree.get_value(other) is False
+    assert json.loads(path.read_text()) == {
+        TAP_VALUE: True, other + "/value": False, unrelated: False,
+    }

@@ -160,12 +160,24 @@ class StateTree:
         if self._save_path.exists():
             self._load_saved_state()
 
+    @staticmethod
+    def _record_tap_key(path: str, prop_name: str) -> str | None:
+        """Coalesce only input tap aliases already accepted by _resolve_path."""
+        if prop_name == "RecordPreEffects":
+            parts = [part for part in path.split("/") if part]
+            if (len(parts) in (5, 6) and parts[0] == "devices"
+                    and parts[1].isdigit() and parts[2] == "inputs"
+                    and parts[3].isdigit() and parts[4] == prop_name):
+                return "/" + "/".join(parts[:5]) + "/value"
+        return None
+
     def _load_saved_state(self):
         """Load previously saved state and overlay onto current tree."""
         try:
             with open(self._save_path) as f:
                 saved = json.load(f)
             count = 0
+            restored_taps = set()
             for path, value in saved.items():
                 if self._restore_filter is not None and not self._restore_filter(path):
                     self._deferred_saved[path] = value
@@ -173,9 +185,20 @@ class StateTree:
                 resolved, prop_name = self._resolve_path(path)
                 if resolved is not None and prop_name is not None:
                     self._base.setdefault(path, resolved.get("value"))
+                    key = self._record_tap_key(path, prop_name)
+                    if key is not None:
+                        # Updating a dict key doesn't move it. Legacy alias
+                        # order cannot tell us which choice was made last.
+                        if (not isinstance(value, bool)
+                                or (key in restored_taps and self._dirty[key] is not value)):
+                            log.warning("Invalid or conflicting saved %s, using UAD MON", key)
+                            value = True
+                        restored_taps.add(key)
+                    else:
+                        count += 1
                     resolved["value"] = value
-                    self._dirty[path] = value
-                    count += 1
+                    self._dirty[key or path] = value
+            count += len(restored_taps)
             self.restored = count
             log.info("Restored %d saved values from %s", count, self._save_path)
         except (json.JSONDecodeError, OSError) as e:
@@ -523,7 +546,7 @@ class StateTree:
             log.debug("SET %s: %r → %r", path, old_value, value)
             # Track modified value for persistence
             self._base.setdefault(path, old_value)
-            self._dirty[path] = value
+            self._dirty[self._record_tap_key(path, prop_name) or path] = value
             self._schedule_save()
             # Notify hardware backend
             if hardware and self.on_set:
