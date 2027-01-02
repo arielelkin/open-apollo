@@ -131,7 +131,8 @@ MODULE_PARM_DESC(mkii_desktop_insert,
 
 static bool mkii_live_insert;
 module_param(mkii_live_insert, bool, 0444);
-MODULE_INFO(mkii_live_insert, "1");
+/* v2 allows the live profile to open on the existing MON and HP levels. */
+MODULE_INFO(mkii_live_insert, "2");
 /* The earlier desktop verifier checks for exactly "2". A four-lane
  * client must check the additional marker and the explicit parameter. */
 MODULE_INFO(mkii_live_lanes, "2");
@@ -5582,8 +5583,18 @@ bool ua_mkii_virtual_panel_ready(struct ua_device *ua, struct ua_mkii_check *che
 			return ua_mkii_refuse(check, "panel_clock");
 		if (UA_RB_PREAMP_48V(rb[0], 0) || UA_RB_PREAMP_48V(rb[0], 1))
 			return ua_mkii_refuse(check, "phantom");
-		/* Until duplex START the parked panel is sufficient. If the
-		 * running allowance is lost, keep its first failed predicate. */
+		if (UA_RB_MON_VOLUME(rb[2]) > 192)
+			return ua_mkii_refuse(check, "panel_volume");
+		/* Dynamic hosting opens empty Virtual strips. PCM admission
+		 * separately requires zero monitor sends and no instances.
+		 * Preserve the physical levels while the first pair opens,
+		 * without granting a live command or a transport restart. */
+		if (ua->host->mkii_live_insert && !ua->host->mkii_service_gen &&
+		    !READ_ONCE(a->mkii_stops) &&
+		    a->transport_gen == (a->transport_running ? 1 : 0))
+			return true;
+		/* Static inserts still require parked outputs until duplex
+		 * START. Keep the first failed predicate for diagnostics. */
 		if (!a->transport_running || a->transport_gen != 1)
 			why = "transport";
 		else if (READ_ONCE(a->running_subs) != (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)))
@@ -5591,8 +5602,7 @@ bool ua_mkii_virtual_panel_ready(struct ua_device *ua, struct ua_mkii_check *che
 		else if (READ_ONCE(a->mkii_stops))
 			why = "stop";
 		else
-			return UA_RB_MON_VOLUME(rb[2]) <= 192 ||
-			       ua_mkii_refuse(check, "panel_volume");
+			return true;
 	}
 	return ua_mkii_line_parked(rb[2]) || ua_mkii_refuse(check, why);
 }

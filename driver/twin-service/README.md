@@ -136,8 +136,15 @@ The four MIC/LINE and PAD writes require a native 48 kHz start. After an idle
 clock conversion they remain unavailable for that session. Gain, low cut,
 polarity and LINK remain available under the preamp edit conditions above.
 
-At startup the live insert profile still requires both outputs at minimum
-and MON muted. During use the `relay_mode parked_pair` profile accepts
+With `--live-inserts`, a native 48 kHz start preserves the physical MON
+and headphone levels and mute state. The live host starts with no effects.
+Both physical inputs and all Virtual channels must have zero monitor sends
+before PCM opens. Keep sources quiet and speakers off through startup as
+described above. Turn off ALT, talkback and both stored phantom supplies.
+Fixed inserts and a clock change still require both levels at minimum and
+MON muted.
+
+During use the `relay_mode parked_pair` profile accepts
 MIC/LINE and MIC PAD on either strip at any valid HP level and with any
 physical selector position. Either peer can remain on MIC. A confirmed
 input chain can stay in place. Mute MON at minimum, switch off both direct
@@ -281,8 +288,9 @@ Build `oa-live-desktop` alongside the existing VST3 and helper targets in
 the same configuration. Add `--live-inserts` to the service installation
 above, keeping `--legacy1176` and `--allow-preamp-relays`. Include each
 additional licensed profile with `--classic`. Use the same Console installer
-command as above. The installer checks the driver's live feature and
-binds the `desktop-live` permission to that exact module. Console starts the
+command as above. The installer requires `modinfo -F mkii_live_insert`
+to report revision 2 and binds the `desktop-live` permission to that exact
+module. Console starts the
 live host automatically. Choose the VST3 in the DAW. Remove the instance to
 free its lane. Bypass leaves the instance loaded.
 

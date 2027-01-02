@@ -119,6 +119,9 @@ class Install(Offline):
         with self.assertRaisesRegex(RuntimeError, "live insert driver"):
             install.write_tree(21, self.firmware, live_inserts=True, **opts)
         self.info["mkii_live_insert"] = "1"
+        with self.assertRaisesRegex(RuntimeError, "live insert driver"):
+            install.write_tree(21, self.firmware, live_inserts=True, **opts)
+        self.info["mkii_live_insert"] = "2"
         live = install.write_tree(21, self.firmware, live_inserts=True, **opts)
         self.assertEqual(live.keys(), install.installed_files(21).keys())
         self.assertEqual((self.root / "desktop-live").read_bytes(),
@@ -255,7 +258,7 @@ class Install(Offline):
         for name in (*install.HOST, *install.CLASSIC_HOST, *install.CHAIN_HOST):
             (engine / name).touch()
         self.use(patch.object(install, "insert_assets", return_value={}))
-        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1", mkii_live_insert="1",
+        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1", mkii_live_insert="2",
                          mkii_live_four="1", mkii_bx20st="1", mkii_live_direct="1")
         for name in (*profile.INSERT, "mkii_mic_gain", "mkii_preamp_edits", "mkii_live_insert",
                      "mkii_classic", "mkii_live_lanes", "mkii_live_direct"):
@@ -709,7 +712,7 @@ class Install(Offline):
                     **{f"{i}.bill": sha256(bytes([i])).hexdigest() for i in range(modules)}}
 
         self.use(patch.object(install, "classic_assets", side_effect=assets))
-        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1", mkii_live_insert="1",
+        self.info.update(mkii_relay_profile="1", mkii_desktop_insert="1", mkii_live_insert="2",
                          mkii_live_four="1", mkii_bx20st="")
         for name in (*profile.INSERT, "mkii_mic_gain", "mkii_preamp_edits", "mkii_live_insert",
                      "mkii_classic", "mkii_live_lanes"):

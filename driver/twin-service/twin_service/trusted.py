@@ -138,7 +138,7 @@ def check_module(path, *, allow_mic_gain=False, allow_preamp_edits=False, allow_
         need(allow_preamp_relays and INSERT.keys() <= names and info("mkii_desktop_insert") == "1",
              "unsupported desktop insert driver")
     if live_inserts:
-        need(insert and "mkii_live_insert" in names and info("mkii_live_insert") == "1",
+        need(insert and "mkii_live_insert" in names and info("mkii_live_insert") == "2",
              "unsupported live insert driver")
     if live_direct:
         need(live_inserts and "mkii_live_direct" in names and info("mkii_live_direct") == "1",

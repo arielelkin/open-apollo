@@ -130,11 +130,20 @@ VIRTUAL_SETUP = r'''
         dev.mixer_rb_data[0] |= BIT(3);
         assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO);
         dev.mixer_rb_data[0] = 64;
+        dev.mixer_rb_data[2] = 112 | (67 << 8);
+        if (!host.mkii_live_insert) {
+            assert(mkii_strips_start_store(NULL,NULL,pins,320) == -EIO);
+            dev.mixer_rb_data[2] = BIT(16);
+        }
     }
     assert(mkii_strips_start_store(NULL,NULL,pins,320) == 320);
     ua_strips_run(&dev);
     assert(ua_strips_live(&dev) && direct_calls == (desktop ? 4u + 2 * host.mkii_virtual : 2u));
     if (desktop) {
+        mutex_lock(&dev.lock);
+        assert(!ua_strips_mkii_monitor(&dev));
+        mutex_unlock(&dev.lock);
+        assert(dev.mixer_rb_data[2] == (host.mkii_live_insert ? (112 | (67 << 8)) : BIT(16)));
         struct ua_pool_usage usage[4];
         unsigned extra=host.mkii_virtual-1;
         const unsigned expected[] = {994,206+38*extra,32,17440+1024*extra};

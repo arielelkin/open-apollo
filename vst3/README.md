@@ -313,8 +313,9 @@ source at zero sample offset. Fast export lost the wet signal.
 1. With the Twin off, open Console. Live installations enable DAW effects
    automatically. On a [fixed 1176 installation](../driver/twin-service/README.md#optional-1176-for-daws),
    enable **1176 for DAWs** or select **1176LN Legacy** from the fixed titles.
-   The next cold start needs the internal clock already at 48 kHz, MON
-   muted at minimum, HP at minimum, phantom and alternate outputs off.
+   Start on the internal clock at 48 kHz with phantom, ALT and talkback
+   off. The live host preserves MON and HP levels. For a fixed insert,
+   mute MON and turn both MON and HP down to minimum before starting.
    Keep speakers off until the mixer and routes are ready. Check the
    Console header for the sample rate and DAW status.
 2. Select the Apollo input and output in the OS. Start Ardour normally

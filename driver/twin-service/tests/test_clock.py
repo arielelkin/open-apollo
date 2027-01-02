@@ -5,6 +5,7 @@ import re
 from unittest.mock import Mock, patch
 
 from twin_fakes import Offline, dsp_snapshot, endpoint, profile, slot, validation, worker
+from twin_service.insert import InsertLease, LiveInsertLease
 
 
 PANEL = """readback generation 12
@@ -131,6 +132,53 @@ class ClockStart(Offline):
         self.device.request("start")
         self.assertEqual(self.prime.read_bytes(), b"")
         self.assertTrue(self.strips.exists())
+
+    def native_insert(self, panel, *, dynamic=True):
+        self.events[-2] = self.events[-2].replace("44100", "48000")
+        self.install_snapshot(dsp_snapshot("idle", mixed_sent=(0,) * 7))
+        with patch.object(InsertLease, "load_bundle"):
+            self.device.insert = LiveInsertLease() if dynamic else InsertLease()
+        (self.device.proc / "mixer_state").write_text(panel)
+
+    def test_live_insert_preserves_native_levels_through_grant(self):
+        panel = PANEL.replace("raw 0 mute 1", "raw 112 mute 0").replace("raw 0 talk", "raw 67 talk")
+        self.native_insert(panel)
+        d = self.device
+        d.request("start")
+        self.assertEqual(self.prime.read_bytes(), b"")
+        self.assertTrue(self.strips.exists())
+        self.install_snapshot(dsp_snapshot("live", mixed_sent=(8, 5, 26, 3, 6, 0, 0)))
+        panel = panel.replace("monitor unknown", "monitor off")
+        (d.proc / "mixer_state").write_text(panel)
+        with patch.object(d.insert, "start", return_value=True):
+            d.grant()
+        self.assertEqual((d.proc / "mixer_state").read_text(), panel)
+
+    def test_live_insert_preserves_startup_guards(self):
+        for old, new, reason in (
+            ("phantom 0", "phantom 1", "live insert setup"),
+            ("talk 0", "talk 1", "live insert setup"),
+            ("altmon_select 0", "altmon_select 1", "live insert setup"),
+            ("raw 0 mute", "raw 193 mute", "invalid output level"),
+            ("raw 0 talk", "raw 193 talk", "invalid output level"),
+            ("monitor unknown", "monitor on", "ambiguous direct"),
+        ):
+            with self.subTest(field=old):
+                self.native_insert(PANEL.replace(old, new))
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    self.device.prepare_clock()
+        self.native_insert(PANEL.replace("raw 0 mute 1", "raw 112 mute 0"))
+        (self.device.proc / "period_irq").write_text(PERIODS.replace("timer_irqs 0", "timer_irqs 1"))
+        with self.assertRaisesRegex(RuntimeError, "earlier transport activity"):
+            self.device.prepare_clock()
+        self.assertFalse(self.strips.exists())
+        self.assertEqual(self.prime.read_bytes(), b"")
+
+    def test_static_insert_still_requires_parked_outputs(self):
+        self.native_insert(PANEL.replace("raw 0 mute 1", "raw 112 mute 0"), dynamic=False)
+        with self.assertRaisesRegex(RuntimeError, "muted monitor"):
+            self.device.request("start")
+        self.assertFalse(self.strips.exists())
 
     def test_disabled_change_retires_only_the_proven_never_started_driver(self):
         self.marker.unlink()

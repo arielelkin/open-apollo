@@ -247,6 +247,38 @@ static void reset(void)
 	}
 }
 
+static void live_start_panel_test(void)
+{
+	struct ua_audio *a = &unit.audio;
+
+	reset();
+	a->rate_acked = 48000;
+	sample(0x201);
+	unit.mixer_rb_seen = true;
+	unit.mixer_rb_data[2] = 112 | (67 << 8);
+	host.mkii_desktop_insert = true;
+	mutex_lock(&unit.lock);
+	assert(!ua_mkii_virtual_panel_ready(&unit, NULL)); /* static */
+	host.mkii_live_insert = true;
+	assert(ua_mkii_virtual_panel_ready(&unit, NULL));
+	unit.mixer_rb_data[2] = 193;
+	assert(!ua_mkii_virtual_panel_ready(&unit, NULL));
+	unit.mixer_rb_data[2] = 112;
+	unit.mixer_rb_data[0] = BIT(3);
+	assert(!ua_mkii_virtual_panel_ready(&unit, NULL));
+	unit.mixer_rb_data[0] = 0;
+	a->transport_running = true;
+	a->transport_gen = 1;
+	a->running_subs = BIT(UA_DIR_PLAY);
+	assert(ua_mkii_virtual_panel_ready(&unit, NULL)); /* second PCM joins */
+	a->mkii_stops = 1;
+	assert(!ua_mkii_virtual_panel_ready(&unit, NULL));
+	a->mkii_stops = 0;
+	a->transport_gen = 2;
+	assert(!ua_mkii_virtual_panel_ready(&unit, NULL));
+	mutex_unlock(&unit.lock);
+}
+
 static void insert_ready_test(void)
 {
 	reset();
@@ -362,6 +394,7 @@ static void inventory_test(void)
 int main(void)
 {
 	inventory_test();
+	live_start_panel_test();
 	insert_ready_test();
 	reset();
 	uid = 1000;

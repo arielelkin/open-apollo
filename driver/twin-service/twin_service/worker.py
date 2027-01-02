@@ -399,7 +399,8 @@ class Device:
             self.bound()
             self.idle()
             self.active_seat()
-            validation.idle_panel((self.proc / "mixer_state").read_text(), True, parked=True)
+            validation.idle_panel((self.proc / "mixer_state").read_text(), True,
+                                  parked=not self.insert.dynamic, live_insert=self.insert.dynamic)
         self.private()
         self.granted = list(self.nodes)
         run("/usr/bin/setfacl", "-m", f"u:{self.uid}:rw-", *self.granted)
@@ -522,11 +523,12 @@ class Device:
         self.bound()
         self.idle()
         clock = self.journal(stopped, preflight=preflight, priming=priming)
-        parked = (clock != validation.NATIVE and not (live or stopped)
-                  or self.insert is not None and not shutdown)
+        clock_setup = clock != validation.NATIVE and not (live or stopped)
+        insert_start = self.insert is not None and not shutdown
         self.private()
         mixer = (self.proc / "mixer_state").read_text()
-        started = validation.idle_periods((self.proc / "period_irq").read_text(), pristine=parked)
+        started = validation.idle_periods((self.proc / "period_irq").read_text(),
+                                          pristine=clock_setup or insert_start)
         need(shutdown or not started, "unexpected earlier transport")
         validation.control_count(mixer, started=started)
         validation.desktop_layout((self.proc / "io_map").read_text(), insert=self.insert is not None,
@@ -535,7 +537,9 @@ class Device:
             need(live != stopped, "invalid shutdown phase")
         else:
             self.active_seat()
-        validation.idle_panel(mixer, live, parked=parked)
+        validation.idle_panel(mixer, live,
+                              parked=clock_setup or (insert_start and not self.insert.dynamic),
+                              live_insert=insert_start and self.insert.dynamic)
         validation.state(
             *((self.proc / name).read_text() for name in ("clock", "dsp_state", "plugin_host")),
             live,

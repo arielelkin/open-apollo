@@ -890,20 +890,23 @@ def input_ready(text, index, *, loading, editing=False):
     return all(s[2] == "0" for s in switches) and (index == 1 or inputs[0][3] == "0")
 
 
-def idle_panel(text, live, *, parked=False):
+def idle_panel(text, live, *, parked=False, live_insert=False):
     """Validate cached panel readings and idle sends, preserving physical settings."""
 
     need("invalid mixer readback" not in text and "no mixer readback" not in text, "bad readback")
     panel_fields(text, "readback", r"generation [1-9][0-9]*")
     panel_fields(text, "headphone_focus", "(?:monitor|headphone|unset)")
     panel_fields(text, "selected_input", "[01]")
-    panel_fields(text, "altmon_select", "[0-3]")
+    (alt,) = panel_fields(text, "altmon_select", "([0-3])")
     panel_fields(text, "direct", "monitor off" if live else "monitor unknown")
     (mon,) = panel_fields(text, r"monitor[ \t]+raw", r"([0-9]{1,3}) mute [01] dim [01] mono [01]")
     (hp,) = panel_fields(text, "headphone", r"raw ([0-9]{1,3}) talk [01]")
     need(max(int(mon[1]), int(hp[1])) <= 192, "invalid output level")
     panel_fields(text, "meter words", r"[0-9a-f]{8} [0-9a-f]{8}")
     _, inputs = preamp_fields(text)
+    if live_insert:
+        need(alt[1] == "0" and "talk 0" in hp[0] and all("phantom 0" in row[0] for row in inputs),
+             "live insert setup requires ALT, talkback and phantom off")
     if parked:
         need("raw 0 mute 1 dim 0 mono 0" in mon[0] and "raw 0 talk 0" in hp[0]
              and all("phantom 0" in source[0] for source in inputs),

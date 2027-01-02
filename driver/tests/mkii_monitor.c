@@ -95,6 +95,7 @@ static struct ua_plugin_host {
 	struct { u32 regs[11]; bool quarantined; } dsp[2];
 	u8 mkii_virtual;
 	bool mkii_desktop_insert, mkii_live_insert, mkii_live_direct, mkii_live_inputs;
+	u32 mkii_service_gen;
 	bool mkii_failed, xact_leaked, fence[2];
 	struct ua_strips *strips;
 } host;

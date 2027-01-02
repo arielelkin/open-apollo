@@ -37,6 +37,7 @@ def test_clock_lifetime():
     probe = csrc.extract(core, 'static int ua_probe(')
     assert 'MODULE_INFO(mkii_relay_profile, "1");' in core
     assert 'MODULE_INFO(mkii_desktop_insert, "1");' in core
+    assert 'MODULE_INFO(mkii_live_insert, "2");' in core
     assert 'module_param(mkii_desktop_insert, bool, 0444);' in core
     assert 'ua_mkii_clock_profile()' in probe.split('dev_attr_mkii_clock_48k')[0]
     remove = csrc.extract(core, 'static void ua_remove(')

@@ -258,7 +258,7 @@ class Session(Offline):
             "parm": "\n".join(sorted(self.module_params)),
             "depends": ",".join(self.dependencies),
             "mkii_relay_profile": self.relay_profile,
-            "mkii_desktop_insert": "1", "mkii_live_insert": "1", "mkii_live_lanes": "2",
+            "mkii_desktop_insert": "1", "mkii_live_insert": "2", "mkii_live_lanes": "2",
             "mkii_live_four": "1", "mkii_live_direct": "1",
             **getattr(self, "pair_markers", {}),
             "mkii_grid": "1", "mkii_ampeg": getattr(self, "ampeg_marker", ""),
