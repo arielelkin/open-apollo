@@ -122,28 +122,33 @@ Never replay the request. Before stopping either stream, physically mute
 MON and lower both levels. The readback reports device settings, it cannot
 establish analog silence.
 
-## Optional MIC and LINE gain
+## Optional physical preamp controls
 
-The [gain extension](../driver/TWIN-MKII.md#optional-mic-and-line-gain)
+The [preamp extension](../driver/TWIN-MKII.md#optional-mic-and-line-gain-low-cut-and-polarity)
 uses the same observer, lease and connection as output control. This path
 has software coverage only. Keep the outputs isolated for initial validation.
 
-Enable the matching `mkii_outputs=1 mkii_gains=1` driver profile and add
-`--panel-gains` to the observer's `--panel-outputs` invocation. This selects
-the single `Twin MkII Panel` control. An older or mismatched installation
+Enable the matching `mkii_outputs=1 mkii_preamps=1` driver profile and add
+`--panel-preamps` to the observer's `--panel-outputs` invocation. This selects
+the single `Twin MkII Preamps` control. An older or mismatched installation
 cannot fall back to another control. Both layouts bind each available knob
 to its physical input and current source. Changing the hardware focus is
 unnecessary. The hardware highlight and the keyboard target are separate.
 
-To request 37 dB on the current source of physical input 1, use
+Both layouts can also change low cut and polarity on inputs that offer
+them. The CLI takes an explicit state. For example, these requests set
+input 1 to 37 dB, enable low cut on input 2 and restore normal polarity
+on input 1.
 
 ```sh
 python3 tools/oa-daemon-client.py --engine-socket "$path" panel --set-gain 1 37 --json
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --set-preamp 2 lowcut on --json
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --set-preamp 1 phase off --json
 ```
 
 Channels start at 1. Gain changes use whole dB from 10 through 65. A LINE
 reading of zero can be a starting point. Turning down there sends nothing.
 The first upward step requests 10 dB. The controller checks the reported
 source, available preamps and readback again before continuing a gesture.
-The response confirms the device's GainC field. It cannot verify the
+A gain response confirms the device's GainC field. It cannot verify the
 analog level, the other gain fields or channel isolation.

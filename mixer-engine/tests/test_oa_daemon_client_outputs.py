@@ -87,8 +87,10 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
             await sampled.wait()
             field = {1: "monitor_level_raw", 2: "monitor_mute", 5: "hp1_level_raw",
                      6: "monitor_dim", 7: "monitor_mono",
-                     8: "preamp_0_gain", 9: "preamp_1_gain"}[operation]
-            values[field] = bool(target) if operation in (2, 6, 7) else target
+                     8: "preamp_0_gain", 9: "preamp_1_gain",
+                     12: "preamp_0_lowcut", 13: "preamp_1_lowcut",
+                     14: "preamp_0_phase", 15: "preamp_1_phase"}[operation]
+            values[field] = bool(target) if operation in (2, 6, 7, 12, 13, 14, 15) else target
             if operation in (8, 9):
                 values[field + "_raw"] = target - 9
             if operation == 1:
@@ -105,7 +107,7 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
             asyncio.run_coroutine_threadsafe(finish_write(operation, target), loop).result(timeout=2)
             return True
 
-        async with PanelOutputs(observer, path, write, gains=console == "gains") as owner:
+        async with PanelOutputs(observer, path, write, preamps=console == "gains") as owner:
             service = asyncio.create_task(observer.start())
             try:
                 while observer.server is None or not owner.server.is_serving():
@@ -129,6 +131,14 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
                         "device": "0", "result": "confirmed",
                         "snapshot": {"/devices/0/inputs/0/preamps/0/Gain/value": 37.0},
                     }
+                    for lane, field, enabled in ((2, "LowCut", False), (1, "Phase", True)):
+                        out = await run_client(sys.executable, "-B", TOOL, "--engine-socket", path,
+                                               "panel", "--set-preamp", str(lane), field.lower(),
+                                               "on" if enabled else "off", "--json")
+                        reading = f"/devices/0/inputs/{lane - 1}/preamps/0/{field}/value"
+                        assert json.loads(out) == {
+                            "device": "0", "result": "confirmed", "snapshot": {reading: enabled},
+                        }
                     # The next presenter starts on the previous one's last
                     # measured result. A downward step at zero must do nothing.
                     for layout, before, line in (("panel", 37, 10), ("console", 36, 11)):
@@ -144,6 +154,21 @@ await text {line} dB
 drag panel:Gain(0) 0 5 1
 await controls ready
 await text {before - 1} dB
+await hits panel:LowCut(1) 1
+click panel:LowCut(1)
+await controls ready
+await hits panel:Phase(0) 1
+click panel:Phase(0)
+await controls ready
+""")
+                        if layout == "console":
+                            with script.open("a") as drive:
+                                drive.write("""rclick /devices/0/inputs/0:PreampPlate
+menu Phase
+await controls ready
+rclick /devices/0/inputs/1:PreampPlate
+menu Low Cut
+await controls ready
 """)
                         await run_client(binary, "--engine-socket", path, "--writes",
                                          "--layout", layout, "--drive", script, env=env)
@@ -225,7 +250,9 @@ await text MON MUTE
     if console == "artwork":
         assert changes == [(5, 47), (1, 30), (7, 0), (2, 1)]
     elif console == "gains":
-        assert changes == [(5, 47), (8, 37), (9, 10), (8, 36), (9, 11), (8, 35)]
+        assert changes == [(5, 47), (8, 37), (13, 0), (14, 1),
+                           (9, 10), (8, 36), (13, 1), (14, 0),
+                           (9, 11), (8, 35), (13, 0), (14, 1), (14, 0), (13, 1)]
     elif console == "override":
         assert changes[0] == (5, 47)
         assert len(changes) == 2 and changes[1][0] == 1 and changes[1][1] > 4

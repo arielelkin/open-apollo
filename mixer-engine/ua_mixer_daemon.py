@@ -5206,12 +5206,12 @@ class PanelObserver(MixerDaemon):
 
 
 def observe_panel(card, port, trace=False, *, engine_socket=None, panel_outputs=False,
-                  panel_gains=False):
+                  panel_preamps=False):
     import tempfile
     from panel_readback import Panel
 
-    if panel_gains and not panel_outputs:
-        raise ValueError("--panel-gains requires --panel-outputs")
+    if panel_preamps and not panel_outputs:
+        raise ValueError("--panel-preamps requires --panel-outputs")
     if panel_outputs and engine_socket is None:
         raise ValueError("--panel-outputs requires --engine-socket")
     with tempfile.TemporaryDirectory(prefix="oa-observer-") as tmp:
@@ -5230,10 +5230,10 @@ def observe_panel(card, port, trace=False, *, engine_socket=None, panel_outputs=
         monitor = observer.monitor
         return isinstance(monitor, (PanelOutputs, PanelMute)) and monitor.output_ready()
 
-    with control(card, observer.source, outputs=panel_outputs, gains=panel_gains,
+    with control(card, observer.source, outputs=panel_outputs, preamps=panel_preamps,
                  output_ready=output_ready) as write:
         if panel_outputs:
-            monitor = PanelOutputs(observer, engine_socket, write, gains=panel_gains)
+            monitor = PanelOutputs(observer, engine_socket, write, preamps=panel_preamps)
         else:
             monitor = PanelMute(observer, engine_socket, write)
         asyncio.run(run_with_monitor(monitor))
@@ -5289,9 +5289,9 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     parser.add_argument("--panel-outputs", action="count", default=0,
                         help="With --engine-socket, enable full-range MON and HP levels, "
                              "mute, DIM and MONO (requires mkii_outputs=1)")
-    parser.add_argument("--panel-gains", action="count", default=0,
-                        help="With --panel-outputs, enable physical gain on eligible "
-                             "MIC and LINE inputs (requires mkii_gains=1)")
+    parser.add_argument("--panel-preamps", action="count", default=0,
+                        help="With --panel-outputs, enable gain, low cut and polarity on "
+                             "eligible MIC and LINE inputs (requires mkii_preamps=1)")
     hardware_mode.add_argument("--no-hardware", action="store_true",
                                help="Software-only mode (no hardware writes)")
     hardware_mode.add_argument("--require-hardware", action="store_true",
@@ -5381,9 +5381,9 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     parser.add_argument("--factory-presets-dir", type=Path,
                         help="Read-only factory .fxp/.uadchannel directory")
     args = parser.parse_args()
-    if args.panel_gains and (not args.panel_outputs or args.panel_gains != 1
-                             or "--panel-gains" not in sys.argv[1:]):
-        parser.error("use --panel-gains once with --panel-outputs")
+    if args.panel_preamps and (not args.panel_outputs or args.panel_preamps != 1
+                                or "--panel-preamps" not in sys.argv[1:]):
+        parser.error("use --panel-preamps once with --panel-outputs")
     if args.panel_outputs and (args.engine_socket is None or args.panel_outputs != 1
                                or "--panel-outputs" not in sys.argv[1:]):
         parser.error("use --panel-outputs once with --engine-socket")
@@ -5397,7 +5397,7 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
             parser.error("spell out --engine-socket to enable local panel controls")
     if args.observe_panel is not None:
         allowed = {"observe_panel", "engine_socket", "port", "host",
-                   "panel_outputs", "panel_gains", "verbose", "trace", "no_helper", "no_ws",
+                   "panel_outputs", "panel_preamps", "verbose", "trace", "no_helper", "no_ws",
                    "no_bonjour", "no_ua_catalogue"}
         for key, value in vars(args).items():
             if key not in allowed and value != parser.get_default(key):
@@ -5409,7 +5409,7 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
         try:
             observe_panel(args.observe_panel, port, args.trace,
                           engine_socket=args.engine_socket, panel_outputs=bool(args.panel_outputs),
-                          panel_gains=bool(args.panel_gains))
+                          panel_preamps=bool(args.panel_preamps))
         except KeyboardInterrupt:
             pass
         except (OSError, ValueError) as exc:

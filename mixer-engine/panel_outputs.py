@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Explicit Twin MkII DUO output and gain controls on the local observer socket."""
+"""Explicit Twin MkII DUO output and preamp controls on the local observer socket."""
 import asyncio
 import json
 import logging
@@ -22,11 +22,22 @@ OUTPUTS = {
     "dim": (6, "monitor_dim", 1),
     "mono": (7, "monitor_mono", 1),
 }
+# One mask bit enables all three operations on that physical input.
+PREAMPS = (
+    {"Gain": "gain1", "LowCut": "lowcut1", "Phase": "phase1"},
+    {"Gain": "gain2", "LowCut": "lowcut2", "Phase": "phase2"},
+)
 GAINS = {
     "gain1": (8, "preamp_0_gain", 65),
     "gain2": (9, "preamp_1_gain", 65),
 }
-ACTIONS = {**OUTPUTS, **GAINS}
+ACTIONS = {
+    **OUTPUTS, **GAINS,
+    "lowcut1": (12, "preamp_0_lowcut", 1),
+    "lowcut2": (13, "preamp_1_lowcut", 1),
+    "phase1": (14, "preamp_0_phase", 1),
+    "phase2": (15, "preamp_1_phase", 1),
+}
 
 
 def _now():
@@ -51,9 +62,9 @@ class PanelOutputs(LocalMonitor):
     profile_type = TwinMkII
     metadata = dict(panel_backend="engine-v1")
 
-    def __init__(self, observer, path, write, *, gains=False):
+    def __init__(self, observer, path, write, *, preamps=False):
         super().__init__(observer, path, write)
-        self.gains = gains
+        self.preamps = preamps
         self.gain_mask = None
         mon = observer.profile.mon
         self.actions = {
@@ -63,9 +74,10 @@ class PanelOutputs(LocalMonitor):
             mon + "/DimOn/value": "dim",
             mon + "/MixToMono/value": "mono",
         }
-        if gains:
-            for base, key in zip(observer.profile.inputs, GAINS, strict=True):
-                self.actions[base + "/preamps/0/Gain/value"] = key
+        if preamps:
+            for base, fields in zip(observer.profile.inputs, PREAMPS, strict=True):
+                for name, key in fields.items():
+                    self.actions[f"{base}/preamps/0/{name}/value"] = key
         for path, action in self.actions.items():
             observer.state.get_prop_dict(path)["panel_action"] = action
         self.sample_ns = 0
@@ -93,11 +105,13 @@ class PanelOutputs(LocalMonitor):
         self.baseline = values.copy()
         self.generation = self.observer.source.generation
         keys = list(OUTPUTS)
-        if self.gains:
+        if self.preamps:
             self.gain_mask = self.observer.source.gain_mask
-            keys.extend(key for i, key in enumerate(GAINS) if self.gain_mask & (1 << i))
+            for i, fields in enumerate(PREAMPS):
+                if self.gain_mask & (1 << i):
+                    keys.extend(fields.values())
         self.offered_keys = keys
-        self._offer(" ".join([nonce, "mixer" if self.gains else "outputs", *keys]))
+        self._offer(" ".join([nonce, "mixer" if self.preamps else "outputs", *keys]))
 
     def sample(self, values):
         if self.invalid:
@@ -107,7 +121,7 @@ class PanelOutputs(LocalMonitor):
         gap = now - self.sample_ns >= OUTPUT_MAX_AGE_NS
         self.sample_ns = source.sample_ns
         valid = (self._live(now) and source.generation < 1 << 63
-                 and (not self.gains or source.gain_mask is not None)
+                 and (not self.preamps or source.gain_mask is not None)
                  and self.observer.profile.can_control_outputs(values))
         if self.busy:
             self.lost |= gap or not valid
@@ -115,7 +129,7 @@ class PanelOutputs(LocalMonitor):
         elif not valid or not source.outputs_since:
             self.withdraw()
         elif (gap or not self.offer or source.outputs_since > self.generation
-              or (self.gains and self.gain_mask != source.gain_mask)
+              or (self.preamps and self.gain_mask != source.gain_mask)
               or self.baseline != values):
             self._grant(values, secrets.token_hex(16))
 
@@ -124,7 +138,7 @@ class PanelOutputs(LocalMonitor):
         source = self.observer.source
         if not self.started:
             self.lost |= (values != self.baseline or
-                          (self.gains and self.gain_mask != source.gain_mask) or
+                          (self.preamps and self.gain_mask != source.gain_mask) or
                           not 0 < source.outputs_since <= self.generation)
             return
         # The driver records even a manual change and return between polls.
@@ -132,7 +146,7 @@ class PanelOutputs(LocalMonitor):
         physical = source.manual_generation > self.generation
         self.changed |= physical
         # A busy driver suppresses all capabilities until the post completes.
-        if self.gains and source.outputs_since and self.gain_mask != source.gain_mask:
+        if self.preamps and source.outputs_since and self.gain_mask != source.gain_mask:
             self.changed = True
         if all(values[k] == self.target[k] for k in self.fields):
             self.seen = True
@@ -154,7 +168,7 @@ class PanelOutputs(LocalMonitor):
 
     def output_ready(self):
         return (self._live(_now()) and not (self.busy and self.lost)
-                and (not self.gains or self.gain_mask == self.observer.source.gain_mask)
+                and (not self.preamps or self.gain_mask == self.observer.source.gain_mask)
                 and 0 < self.observer.source.outputs_since <= self.generation)
 
     def _dispatch(self, operation, target, deadline):

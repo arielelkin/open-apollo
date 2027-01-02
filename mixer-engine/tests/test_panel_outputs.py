@@ -28,6 +28,8 @@ HP = BASE.replace("raw 44", "raw 192")
 MIXER = BASE + "gains mask 3 raw 29 30\n"
 GAIN1 = "/devices/0/inputs/0/preamps/0/Gain/value"
 GAIN2 = "/devices/0/inputs/1/preamps/0/Gain/value"
+LANE1 = " gain1 lowcut1 phase1"
+LANE2 = " gain2 lowcut2 phase2"
 GAIN65 = MIXER.replace("gain 38", "gain 65").replace("raw 29", "raw 56")
 
 
@@ -553,21 +555,23 @@ def test_engine_without_output_opt_in_stays_mute_only(session):
 
 def test_mixer_profile_and_per_lane_eligibility(session):
     async def run():
-        async with session(initial=MIXER, gains=True) as ctl:
+        async with session(initial=MIXER, preamps=True) as ctl:
             state = ctl.observer.state
             prop = state.get_prop_dict(ctl.property_path)
             assert prop["panel_backend"] == "engine-v1" and "panel_mute_only" not in prop
             client = peer(ctl)
-            for mask, keys in [(3, " gain1 gain2"), (2, " gain2"), (1, " gain1"), (0, "")]:
+            for mask, keys in [(3, LANE1 + LANE2), (2, LANE2), (1, LANE1), (0, "")]:
                 old = ctl.offer
                 sample = MIXER.replace("mask 3", f"mask {mask}")
                 advance(ctl, sample)
                 assert (old == ctl.offer) == (mask == 3)
                 assert ctl.offer[32:] == " mixer level mute hp dim mono" + keys
-                for path, key in [(GAIN1, "gain1"), (GAIN2, "gain2")]:
-                    info = state.get_prop_dict(path)
-                    assert info["panel_action"] == key and info["readonly"] and info["panel_readback"]
-                    assert info["type"] == "float"
+                for channel, path in enumerate((GAIN1, GAIN2), 1):
+                    for name in ("Gain", "LowCut", "Phase"):
+                        info = state.get_prop_dict(path.replace("Gain", name))
+                        assert info["panel_action"] == f"{name.lower()}{channel}"
+                        assert info["readonly"] and info["panel_readback"]
+                        assert info["type"] == ("float" if name == "Gain" else "bool")
             send(ctl, client, edit(ctl, GAIN1, "38.0", "65.0"))
             assert reply(client)["error"] == "openapollo.panel_declined"
             advance(ctl, BASE)
@@ -588,7 +592,7 @@ def test_gain_and_output_use_one_grant_and_exact_receipts(session):
     async def run():
         initial = MIXER.replace("gain 39", "gain 0").replace("29 30", "29 0")
         initial = initial.replace("unset", "headphone").replace("raw 44", "raw 192")
-        async with session(initial=initial, gains=True) as ctl:
+        async with session(initial=initial, preamps=True) as ctl:
             client, other = peer(ctl), peer(ctl)
             state = ctl.observer.state
             mute = ctl.observer.profile.mon + "/Mute/value"
@@ -616,7 +620,7 @@ def test_gain_and_output_use_one_grant_and_exact_receipts(session):
                 assert not ctl.offer and not ctl.pending.done()
                 advance(ctl, sample, since=generation + 1)
                 await ctl.task
-                assert ctl.offer[32:] == " mixer level mute hp dim mono gain1 gain2"
+                assert ctl.offer[32:] == " mixer level mute hp dim mono" + LANE1 + LANE2
                 assert ctl.offer[:32] != nonce
                 params = dict(if_panel=nonce, expected=json.dumps(before), until_ns=str(deadline),
                               func_id=7, next_panel=ctl.offer[:32])
@@ -636,7 +640,7 @@ def test_gain_and_output_use_one_grant_and_exact_receipts(session):
 
 def test_gain_refuses_bad_types_ranges_paths_and_unsafe_samples(session):
     async def run():
-        async with session(initial=MIXER, gains=True) as ctl:
+        async with session(initial=MIXER, preamps=True) as ctl:
             client = peer(ctl)
             line = edit(ctl, GAIN1, "38.0", "65.0")
             for bad in ["0.0", "-0.0", "9.0", "66.0", "10.5", "true", "65", "65.00", "6.5e1", '"65.0"']:
@@ -662,7 +666,7 @@ def test_gain_refuses_bad_types_ranges_paths_and_unsafe_samples(session):
 @pytest.mark.parametrize("reason", ["source", "mask", "hidden", "stalled"])
 def test_gain_dispatch_rechecks_queued_gesture(session, monkeypatch, reason):
     async def run():
-        async with session(initial=MIXER, gains=True) as ctl:
+        async with session(initial=MIXER, preamps=True) as ctl:
             client = peer(ctl)
 
             async def delay(fn, *args):
@@ -690,7 +694,7 @@ def test_gain_dispatch_rechecks_queued_gesture(session, monkeypatch, reason):
 @pytest.mark.parametrize("motion", ["none", "peer", "focus", "capability", "alias", "stalled"])
 def test_gain_during_ioctl_and_receipt(session, monkeypatch, motion):
     async def run():
-        async with session(initial=MIXER, gains=True) as ctl:
+        async with session(initial=MIXER, preamps=True) as ctl:
             client = peer(ctl)
             if motion == "stalled":
                 # Hold the reply while the panel keeps advancing.
@@ -733,4 +737,77 @@ def test_gain_during_ioctl_and_receipt(session, monkeypatch, motion):
             else:
                 assert reply(client)["error"] == "openapollo.panel_changed"
                 assert not ctl.invalid and not ctl.offer
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("channel,gain", [(1, GAIN1), (2, GAIN2)])
+@pytest.mark.parametrize("name,first_op", [("LowCut", 12), ("Phase", 14)])
+def test_switches_require_eligible_lane_and_two_observations(session, channel, gain, name, first_op):
+    path = gain.replace("Gain", name)
+    initial = MIXER.replace("gain 39", "gain 0").replace("29 30", "29 0")
+    before = channel == 2
+    flipped = initial.replace(f"{name.lower()} {int(before)}", f"{name.lower()} {int(not before)}")
+
+    async def run():
+        async with session(initial=initial, preamps=True) as ctl:
+            client = peer(ctl)
+            for value, sample in [(before, flipped), (not before, initial)]:
+                nonce, gen = ctl.offer[:32], ctl.generation
+                line = edit(ctl, path, json.dumps(value), json.dumps(not value))
+                send(ctl, client, line)
+                await wait_pending(ctl)
+                ctl.write.assert_called_once_with(first_op + channel - 1, int(not value), gen,
+                                                  panel_readback.time.now + 2_000_000_000)
+                advance(ctl, sample, since=gen + 1)
+                assert not ctl.offer and not ctl.pending.done()
+                advance(ctl, sample, since=gen + 1)
+                await ctl.task
+                assert ctl.offer and ctl.offer[:32] != nonce
+                assert reply(client)["parameters"]["next_panel"] == ctl.offer[:32]
+                assert reply(client)["data"] is (not value)
+                assert ctl.observer.state.get_value(path) is (not value)
+                ctl.write.reset_mock()
+            advance(ctl, initial.replace("mask 3", f"mask {3 - channel}"), since=ctl.generation)
+            send(ctl, client, edit(ctl, path, json.dumps(before), json.dumps(not before)))
+            assert reply(client)["error"] == "openapollo.panel_declined"
+            ctl.write.assert_not_called()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("preamps", [False, True])
+def test_switches_require_explicit_permission_and_literal_booleans(session, preamps):
+    async def run():
+        async with session(initial=MIXER, preamps=preamps) as ctl:
+            client = peer(ctl)
+            path = GAIN1.replace("Gain", "Phase")
+            assert ("panel_action" in ctl.observer.state.get_prop_dict(path)) is preamps
+            for before, target in [("0", "true"), ("false", "1.0"), ("false", '"true"'),
+                                   ("false", "false"), ("true", "false")]:
+                send(ctl, client, edit(ctl, path, before, target))
+                assert reply(client)["error"] == "openapollo.panel_declined"
+                advance(ctl, MIXER)
+            for name in ("Pad", "48V", "HiZ", "phase", "Phase/value", "GainTapered"):
+                send(ctl, client, edit(ctl, path.replace("Phase", name), "false", "true"))
+                assert reply(client)["error"] == "openapollo.panel_declined"
+            if not preamps:
+                send(ctl, client, edit(ctl, path, "false", "true"))
+                assert reply(client)["error"] == "openapollo.panel_declined"
+            ctl.write.assert_not_called()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("old,new", [("line 0", "line 1"), ("mask 3", "mask 2"), ("phase 0", "phase 1")])
+def test_switch_interruption_prevents_continuation(session, old, new):
+    async def run():
+        async with session(initial=MIXER, preamps=True) as ctl:
+            client = peer(ctl)
+            send(ctl, client, edit(ctl, GAIN1.replace("Gain", "LowCut"), "false", "true"))
+            await wait_pending(ctl)
+            target = MIXER.replace("lowcut 0", "lowcut 1")
+            advance(ctl, target.replace(old, new), since=44)
+            advance(ctl, target, since=44)
+            await ctl.task
+            assert reply(client)["error"] == "openapollo.panel_changed"
+            assert not ctl.invalid and not ctl.offer
+            ctl.write.assert_called_once()
     asyncio.run(run())
