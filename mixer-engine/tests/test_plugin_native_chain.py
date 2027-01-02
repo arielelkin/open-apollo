@@ -308,6 +308,61 @@ def delay_model():
     return state, helper, driver, backend, PluginTransactions(backend.publisher, backend)
 
 
+def latency_sources(samples):
+    return {'insert': SimpleNamespace(descriptor_latency_samples=samples)}
+
+
+@pytest.mark.parametrize('retained', [(0, 1), (0, 1, 2, 3)])
+def test_retained_plan_empty_mon_rec_and_independent_group(retained):
+    state, _, driver, backend, _ = delay_model()
+    count = len(retained)
+    plain = (200,)*count, (0,)*count, (256,)*count
+    _, empty = backend._plan_inputs('Medium', {}, retained)
+    assert empty == plain
+    sources = {(0,): latency_sources(31)}
+    for pre, record in [(True, 200), (False, 169)]:
+        _, vectors = backend._plan_inputs('Medium', sources, retained, {(0,): pre})
+        assert vectors == ((record,) + (200,)*(count-1), (0,) + (31,)*(count-1), (256,)*count)
+    state.add_runtime_property('/devices/0/inputs/0/DelayCompGroup', {'type': 'int', 'value': -1})
+    _, independent = backend._plan_inputs('Medium', sources, retained, {(0,): True})
+    assert independent == plain
+    assert not driver.calls
+
+
+@pytest.mark.parametrize('retained', [(0, 1), (0, 1, 2, 3)])
+def test_linked_inputs_align_to_virtual_chain_without_virtual_strip_writes(retained):
+    _, _, driver, backend, _ = delay_model()
+    sources = {(14, 15): latency_sources(231), (0, 1): latency_sources(31)}
+    inputs, vectors = backend._plan_inputs('Medium', sources, retained, {(0, 1): True})
+    assert [item.channels for item in inputs] == [(14, 15), (0, 1)] + [(c,) for c in retained[2:]]
+    assert inputs[0].overloaded and inputs[0].required == 231
+    assert vectors == ((200,)*len(retained), (169, 169) + (200,)*(len(retained)-2), (256,)*len(retained))
+    off, vectors = backend._plan_inputs('Off', sources, retained)
+    assert not any(item.overloaded for item in off)
+    assert vectors == ((0,)*len(retained),)*3
+    assert not driver.calls
+
+
+@pytest.mark.parametrize('retained', [(), [0, 1], (False, 1), (0, 1.0), (1, 0), (0, 2), (0, 1, 2), (0, 1, 2, 2)])
+def test_retained_plan_rejects_ambiguous_layout(retained):
+    _, _, driver, backend, _ = delay_model()
+    with pytest.raises(ValueError):
+        backend._plan_inputs('Medium', {}, retained)
+    assert not driver.calls
+
+
+def test_retained_plan_rejects_absent_overlapping_missing_or_duplicate_inputs():
+    _, _, driver, backend, _ = delay_model()
+    for layouts in [((2,),), ((0, 1), (1,))]:
+        with pytest.raises(ValueError):
+            backend._plan_inputs('Medium', {key: latency_sources(0) for key in layouts}, (0, 1))
+    inputs, _ = backend._plan_inputs('Medium', {}, (0, 1))
+    for malformed in (inputs[:1], inputs + inputs[:1]):
+        with pytest.raises(ValueError):
+            backend._strip_vectors(malformed, (0, 1))
+    assert not driver.calls
+
+
 def test_compensation_rebuilds_all_chains_and_plain_strips_preserving_ids_and_controls():
     state, helper, driver, backend, tx = delay_model()
     for first in (0, 2):
@@ -341,12 +396,15 @@ def test_compensation_known_mismatch_restores_whole_previous_graph(failure):
     for first in (0, 2):
         assert tx.load(slot(0, first), 'first').committed
     old, strips = dict(backend._leases), driver.strips
+    active = tx.current_remote_handle(slot(0, 0))
+    assert active is not None
     if failure == 'candidate_read': driver.mismatch = True
     if failure == 'strip_read': driver.strip_mismatch = True
     if failure == 'activated_read': driver.after_swap_mismatch = True
     outcome = backend.set_compensation('Long')
     assert outcome.status is Outcome.FAILED
     assert backend._leases == old and driver.strips == strips
+    assert tx.current_remote_handle(slot(0, 0)) is active
     assert set(driver.memory) == driver.active == {lease.native.handle for lease in old.values()}
     assert backend.compensation_setting == 'Medium' and not backend._compensating
 
@@ -396,6 +454,7 @@ def test_nonzero_insert_realigns_neighbor_and_plain_inputs_then_removal_restores
     state, helper, driver, backend, tx = delay_model()
     assert tx.load(slot(0, 0), 'first').committed
     assert tx.control(slot(0, 0), FIELD, .83).committed
+    strips = driver.strips
     neighbor = backend._leases[slot(0, 0)]
     backend.providers[(slot(0), 'second', (2,))].descriptor_latency_samples = 31
     assert tx.load(slot(0), 'second').committed
@@ -410,7 +469,9 @@ def test_nonzero_insert_realigns_neighbor_and_plain_inputs_then_removal_restores
     final = backend._leases[slot(0,0)]
     assert final.loaded.handle == neighbor.loaded.handle
     assert driver.memory[final.native.handle][1,8] == 0
-    assert driver.strips.monitor == (0,)*4 and driver.strips.record == (200,)*4
+    assert driver.strips == strips
+    assert state.get_value(slot(0, 0)+'/'+FIELD) == helper.get_value(slot(0, 0)+'/'+FIELD) == .83
+    assert tx.control(slot(0, 0), FIELD, .42).committed
     assert len(driver.active) == len(driver.memory) == 1
 
 
@@ -432,15 +493,41 @@ def test_nonzero_topology_known_failure_restores_all_neighbors(failure):
     state, helper, driver, backend, tx = delay_model()
     assert tx.load(slot(0,0), 'first').committed
     backend.providers[(slot(0), 'second', (2,))].descriptor_latency_samples = 31
+    assert tx.control(slot(0, 0), FIELD, .83).committed
+    trees = copy.deepcopy(state.root), copy.deepcopy(helper.root)
     old, strips = dict(backend._leases), driver.strips
+    active = tx.current_remote_handle(slot(0, 0))
+    assert active is not None
     if failure == 'candidate_read': driver.mismatch = True
     if failure == 'strip_read': driver.strip_mismatch = True
     if failure == 'activated_read': driver.after_swap_mismatch = True
     result = tx.load(slot(0), 'second')
     assert result.error and not result.committed and not result.quarantined
     assert backend._leases == old and driver.strips == strips
+    assert tx.current_remote_handle(slot(0, 0)) is active
     assert set(driver.memory) == driver.active == {lease.native.handle for lease in old.values()}
     assert not backend._pending
+    assert (state.root, helper.root) == trees
+    assert tx.control(slot(0, 0), FIELD, .42).committed
+
+
+def test_failed_peer_strip_restoration_quarantines():
+    _, _, driver, backend, tx = delay_model()
+    assert tx.load(slot(0, 0), 'first').committed
+    backend.providers[(slot(0), 'second', (2,))].descriptor_latency_samples = 31
+    original = driver.strip_delays
+    before = driver.strips
+
+    def mismatch_on_restore(previous=None, **kwargs):
+        if previous is not None and previous != before:
+            driver.strip_mismatch = True
+        return original(previous, **kwargs)
+
+    driver.strip_delays = mismatch_on_restore
+    driver.after_swap_mismatch = True
+    result = tx.load(slot(0), 'second')
+    assert result.error and result.quarantined and not result.committed
+    assert driver.strips.record == (77,)*4 and not driver.valid
 
 
 def test_nonzero_middle_removal_realigns_remaining_effects_and_independent_chain():

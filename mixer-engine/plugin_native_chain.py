@@ -21,6 +21,9 @@ from plugin_transactions import (
 
 log = logging.getLogger(__name__)
 
+# The live strip delay ioctl always addresses all four Mic inputs.
+_RETAINED_INPUTS = (0, 1, 2, 3)
+
 
 class _UnconfirmedDeviceOperation(RuntimeError):
     pass
@@ -68,6 +71,7 @@ class _BatchChange:
     previous: dict
     recipes: dict
     inputs: tuple
+    strip_vectors: tuple
     candidates: dict = field(default_factory=dict)
     swapped: list = field(default_factory=list)
     strips_before: object = None
@@ -226,13 +230,40 @@ class NativeChainBackend(NativePluginBackend):
         return InputLatency(channels, latency, record, self._group(channels))
 
     def _compensation_plan(self, setting, record_pre=None):
-        inputs, occupied = [], set()
+        sources = {}
         for channels, chain in self._chains.items():
             self._current(chain)
-            inputs.append(self._input_latency(channels, chain.sources, record_pre))
+            sources[channels] = chain.sources
+        return self._plan_inputs(setting, sources, _RETAINED_INPUTS, record_pre)
+
+    def _plan_inputs(self, setting, sources, retained_inputs, record_pre=None):
+        if (type(retained_inputs) is not tuple or any(type(c) is not int for c in retained_inputs)
+                or retained_inputs not in ((0, 1), _RETAINED_INPUTS)):
+            raise ValueError('unsupported retained input layout')
+        inputs, occupied = [], set()
+        for channels, providers in sources.items():
+            if any(c not in retained_inputs and c not in VIRTUAL_INPUTS for c in channels):
+                raise ValueError('chain targets an absent input')
+            inputs.append(self._input_latency(channels, providers, record_pre))
             occupied.update(channels)
-        inputs.extend(InputLatency((channel,), 0, 0, self._group((channel,))) for channel in range(4) if channel not in occupied)
-        return plan_compensation(setting, inputs)
+        inputs.extend(InputLatency((channel,), 0, 0, self._group((channel,)))
+                      for channel in retained_inputs if channel not in occupied)
+        planned = plan_compensation(setting, inputs)
+        return planned, self._strip_vectors(planned, retained_inputs)
+
+    def _strip_vectors(self, inputs, retained_inputs):
+        """Virtual chains participate in alignment but carry their own delays."""
+        values = {}
+        for item in inputs:
+            for channel in item.channels:
+                if channel in VIRTUAL_INPUTS:
+                    continue
+                if channel in values:
+                    raise ValueError('duplicate retained input delay')
+                values[channel] = self._delay_values(item)
+        if values.keys() != set(retained_inputs):
+            raise ValueError('retained input delays differ from layout')
+        return tuple(zip(*(values[channel] for channel in retained_inputs)))
 
     def set_compensation(self, setting):
         """Rebuild every chain and retained strip under one validated policy.
@@ -245,7 +276,7 @@ class NativeChainBackend(NativePluginBackend):
         prepared = []
         try:
             self._session()
-            inputs = self._compensation_plan(setting)
+            inputs, expected = self._compensation_plan(setting)
             by_channels = {item.channels: item for item in inputs}
             # All recipe/metadata checks happen before any device operation.
             for channels, previous in self._chains.items():
@@ -266,13 +297,6 @@ class NativeChainBackend(NativePluginBackend):
                                                   ordered, previous, None, 0, retained)
                 candidates.append((previous, candidate))
                 self._verify_startup(candidate)
-            record, monitor, capacity = [0]*4, [0]*4, [0]*4
-            for item in inputs:
-                for channel in item.channels:
-                    if channel in VIRTUAL_INPUTS:
-                        continue    # a Virtual chain carries its own delays; no retained strip line
-                    record[channel], monitor[channel], capacity[channel] = item.record, item.monitor, item.capacity
-            expected = tuple(record), tuple(monitor), tuple(capacity)
             strips_after = self._compensation_io(self.driver.strip_delays, strips_before, record=expected[0],
                                                     monitor=expected[1], capacity=expected[2])
             if (strips_after.record, strips_after.monitor, strips_after.capacity) != expected:
@@ -333,16 +357,12 @@ class NativeChainBackend(NativePluginBackend):
         return item.record, item.monitor, item.capacity
 
     def _plan_batch(self, slot, channels, sources, record_pre=None):
-        old_plan = {item.channels: item for item in self._compensation_plan(self.compensation_setting)}
+        current, _ = self._compensation_plan(self.compensation_setting)
+        old_plan = {item.channels: item for item in current}
         prospective = {key: chain.sources for key, chain in self._chains.items() if key != channels}
         if sources:
             prospective[channels] = sources
-        inputs, occupied = [], set()
-        for key, providers in prospective.items():
-            inputs.append(self._input_latency(key, providers, record_pre))
-            occupied.update(key)
-        inputs.extend(InputLatency((channel,), 0, 0, self._group((channel,))) for channel in range(4) if channel not in occupied)
-        inputs = plan_compensation(self.compensation_setting, inputs)
+        inputs, vectors = self._plan_inputs(self.compensation_setting, prospective, _RETAINED_INPUTS, record_pre)
         planned = {item.channels: item for item in inputs}
         affected = [channels] + [key for key in self._chains if key != channels
             and self._delay_values(old_plan[key]) != self._delay_values(planned[key])]
@@ -356,7 +376,7 @@ class NativeChainBackend(NativePluginBackend):
                                                        self._record_pre(key, record_pre))
             retained = self._retained(composed, ordered, previous[key], slot if key == channels else None)
             recipes[key] = providers, composed, startup, ordered, retained
-        return _BatchChange(slot, channels, previous, recipes, inputs)
+        return _BatchChange(slot, channels, previous, recipes, inputs, vectors)
 
     def _allocate_batch(self, change, serial):
         self._pending[change.channels] = change
@@ -382,13 +402,7 @@ class NativeChainBackend(NativePluginBackend):
             for previous in change.previous.values():
                 if previous:
                     self._current(previous)
-            record, monitor, capacity = [0]*4, [0]*4, [0]*4
-            for item in change.inputs:
-                for channel in item.channels:
-                    if channel in VIRTUAL_INPUTS:
-                        continue    # a Virtual chain carries its own delays; no retained strip line
-                    record[channel], monitor[channel], capacity[channel] = self._delay_values(item)
-            expected = tuple(record), tuple(monitor), tuple(capacity)
+            expected = change.strip_vectors
             change.strips_after = self._compensation_io(self.driver.strip_delays,
                 change.strips_before, record=expected[0], monitor=expected[1], capacity=expected[2])
             if (change.strips_after.record, change.strips_after.monitor, change.strips_after.capacity) != expected:
@@ -506,8 +520,8 @@ class NativeChainBackend(NativePluginBackend):
             self._current(chain)
             if self.compensation_supported:
                 def delays(override):
-                    return [self._delay_values(item) for item in
-                            self._compensation_plan(self.compensation_setting, override)]
+                    inputs, _ = self._compensation_plan(self.compensation_setting, override)
+                    return [self._delay_values(item) for item in inputs]
                 if delays(None) != delays({chain.channels: pre}):
                     return outcome(*self._rebuild_record_tap(chain, pre))
             tap = chain.composed.record_tap_plan(pre)
