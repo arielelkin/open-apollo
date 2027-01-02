@@ -1,5 +1,6 @@
 """Use captured and generated mixer maps with a synthetic driver and carrier recipes."""
 import json
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -396,3 +397,121 @@ def test_daemon_map_selection(monkeypatch, tmp_path, kind, pinned, rate, expecte
         assert tree.get_value("/devices/0/inputs/2/Name") == "Voice"
         assert router._input_bus(2) == 2
     assert not driver.calls
+
+
+def duo_insert(tmp_path, monkeypatch, latency=0):
+    """Generated Twin map with one offline slot and synthetic 1176LN Legacy identity."""
+    import native_chain_composer as composer
+    from test_plugin_native_chain import synthetic_profile
+
+    slug = "apollo-twin-mkii"
+    state = StateTree()
+    state.load_device_map(generate_device_map(slug, cache_dir=tmp_path))
+    router = HardwareRouter(SimpleNamespace(connected=False), state, model=descriptor_model(slug))
+    for channel in (0, 1):
+        base = f"/devices/0/inputs/{channel}"
+        state.set_value(base + "/Stereo", False)
+        assert state.get_value(base + "/Stereo") is False
+        assert state.get_value(base + "/Active") is True
+    state.set_value("/SampleRate", 48000)
+    assert state.get_value("/SampleRate") == 48000
+    state.add_runtime_property("/devices/0/inputs/0/RecordPreEffects", dict(type="bool", value=True))
+    target = slot(0, 0)
+    assert not state.path_exists(target)
+    state.add_runtime_property(target + "/EffectName", dict(type="string", value=""))
+    state.add_runtime_property(target + "/EffectInstance", dict(type="pointer", value=0))
+
+    def staged(*args, **kwargs):
+        chain = composer.compose(*args, **kwargs)
+        chain.arguments["stage"] = True
+        return chain
+
+    publisher = Publisher(state, HelperTree(), owner="test")
+    driver = Driver()
+    source = synthetic_profile(tmp_path, monkeypatch, driver, 0, render_id=2054, latency_samples=latency)
+    backend = NativeChainBackend(publisher, driver, source, composer=staged, max_inserts=1,
+                                 start_staged=True, mapped_native_buses=router.mapped_native_buses)
+    buses = router.mapped_native_buses()
+    assert (buses[0], buses[1]) == (0, 1)
+    assert backend.mapped_inputs() == {0, 1}
+    return backend, PluginTransactions(publisher, backend), source.name
+
+
+def test_duo_staged_mono_monitor_and_release(tmp_path, monkeypatch):
+    backend, tx, name = duo_insert(tmp_path, monkeypatch)
+    state, helper, driver = backend.publisher.state, backend.publisher.helper, backend.driver
+    target, peer = slot(0, 0), "/devices/0/inputs/1"
+    before = deepcopy(state.get(peer, recursive=True))
+    assert before
+    create = Mock(wraps=driver.create)
+    driver.create = create
+    assert tx.load(target, name).committed
+    handle, = driver.active
+    assert driver.calls[0] == ("create", handle, True, True)
+    assert driver.pairs == [(0, 32)]
+    create.assert_called_once()
+    request = create.call_args.kwargs
+    assert (request["dsp"], request["render_id"]) == (1, 2054)
+    # Check the directory WRITE independently of the composer's mask decoder.
+    assert request["commands"][:10] == (0x0014000A, 0, 0xA4, 0x40000000, 1, 1, 0x22, 2, 0x846, 2054)
+    assert [c for c in driver.calls if c[0] == "write"] == [("write", handle, request["commands"])]
+    assert driver.calls.count(("start", handle)) == 1
+    start = driver.calls.index(("start", handle))
+    for calls in (driver.calls[:start], driver.calls[start+1:]):
+        for span in ((0, 0, 3), (0, 4, 2), (0, 7, 1), (0, 9, 1),
+                     (1, 1, 2), (1, 4, 1), (10, 1, 2), (10, 4, 1)):
+            assert ("read", handle, span) in calls
+    words = driver.memory[handle]
+    assert (words[0, 0], words[0, 4], words[0, 5]) == (0x40000000, 0x22, 2)
+    for row in (0, 1, 10):
+        assert (words[row, 1], words[row, 2]) == (1, 1)
+    assert (words[0, 7], words[0, 9]) == (0x846, 2054)
+    assert words[1, 4] == 4 and not words[10, 4] & 4
+    assert (words[1, 16], words[1, 8], words[1, 5]) == (200, 0, 256)
+    lease = tx.current_remote_handle(target)
+    for tree in (state, helper):
+        assert tree.get_value(target + "/EffectInstance") == lease.value
+        assert tree.get_value(target + "/EffectName") == name
+    assert state.get(peer, recursive=True) == before
+    calls = list(driver.calls)
+    assert backend.prepare(target, name).status is Outcome.FAILED
+    assert driver.calls == calls and tx.current_remote_handle(target) == lease
+    assert tx.unload(target).committed
+    assert driver.calls[-1] == ("destroy", handle)
+    assert not driver.active and not driver.memory and not backend._leases
+    assert tx.current_remote_handle(target) is None
+    for tree in (state, helper):
+        assert tree.get_value(target + "/EffectInstance") == 0
+        assert tree.get_value(target + "/EffectName") == ""
+    assert state.get(peer, recursive=True) == before
+    assert state.get_value("/devices/0/inputs/0/RecordPreEffects") is True
+
+
+def test_duo_nonzero_latency_requires_compensation_before_io(tmp_path, monkeypatch):
+    backend, tx, name = duo_insert(tmp_path, monkeypatch, latency=31)
+    result = backend.prepare(slot(0, 0), name)
+    assert result.status is Outcome.FAILED and "requires compensation" in result.detail
+    assert not backend.driver.calls and tx.current_remote_handle(slot(0, 0)) is None
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("fault", [(0, 4), (0, 7), (0, 9), (1, 4), (10, 4)])
+def test_duo_bad_route_retires_without_publication(tmp_path, monkeypatch, active, fault):
+    from test_plugin_native_chain import corrupt_route
+
+    backend, tx, name = duo_insert(tmp_path, monkeypatch)
+    driver, target = backend.driver, slot(0, 0)
+    state, helper = backend.publisher.state, backend.publisher.helper
+    before = deepcopy((state.root, helper.root))
+    tx.publish_on = Mock(wraps=tx.publish_on)
+    injected = corrupt_route(driver, fault, active=active)
+    result = tx.load(target, name)
+    assert injected == [fault]
+    tx.publish_on.assert_not_called()
+    assert not result.committed and not result.quarantined
+    assert driver.calls.count(("start", driver.sequence)) == int(active)
+    assert driver.calls[-1] == ("destroy", driver.sequence)
+    assert not driver.memory and not driver.active and not backend._leases
+    assert tx.current_remote_handle(target) is None
+    assert not backend._pending and not backend._chains
+    assert (state.root, helper.root) == before

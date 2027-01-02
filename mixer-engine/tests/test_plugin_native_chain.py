@@ -943,36 +943,51 @@ def test_a_virtual_chain_carries_its_own_delays_and_leaves_the_analog_strips():
 def profiled_virtual_model(tmp_path, monkeypatch, compensation, *, staged=False):
     """Run the real routing recipe on a synthetic bundle and in-memory DSP."""
     import native_chain_composer as composer
-    import native_profiled_carrier_provider as profiled
-    from test_plugin_tables import Synthetic, synthetic_bundle
 
     state, driver, backend, tx = virtual_model(compensation=compensation)
-    monkeypatch.setattr(profiled, '_emulator', lambda: Synthetic)
-    monkeypatch.setattr(profiled.ProfiledCarrierProvider, 'warm', lambda self: None)
-    bundle = synthetic_bundle(tmp_path, monkeypatch)
-    source = profiled.ProfiledCarrierProvider(bundle, 14, module_store=tmp_path)
+    source = synthetic_profile(tmp_path, monkeypatch, driver, 14)
     backend.add_providers([source])
     backend.composer = composer.compose
     if staged:
         # Exercise START even with this tiny test recipe.
         monkeypatch.setattr(composer.ComposedChain, 'needs_staging', property(lambda self: True))
         backend.start_staged = True
+    return state, driver, backend, tx, source.name
+
+
+def synthetic_profile(tmp_path, monkeypatch, driver, channel, **descriptor):
+    import json
+    import native_chain_composer as composer
+    import native_profiled_carrier_provider as profiled
+    from test_plugin_tables import Synthetic, synthetic_bundle
+
+    monkeypatch.setattr(profiled, '_emulator', lambda: Synthetic)
+    monkeypatch.setattr(profiled.ProfiledCarrierProvider, 'warm', lambda self: None)
+    bundle = synthetic_bundle(tmp_path, monkeypatch)
+    if descriptor:
+        data = json.loads(bundle.read_text())
+        data['descriptor'].update(descriptor)
+        bundle.write_text(json.dumps(data))
+
     service = driver.service
 
     def masked_writes(native, *, writes=(), read=None):
         if writes:
+            driver.check('service')
+            driver.calls.append(('write', native.handle, tuple(writes)))
             driver.memory[native.handle].update(composer._shadow(writes))
             return ()
         return service(native, read=read)
 
     driver.service = masked_writes
-    return state, driver, backend, tx, source.name
+    return profiled.ProfiledCarrierProvider(bundle, channel, module_store=tmp_path)
 
 
 def corrupt_route(driver, fault, *, active=True):
     """Corrupt just the next chain, leaving the old allocation untouched."""
     service = driver.service
     target = driver.sequence + 1
+    injected = []
 
     def read_route(native, *, writes=(), read=None):
         values = service(native, writes=writes, read=read)
@@ -981,6 +996,7 @@ def corrupt_route(driver, fault, *, active=True):
             row, word, _ = read
             if fault == 'moving' and row == word == 0:
                 # The generic parameter verifier would learn this on its second read.
+                injected.append((row, word))
                 memory[0, 0] += 1
                 return (memory[0, 0], *values[1:])
             if fault == 'last':
@@ -989,10 +1005,12 @@ def corrupt_route(driver, fault, *, active=True):
             else:
                 address = fault
             if (row, word) == address:
+                injected.append(address)
                 return (values[0] ^ 4, *values[1:])
         return values
 
     driver.service = read_route
+    return injected
 
 
 @pytest.mark.parametrize('fault', [(0, 7), 'moving', (1, 4), 'last'])
