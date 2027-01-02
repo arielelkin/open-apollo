@@ -1,0 +1,209 @@
+"""One private NUL session to a synthetic panel observer."""
+import json
+import os
+import socket
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from urllib.parse import parse_qsl
+
+import pytest
+
+from test_oa_daemon_client import Server, client, observer
+
+
+NONCE = "a" * 32
+PATH = "/devices/0/outputs/4/Mute/value"
+START = 123_000_000_000
+PARAMS = dict(if_panel=NONCE, expected="false", until_ns="125000000000", func_id=2)
+
+
+@pytest.fixture
+def local(tmp_path_factory, monkeypatch):
+    if not os.getuid() or not hasattr(socket, "SO_PEERCRED"):
+        pytest.skip("requires a non-root Linux user")
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: pytest.fail("TCP fallback"))
+    monkeypatch.setenv("OA_DAEMON_PORT", "ignored")
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(tmp_path_factory.mktemp("sock") / "engine.sock"))
+        os.chmod(listener.getsockname(), 0o600)
+        listener.listen()
+        listener.settimeout(2)
+        yield listener
+
+
+@pytest.fixture
+def session(client, observer, local, monkeypatch):
+    state = observer.state
+    grant = dict(type="string", value=NONCE + " mute", readonly=True, panel_control=True,
+                 panel_backend="engine-v1", panel_mute_only=True)
+    state.add_runtime_property("/devices/0/PanelControls", grant)
+    state.get_prop_dict("/devices/0/PanelControls").update(grant)
+    state.get_prop_dict(PATH).update(panel_action="mute-on", value=False)
+    monkeypatch.setattr(client, "output_now_ns", lambda: START)
+
+    def run(*options, receipt=None, on_command=None):
+        def reply(command):
+            verb, target, *_ = command.split()
+            path, _, query = target.partition("?")
+            if on_command is not None:
+                on_command(verb, path)
+            if verb == "subscribe":
+                if path == "/MeterPulse/value":
+                    return [dict(path=path, data=0), dict(path=path, data=1)]
+                return [dict(path=path, data=True)]
+            if verb == "get":
+                params = dict(parse_qsl(query))
+                data = state.get(path, True, params["propfilter"].split(","))
+                tag = int(params["func_id"])
+                messages = [dict(path=path, parameters=dict(func_id=tag), data=deepcopy(data))]
+                if "--watch" in options and path == "/":
+                    if tag == 1:
+                        observer.source.sample[0]["monitor_mute"] = True
+                        observer.refresh_panel()
+                        messages.append(dict(path="/MeterPulse/value", data=2))
+                    else:
+                        messages.append(None)  # EOF after the second snapshot
+                return messages
+            return [dict(path=PATH, data=True), receipt]
+
+        server = Server.__new__(Server)
+        server.sock, server.commands, server.reply = local, [], reply
+        argv = ["--engine-socket", local.getsockname(), "panel", "--json", *options]
+        with ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(server.run)
+            code = client.main(argv)
+            worker.result(timeout=3)
+        return code, server.commands
+
+    return run
+
+
+def test_engine_passive(session, capsys):
+    code, commands = session()
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["snapshot"][PATH] is False
+    assert all(c.startswith(("get ", "subscribe ")) for c in commands)
+
+
+def test_engine_watch_is_passive_until_disconnect(session, capsys):
+    code, commands = session("--watch")
+    assert code == 1
+    snapshot, update = map(json.loads, capsys.readouterr().out.splitlines())
+    assert snapshot["snapshot"][PATH] is False and update["changes"][PATH] is True
+    assert all(c.startswith(("get ", "subscribe ")) for c in commands)
+
+
+@pytest.mark.parametrize("reply, result", [
+    ({"data": True}, "confirmed"),
+    ({"error": "openapollo.panel_declined"}, "declined"),
+    ({"error": "openapollo.panel_unknown"}, "unknown"),
+    ({"error": "openapollo.panel_declined", "data": True}, "unknown"),
+    ({"data": 1}, "unknown"), ({"data": None}, "unknown"), (None, "unknown"),
+    ({"data": True, "path": PATH + "/"}, "unknown"),
+    ({"data": True, "parameters": dict(PARAMS, func_id=2.0)}, "unknown"),
+    ({"data": True, "parameters": dict(PARAMS, extra=0)}, "unknown"),
+    ({"data": True, "parameters": dict(PARAMS, expected=False)}, "unknown"),
+    ({"data": True, "parameters": dict(PARAMS, until_ns=125000000000)}, "unknown"),
+    ({"error": "openapollo.panel_declined", "parameters": dict(PARAMS, if_panel="b" * 32)}, "unknown"),
+])
+def test_engine_receipt(session, capsys, reply, result):
+    receipt = None if reply is None else {"path": PATH, "parameters": PARAMS, **reply}
+    code, commands = session("--mute", receipt=receipt)
+    assert commands[:2] == ["subscribe /devices/0/DeviceOnline/value", "subscribe /MeterPulse/value"]
+    assert commands[2].startswith("get /?recursive=1")
+    assert commands[3:] == [f"set {PATH}?if_panel={NONCE}&expected=false&until_ns=125000000000&func_id=2 true"]
+    assert code == int(result != "confirmed")
+    assert json.loads(capsys.readouterr().out) == dict(device="0", result=result, snapshot={})
+
+
+@pytest.mark.parametrize("prop, update", [
+    ("PanelControls", {"panel_backend": "twin-mkii-v1"}),
+    ("PanelControls", {"panel_control": 1}), ("PanelControls", {"value": ""}),
+    ("PanelReadOnly", {"value": False}), ("DeviceOnline", {"value": False}),
+    ("outputs/4/Mute", {"value": 0}), ("outputs/4/Mute", {"value": True}),
+    ("outputs/4/Mute", {"panel_action": None}), ("outputs/4/Mute", {"readonly": 1}),
+    ("outputs/4/Mute", {"panel_readback": False}), ("outputs/5/IOType", {"value": "Monitor"}),
+])
+def test_engine_requires_current_offer(session, observer, capsys, prop, update):
+    observer.state.get_prop_dict("/devices/0/" + prop).update(update)
+    code, commands = session("--mute")
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("phase", ["connect", "pulse", "snapshot"])
+def test_engine_suspend_before_dispatch(client, session, monkeypatch, capsys, phase):
+    now = START
+    monkeypatch.setattr(client, "output_now_ns", lambda: now)
+    connect = client.connect_panel_socket
+
+    def delayed_connect(*args):
+        nonlocal now
+        channel = connect(*args)
+        if phase == "connect":
+            now += 500_000_000
+        return channel
+
+    def delay(verb, path):
+        nonlocal now
+        if (phase, verb, path) in {("pulse", "subscribe", "/MeterPulse/value"),
+                                   ("snapshot", "get", "/")}:
+            now += 500_000_000
+
+    monkeypatch.setattr(client, "connect_panel_socket", delayed_connect)
+    code, commands = session("--mute", on_command=delay)
+    assert code == 1 and not any(command.startswith("set ") for command in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_engine_wire_time_follows_pulse_and_receipt_counts_setup(client, session, monkeypatch, capsys, late):
+    now = START
+    monkeypatch.setattr(client, "output_now_ns", lambda: now)
+
+    def advance(verb, path):
+        nonlocal now
+        if (verb, path) == ("subscribe", "/MeterPulse/value"):
+            now += 50_000_000
+        if verb == "set" and late:
+            now = START + 2_000_000_000
+
+    params = dict(PARAMS, until_ns="125050000000")
+    code, commands = session("--mute", on_command=advance,
+                             receipt=dict(path=PATH, parameters=params, data=True))
+    assert commands[-1] == f"set {PATH}?if_panel={NONCE}&expected=false&until_ns=125050000000&func_id=2 true"
+    assert code == int(late)
+    assert json.loads(capsys.readouterr().out)["result"] == ("unknown" if late else "confirmed")
+
+
+@pytest.mark.parametrize("bad", ["peer", "parent", "mode", "missing"])
+def test_engine_checks_socket_before_sending(client, local, monkeypatch, bad):
+    path = local.getsockname()
+    if bad == "peer":
+        monkeypatch.setattr(client.struct, "unpack", lambda *_: (1, 0, 0))
+    elif bad == "parent":
+        os.chmod(os.path.dirname(path), 0o755)
+    elif bad == "mode":
+        os.chmod(path, 0o666)
+    else:
+        os.unlink(path)
+    assert client.main(["--engine-socket", path, "panel", "--mute"]) == 2
+    if bad == "peer":
+        with local.accept()[0] as peer:
+            assert peer.recv(1) == b""
+
+
+@pytest.mark.parametrize("args", [
+    ["panel", "--mute"], ["--engine", "/x", "panel"], ["--engine-socket", "relative", "panel"],
+    *[["--engine-socket", "/x", *tail] for tail in [
+        ["--engine-socket", "/x", "panel"], ["--host", "localhost", "panel"],
+        ["--port", "4711", "panel"], ["panel", "--mute-on", "/x"], ["panel", "--mute", "--mute"],
+        ["panel", "--output", "/x", "mute", "on"], ["panel", "--watch", "--mute"],
+        ["set", PATH + "?if_panel=" + NONCE, "true"], ["get", PATH], ["watch", PATH],
+    ]],
+])
+def test_engine_explicit_only(client, args, monkeypatch):
+    monkeypatch.setattr(client, "Conn", lambda *a, **kw: pytest.fail("unexpected connection"))
+    with pytest.raises(SystemExit) as exc:
+        client.main(args)
+    assert exc.value.code == 2

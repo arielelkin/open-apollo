@@ -8,6 +8,7 @@
     oa-daemon-client.py get --chain SLOT_PATH  inspect a live native input insert
     oa-daemon-client.py set --if-chain ID SLOT_PATH NAME  add to an empty slot or remove with ''
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
+    oa-daemon-client.py --engine-socket /absolute/engine.sock panel [--mute | --watch] [--json]
     oa-daemon-client.py panel --mute-on /absolute/owner.sock [--json]
     oa-daemon-client.py panel --output /absolute/owner.sock FIELD VALUE [--json]
     oa-daemon-client.py panel [--device INDEX] [--meters] [--watch] [--json]
@@ -69,9 +70,20 @@ NUL = b"\x00"
 DEFAULT_PORT = 4711
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate engine message field")
+    return fields
+
+
 class Conn:
-    def __init__(self, host: str, port: int, timeout: float):
-        self.sock = socket.create_connection((host, port), timeout=timeout)
+    engine = False
+
+    def __init__(self, host: str, port: int, timeout: float, *, engine_socket=None):
+        self.engine = engine_socket is not None
+        self.sock = (connect_panel_socket(engine_socket, timeout) if self.engine else
+                     socket.create_connection((host, port), timeout=timeout))
         self.buf = b""
 
     def send(self, text: str) -> None:
@@ -88,6 +100,9 @@ class Conn:
                     return
                 raw, self.buf = self.buf.split(NUL, 1)
                 if not raw:
+                    continue
+                if self.engine:
+                    yield json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
                     continue
                 text = raw.decode("utf-8", errors="replace")
                 try:
@@ -434,10 +449,12 @@ def panel_snapshots(conn, args, index, keys, *, single_device=False):
     """Prove pulse progress, then re-read values and their current metadata together."""
     base = f"/devices/{index}"
     online = f"{base}/DeviceOnline/value"
-    conn.sock.settimeout(args.timeout)
+    timeout = min(args.timeout, PANEL_TIMEOUT)
+    if args.mute:
+        timeout = mute_dispatch_remaining(args, output_now_ns())
+    conn.sock.settimeout(timeout if args.mute else args.timeout)
     conn.send(f"subscribe {online}")
     conn.send(f"subscribe {PANEL_PULSE}")
-    timeout = min(args.timeout, PANEL_TIMEOUT)
     target = "/?recursive=1&propfilter=" + ",".join((*keys, "MeterPulse", "TalkbackOn"))
     pulse = None
     tag = 1
@@ -462,6 +479,13 @@ def panel_snapshots(conn, args, index, keys, *, single_device=False):
         else:
             raise ValueError("panel heartbeat stopped or daemon disconnected")
 
+        started = None
+        if args.mute:
+            # The wire timestamp must follow acceptance. Keep the CLI's
+            # original dispatch deadline when taking that timestamp.
+            started = output_now_ns()
+            timeout = mute_dispatch_remaining(args, started)
+            conn.sock.settimeout(timeout)
         msg = request(conn, "get", f"{target}&func_id={tag}", timeout)
         if msg is None or "error" in msg:
             raise ValueError("panel snapshot unavailable")
@@ -478,12 +502,12 @@ def panel_snapshots(conn, args, index, keys, *, single_device=False):
         if type(pulse) is not int or pulse < tick:
             raise ValueError("invalid panel snapshot heartbeat")
         values = panel_values(tree, base, args.meters, root=root)
-        yield tree, values
+        yield tree, values, started
 
 
 def watch_panel_readback(conn, args, index, keys, display):
     before = None
-    for _, values in panel_snapshots(conn, args, index, keys):
+    for _, values, _ in panel_snapshots(conn, args, index, keys, single_device=conn.engine):
         if before is None:
             display("snapshot", values)
             if not args.watch:
@@ -497,24 +521,65 @@ def watch_panel_readback(conn, args, index, keys, display):
         before = values
 
 
-def mute_snapshot(snapshots):
-    tree, values = next(snapshots)
+def mute_snapshot(tree, values, *, engine=False):
     props = tree["properties"]
     grant = props["PanelControls"]
-    if (props["DeviceTypeID"]["value"] != "Apollo Twin MkII"
+    backend = "engine-v1" if engine else "twin-mkii-v1"
+    if ((not engine and props["DeviceTypeID"]["value"] != "Apollo Twin MkII")
             or grant.get("type") != "string"
-            or grant.get("panel_backend") != "twin-mkii-v1"
+            or grant.get("panel_backend") != backend
             or any(grant.get(k) is not True for k in ("panel_control", "panel_mute_only", "readonly"))
             or not re.fullmatch(r"(?:[0-9a-f]{32} mute)?", grant["value"])):
-        raise ValueError("invalid Twin MkII mute offer")
+        raise ValueError("invalid MON mute offer")
     # Bind the marked Mute to the unique physical MON, never HP or a cached value.
     monitor, = (i for i, row in indexed(tree, "outputs")
                 if row["properties"]["IOType"]["value"] == "Monitor")
     path = f"/devices/0/outputs/{monitor}/Mute/value"
-    mute = tree["children"]["outputs"]["children"][monitor]["properties"]["Mute"]
+    output = tree["children"]["outputs"]["children"][monitor]["properties"]
+    mute = output["Mute"]
+    if engine and (not re.fullmatch(r"0|[1-9][0-9]*", monitor)
+                   or output["IOType"].get("type") != "string"
+                   or output["IOType"].get("readonly") is not True
+                   or mute.get("readonly") is not True or mute.get("panel_action") != "mute-on"):
+        raise ValueError("missing guarded MON mute action")
     if mute.get("type") != "bool" or type(values.get(path)) is not bool:
         raise ValueError("missing MON mute readback")
     return grant["value"], path, values[path]
+
+
+def mute_dispatch_remaining(args, now):
+    elapsed = now - args.mute_started_ns
+    budget = min(OUTPUT_QUEUE_NS, int(min(args.timeout, OUTPUT_WINDOW_NS / 1e9) * 1e9))
+    if not 0 <= elapsed < budget:
+        raise ValueError("MON mute expired before dispatch")
+    return (budget - elapsed) / 1e9
+
+
+def engine_mute(conn, args, nonce, path, started):
+    params = dict(if_panel=nonce, expected="false",
+                  until_ns=str(started + OUTPUT_WINDOW_NS), func_id=2)
+    target = path + "?" + "&".join(f"{k}={v}" for k, v in params.items())
+    limit = args.mute_started_ns + int(min(args.timeout, OUTPUT_WINDOW_NS / 1e9) * 1e9)
+    now = output_now_ns()
+    mute_dispatch_remaining(args, now)
+    if now < started:
+        raise ValueError("MON mute expired before dispatch")
+    remaining = (limit - now) / 1e9
+    conn.sock.settimeout(remaining)
+    result = "unknown"
+    try:
+        reply = request(conn, "set", target, remaining, "true", tagged_errors_only=True)
+        # request checked the path and numeric tag. Require the exact typed
+        # echo as well. A receipt is not a new panel observation.
+        if now <= output_now_ns() < limit and reply and reply["parameters"] == params:
+            if set(reply) == {"path", "parameters", "data"} and reply["data"] is True:
+                result = "confirmed"
+            elif (set(reply) == {"path", "parameters", "error"}
+                  and reply["error"] == "openapollo.panel_declined"):
+                result = "declined"
+    except (OSError, ValueError, KeyboardInterrupt) as e:
+        print(f"MON mute request failed ({e})", file=sys.stderr)
+    return report_mute(args, result, {})
 
 
 def cmd_mute_on(conn, args):
@@ -523,9 +588,12 @@ def cmd_mute_on(conn, args):
     result = "unavailable"
     observed = {}
     try:
-        offer, path, before = mute_snapshot(snapshots)
+        tree, values, started = next(snapshots)
+        offer, path, before = mute_snapshot(tree, values, engine=conn.engine)
         if not offer or before:
             raise ValueError("MON mute-on unavailable")
+        if conn.engine:
+            return engine_mute(conn, args, offer.split()[0], path, started)
         line = (offer + " 1\n").encode()
         uid = os.getuid()
         folder = os.lstat(os.path.dirname(args.mute_on))
@@ -553,13 +621,18 @@ def cmd_mute_on(conn, args):
         if reply == b"declined " + line:
             result = "declined"
         elif reply == b"applied " + line:
-            updated, current, after = mute_snapshot(snapshots)
+            tree, values, _ = next(snapshots)
+            updated, current, after = mute_snapshot(tree, values)
             if current == path:
                 observed[path] = after
                 if not updated and after:
                     result = "confirmed"
     except (AttributeError, KeyError, TypeError, ValueError, OSError, KeyboardInterrupt) as e:
         print(f"MON mute request failed ({e})", file=sys.stderr)
+    return report_mute(args, result, observed)
+
+
+def report_mute(args, result, observed):
     if args.json:
         print(json.dumps(dict(device="0", result=result, snapshot=observed)))
     if result == "unknown":
@@ -578,7 +651,7 @@ def output_level_raw(db):
 
 
 def output_snapshot(snapshots):
-    tree, values = next(snapshots)
+    tree, values, _ = next(snapshots)
     props = tree["properties"]
     grant = props["PanelControls"]
     if (props["DeviceTypeID"]["value"] != "Apollo Twin MkII"
@@ -641,6 +714,21 @@ def output_socket_path(path):
     return endpoint.st_dev, endpoint.st_ino
 
 
+def connect_panel_socket(path, timeout):
+    identity = output_socket_path(path)
+    channel = socket.socket(socket.AF_UNIX)
+    try:
+        channel.settimeout(timeout)
+        channel.connect(path)
+        creds = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        if struct.unpack("3i", creds)[1] != os.getuid() or output_socket_path(path) != identity:
+            raise ValueError("socket owner or identity changed")
+        return channel
+    except BaseException:
+        channel.close()
+        raise
+
+
 def output_now_ns():
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 
@@ -665,13 +753,7 @@ def cmd_output(conn, args):
             raise ValueError("output offer withdrawn")
         if raw == args.output_target:
             raise ValueError("already at the requested setting")
-        identity = output_socket_path(sockpath)
-        with socket.socket(socket.AF_UNIX) as channel:
-            channel.settimeout(min(args.timeout, OUTPUT_QUEUE_NS / 1e9))
-            channel.connect(sockpath)
-            creds = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-            if struct.unpack("3i", creds)[1] != os.getuid() or output_socket_path(sockpath) != identity:
-                raise ValueError("socket owner or identity changed")
+        with connect_panel_socket(sockpath, min(args.timeout, OUTPUT_QUEUE_NS / 1e9)) as channel:
             line = f"{nonce} {key} {raw} {args.output_target} {deadline_ns}\n".encode("ascii")
             now = output_now_ns()
             if not started <= now < min(started + OUTPUT_QUEUE_NS, receipt_ns):
@@ -729,7 +811,7 @@ def cmd_output(conn, args):
 
 
 def cmd_panel(conn: Conn, args) -> int:
-    if args.mute_on is not None:
+    if args.mute or args.mute_on is not None:
         return cmd_mute_on(conn, args)
     if args.output is not None:
         return cmd_output(conn, args)
@@ -757,6 +839,8 @@ def cmd_panel(conn: Conn, args) -> int:
         base = f"/devices/{index}"
         tree = devices[index]
         observer = panel_read_only(tree)
+        if conn.engine and (not observer or index != "0"):
+            raise ValueError("expected panel observer at device 0")
         if observer:
             check_panel_online(tree)
         else:
@@ -815,14 +899,19 @@ def cmd_panel(conn: Conn, args) -> int:
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    # Capture the gesture before parsing or waiting for the engine connection.
+    mute_started_ns = (output_now_ns() if "--mute" in argv and hasattr(time, "CLOCK_BOOTTIME")
+                       else None)
     p = argparse.ArgumentParser(
-        description="open-apollo mixer daemon client (set / get / watch / panel)")
-    p.add_argument("--host", default=os.environ.get("OA_DAEMON_HOST",
-                                                    "127.0.0.1"))
-    p.add_argument("--port", type=int, default=os.environ.get("OA_DAEMON_PORT", DEFAULT_PORT),
+        allow_abbrev=False, description="open-apollo mixer daemon client (set / get / watch / panel)")
+    p.add_argument("--engine-socket", action="append", metavar="PATH",
+                   help="use a private local engine socket for panel")
+    p.add_argument("--host")
+    p.add_argument("--port", type=int,
                    help="daemon port (client default 4711, stock mixer 4710)")
     p.add_argument("--timeout", type=float,
-                   help="reply timeout in seconds (default 1, or 4 for local panel actions)")
+                   help="reply timeout in seconds (default 1, 2 for --mute, 4 for --mute-on/--output)")
     p.set_defaults(plugin=False, if_plugin=None, chain=False, if_chain=None)
     sub = p.add_subparsers(dest="verb", required=True)
     s = sub.add_parser("set", allow_abbrev=False, help="set PATH VALUE")
@@ -851,15 +940,40 @@ def main(argv=None) -> int:
     panel.add_argument("--meters", action="store_true", help="include meter readings")
     panel.add_argument("--watch", action="store_true", help="print changes until Ctrl-C")
     action = panel.add_mutually_exclusive_group()
+    action.add_argument("--mute", action="count", default=0,
+                        help="request MON mute on the engine socket (HP stays live)")
     action.add_argument("--mute-on", metavar="SOCKET",
                         help="request Twin MkII MON mute via an absolute local socket path (HP stays live)")
     action.add_argument("--output", action="append", nargs=3, metavar=("SOCKET", "FIELD", "VALUE"),
                         help="set level or hp in half-dB steps, or mute, dim or mono on/off")
     args = p.parse_args(argv)
+    if args.engine_socket is not None:
+        if (len(args.engine_socket) != 1 or not os.path.isabs(args.engine_socket[0])
+                or args.host is not None or args.port is not None or args.verb != "panel"
+                or args.mute_on is not None or args.output or args.device is not None
+                or args.meters or args.mute > 1 or (args.mute and args.watch)):
+            p.error("expected --engine-socket PATH panel [--mute | --watch] [--json] with one absolute path")
+        if (not sys.platform.startswith("linux") or not hasattr(time, "CLOCK_BOOTTIME")
+                or not hasattr(socket, "SO_PEERCRED")):
+            p.error("--engine-socket requires Linux with CLOCK_BOOTTIME and SO_PEERCRED")
+        args.engine_socket = args.engine_socket[0]
+        args.mute_started_ns = mute_started_ns
+    else:
+        if args.verb == "panel" and args.mute:
+            p.error("--mute requires --engine-socket")
+        if args.host is None:
+            args.host = os.environ.get("OA_DAEMON_HOST", "127.0.0.1")
+        if args.port is None:
+            try:
+                args.port = int(os.environ.get("OA_DAEMON_PORT", DEFAULT_PORT))
+            except ValueError:
+                p.error("expected an integer OA_DAEMON_PORT")
     if args.timeout is None:
         # Two seconds for the native control, then a fresh observer read.
         local_action = args.verb == "panel" and (args.mute_on is not None or args.output is not None)
         args.timeout = 4.0 if local_action else 1.0
+        if args.verb == "panel" and args.mute:
+            args.timeout = OUTPUT_WINDOW_NS / 1e9
     if args.verb == "panel" and args.mute_on is not None:
         if (args.host != "127.0.0.1" or args.device not in (None, "0") or args.watch
                 or args.meters or not os.path.isabs(args.mute_on)):
@@ -887,7 +1001,7 @@ def main(argv=None) -> int:
             if value not in ("on", "off"):
                 p.error("expected on or off")
             args.output_target = int(value == "on")
-    if not 1 <= args.port <= 65535:
+    if args.port is not None and not 1 <= args.port <= 65535:
         p.error("expected a port from 1 to 65535")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         p.error("--timeout must be positive and finite")
@@ -945,9 +1059,14 @@ def main(argv=None) -> int:
                     p.error("expected a normalized number from 0 to 1")
 
     try:
-        conn = Conn(args.host, args.port, args.timeout)
-    except (OSError, OverflowError) as e:
-        print(f"cannot connect to {args.host}:{args.port}: {e}",
+        if args.engine_socket:
+            timeout = min(args.timeout, OUTPUT_QUEUE_NS / 1e9) if args.mute else args.timeout
+            conn = Conn(None, None, timeout, engine_socket=args.engine_socket)
+        else:
+            conn = Conn(args.host, args.port, args.timeout)
+    except (OSError, OverflowError, ValueError) as e:
+        endpoint = args.engine_socket or f"{args.host}:{args.port}"
+        print(f"cannot connect to {endpoint}: {e}",
               file=sys.stderr)
         return 2
     with conn.sock:
