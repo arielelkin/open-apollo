@@ -37,6 +37,8 @@ Use --set-preamp CHANNEL link on|off on the first input of an offered pair.
 Use --set-preamp CHANNEL monitoring|mute on|off for direct monitoring.
 Input mute affects only the direct monitor path and never the recording.
 Panel JSON separates session choices in "session" from measured DirectMonitor.
+Optional PipeWire defaults appear in "desktop" as software status only.
+null is still pending. An empty string means unrelated to Apollo or unavailable.
 
 The daemon speaks NUL-terminated messages: commands are text
 ("set <path> <value>"), replies and pushes are JSON {"path":..., "data":...}.
@@ -377,6 +379,7 @@ PANEL_PREAMP = ("GainTapered",)
 PANEL_OUTPUT = ("CRMonitorLevelTapered",)
 PANEL_TIMEOUT = 1.0
 PANEL_PULSE = "/MeterPulse/value"
+DESKTOP_DEFAULTS = ("DefaultSink", "DefaultSource")
 OUTPUT_GRANT = " outputs level mute hp dim mono"
 MIXER_GRANT = " mixer level mute hp dim mono"
 OUTPUT_FIELDS = {
@@ -514,7 +517,7 @@ def panel_snapshots(conn, args, index, keys, *, single_device=False):
     # expected device. A filtered GET could silently discard an alias.
     target = "/?recursive=1"
     if not args.engine_edit:
-        target += "&propfilter=" + ",".join((*keys, "MeterPulse", "TalkbackOn"))
+        target += "&propfilter=" + ",".join((*keys, "MeterPulse", "TalkbackOn", *DESKTOP_DEFAULTS))
     conn.panel_tick = None
     pulse = started = None
     tag = 1
@@ -563,7 +566,23 @@ def panel_snapshots(conn, args, index, keys, *, single_device=False):
 
 def watch_panel_readback(conn, args, index, keys, display):
     before = None
-    for _, values, _ in panel_snapshots(conn, args, index, keys, single_device=conn.engine):
+    deadline = time.monotonic() + min(args.timeout, PANEL_TIMEOUT)
+    for root, values, _ in panel_snapshots(conn, args, index, keys, single_device=conn.engine):
+        # Include software status only in passive displays, after hardware validation.
+        app = root["children"].get("openapollo", {})
+        props = app.get("children", {}).get("pipewire", {}).get("properties", {})
+        pending = False
+        for key in DESKTOP_DEFAULTS:
+            prop = props.get(key)
+            if (isinstance(prop, dict) and prop.get("readonly") is True
+                    and prop.get("type") == "string" and "value" in prop
+                    and (prop["value"] is None or isinstance(prop["value"], str))):
+                values[f"/openapollo/pipewire/{key}/value"] = prop["value"]
+                pending |= prop["value"] is None
+        # A cold graph poll can finish after the first MeterPulse. Use
+        # subsequent heartbeats for a one-shot read only, never for writes.
+        if pending and not args.watch and time.monotonic() < deadline:
+            continue
         if before is None:
             display("snapshot", values)
             if not args.watch:
@@ -1056,12 +1075,17 @@ def cmd_panel(conn: Conn, args) -> int:
 
     def display(event, data):
         session = {path: value for path, value in data.items() if path.rsplit("/", 2)[1] in SESSION_PROPS}
+        desktop = {path: value for path, value in data.items() if path.startswith("/openapollo/pipewire/")}
         if args.json:
             report = {"device": index, "source": "panel-readback" if observer else "daemon-cache",
                       "hardware_observed": True if observer else None, event: data}
+            if session or desktop:
+                report[event] = {path: value for path, value in data.items()
+                                 if path not in session and path not in desktop}
             if session:
-                report[event] = {path: value for path, value in data.items() if path not in session}
                 report["session"] = session
+            if desktop:
+                report["desktop"] = desktop
             print(json.dumps(report, allow_nan=False), flush=True)
             return
         if event == "snapshot":
@@ -1074,6 +1098,8 @@ def cmd_panel(conn: Conn, args) -> int:
             shown = "?" if value is None else json.dumps(value, allow_nan=False)
             if path in session:
                 key = "session " + key
+            elif path in desktop:
+                key = "desktop " + key
             rows.setdefault(parent, []).append(f"{key}={shown}")
         for parent, items in rows.items():
             print(parent or "/", *items, flush=True)

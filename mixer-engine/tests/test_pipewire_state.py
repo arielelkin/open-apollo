@@ -435,3 +435,59 @@ def test_daemon_polls_only_while_subscribed():
     assert d.state.get_value("/openapollo/pipewire/Xruns/value") == 9
     asyncio.run(tick())                 # not again within 2 s
     assert d.pipewire.poll.call_count == 1
+
+
+def test_discarded_poll_does_not_change_the_settings_backend():
+    import asyncio
+
+    d, _, _ = daemon()
+    d.state.subscribe("c1", "/openapollo/pipewire/DefaultSink/value")
+    d.pipewire.run = lambda cmd, env: None
+    before = d.pipewire.env
+
+    async def tick():
+        d._poll_pipewire()
+        d._set_hw_paused(True)
+        await d._pw_task
+
+    asyncio.run(tick())
+    assert d.pipewire.available == d.state.get_value("/openapollo/pipewire/Available") is True
+    assert d.pipewire.env == before
+
+
+def test_daemon_drops_defaults_and_ignores_late_results_after_idle_pause_and_loss():
+    import asyncio
+    from types import SimpleNamespace
+
+    d, client, _ = daemon()
+    path = "/openapollo/pipewire/DefaultSink/value"
+    d.pipewire.poll = Mock(return_value={"DefaultSink": "apollo_monitor"})
+
+    def reset(boundary):
+        if boundary == "idle":
+            d._handle_unsubscribe(client, SimpleNamespace(path=path))
+            d.state.subscribe(client.id, path)
+        elif boundary == "pause":
+            d._set_hw_paused(True)
+            d._set_hw_paused(False)
+        else:
+            d._set_device_online(False)
+            d._set_device_online(True)
+
+    async def check():
+        d.state.subscribe(client.id, path)
+        for boundary in ("idle", "pause", "loss"):
+            d._poll_pipewire()
+            await d._pw_task
+            assert d.state.get_value(path) == "apollo_monitor"
+            reset(boundary)
+            assert d.state.get_value(path) == ""
+            previous = d._pw_task
+            d._poll_pipewire()
+            assert d._pw_task is not previous
+            reset(boundary)
+            await d._pw_task
+            assert d.state.get_value(path) == ""
+            assert path not in d.state._dirty
+
+    asyncio.run(check())

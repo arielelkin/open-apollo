@@ -33,6 +33,7 @@ import subprocess
 from pipewire_dump import apollo_pcm_cards, graph_objects
 
 PREFIX = "/openapollo/pipewire"
+ROUTE_KEYS = ("DefaultSink", "DefaultSource")
 WRITABLE = ("ForceQuantum", "ForceRate")
 _DEFAULTS = {
     "Available": ("bool", False), "Rate": ("int", 0), "Quantum": ("int", 0),
@@ -50,13 +51,13 @@ SETTINGS = ["pw-metadata", "-n", "settings", "0"]
 _NODE = "PipeWire:Interface:Node"
 
 
-def run_tool(cmd, env):
+def run_tool(cmd, env, *, timeout=5):
     """stdout of `cmd`, or None when it is missing, fails or hangs."""
     if shutil.which(cmd[0]) is None:
         return None
     try:
         r = subprocess.run(cmd, env=env, capture_output=True, text=True,
-                           timeout=5)
+                           timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -278,6 +279,25 @@ def snapshot(objs, top=None, owner="", card=None):
     }
 
 
+def _read_snapshot(run, env, owner, card, *, include_top=True):
+    try:
+        dump = run(["pw-dump"], env) if env is not None else None
+        objs = graph_objects(dump or "")
+        top = parse_top(run(["pw-top", "-b", "-n", "2"], env) or "") if include_top else {}
+        return snapshot(objs, top, owner, card)
+    except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError):
+        return None
+
+
+def local_defaults(card):
+    """Only the observer's own desktop. No socket search, pw-top or settings writes."""
+    def run(cmd, env):
+        return run_tool(cmd, env, timeout=1)
+
+    values = _read_snapshot(run, os.environ, "", card, include_top=False) or {}
+    return {k: values.get(k, "") for k in ROUTE_KEYS}
+
+
 class PipeWireState:
     """The last poll and the writes.  `run(cmd, env)` runs a PipeWire tool
     (stdout or None) and `locate(card)` finds it (see locate()); tests and
@@ -295,12 +315,8 @@ class PipeWireState:
     def poll(self, card=None) -> dict:
         """Blocking (pw-dump, pw-top): run it off the event loop."""
         env, owner = self.locate(card)
-        try:
-            dump = self.run(["pw-dump"], env) if env is not None else None
-            objs = graph_objects(dump or "")
-            top = parse_top(self.run(["pw-top", "-b", "-n", "2"], env) or "")
-            values = snapshot(objs, top, owner, card)
-        except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError):
+        values = _read_snapshot(self.run, env, owner, card)
+        if values is None:
             self.env = None
             self.values = {k: v for k, (_, v) in _DEFAULTS.items()}
             self.values["Owner"] = owner

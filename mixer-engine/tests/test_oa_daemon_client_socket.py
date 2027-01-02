@@ -85,7 +85,53 @@ def session(client, observer, local, monkeypatch):
 def test_engine_passive(session, capsys):
     code, commands = session()
     assert code == 0
-    assert json.loads(capsys.readouterr().out)["snapshot"][PATH] is False
+    report = json.loads(capsys.readouterr().out)
+    assert report["snapshot"][PATH] is False
+    assert "desktop" not in report
+    assert all(c.startswith(("get ", "subscribe ")) for c in commands)
+
+
+def test_engine_waits_for_cold_desktop_read_on_passive_get(session, observer, capsys):
+    observer.observe_defaults(0)
+    prefix = "/openapollo/pipewire/"
+
+    reads = []
+
+    def finish_poll(tag):
+        if tag != 1 or reads[-1] != ("get", "/"):
+            return []
+        observer._publish(prefix + "DefaultSink", "apollo_monitor")
+        observer._publish(prefix + "DefaultSource", "")
+        observer.refresh_panel()
+        return [dict(path="/MeterPulse/value", data=2)]
+
+    code, commands = session(on_command=lambda *args: reads.append(args), after_get=finish_poll)
+    assert code == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["desktop"][prefix + "DefaultSink/value"] == "apollo_monitor"
+    assert len([c for c in commands if c.startswith("get /?")]) == 2
+    assert all(c.startswith(("get ", "subscribe ")) for c in commands)
+
+
+def test_engine_desktop_defaults_follow_pulse(session, observer, capsys):
+    sink = "/openapollo/pipewire/DefaultSink/value"
+    source = "/openapollo/pipewire/DefaultSource/value"
+    observer.observe_defaults(0)
+    values = iter(("apollo_monitor", ""))
+
+    def change(verb, path):
+        if (verb, path) == ("get", "/"):
+            observer._publish(sink.removesuffix("/value"), next(values))
+            observer._publish(source.removesuffix("/value"), "")
+
+    code, commands = session("--watch", on_command=change)
+    assert code == 1  # EOF
+    snapshot, update = map(json.loads, capsys.readouterr().out.splitlines())
+    assert snapshot["desktop"] == {sink: "apollo_monitor", source: ""}
+    assert update["desktop"] == {sink: ""}
+    assert {sink, source}.isdisjoint(snapshot["snapshot"] | update["changes"])
+    assert [c for c in commands if c.startswith("subscribe ")] == [
+        "subscribe /devices/0/DeviceOnline/value", "subscribe /MeterPulse/value"]
     assert all(c.startswith(("get ", "subscribe ")) for c in commands)
 
 

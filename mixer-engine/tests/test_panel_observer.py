@@ -125,6 +125,73 @@ def test_null_subscription_and_recovery(observer):
     assert decode(writer.frames, False)[-1]["data"] == pytest.approx(-6.02, abs=.05)
 
 
+def test_local_status_publishes_only_the_selected_cards_defaults(observer, monkeypatch):
+    import json
+    import threading
+    from test_pipewire_state import desktop, REMOVALS
+
+    state = observer.state
+    prefix = "/openapollo/pipewire/"
+    sink, source = prefix + "DefaultSink", prefix + "DefaultSource"
+    assert state.get_prop_dict(sink) is None  # ordinary passive observer
+    observer.observe_defaults(0)
+    graph, info, _ = desktop()
+    events, calls = [], []
+    owner = threading.get_ident()
+
+    def run(cmd, env, **kwargs):
+        assert cmd == ["pw-dump"] and env["XDG_RUNTIME_DIR"] == "/mock/session"
+        assert threading.get_ident() != owner
+        calls.append(cmd)
+        return REMOVALS + json.dumps(graph)
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/mock/session")
+    monkeypatch.setattr(daemon.pipewire_state, "run_tool", run)
+    monkeypatch.setattr(daemon.pipewire_state, "locate", Mock(side_effect=AssertionError))
+
+    async def check():
+        observer._poll_pipewire()
+        assert observer._pw_task is None
+        state.register_callback("test", lambda p, v: events.append((p, v)))
+        # A panel watch requests MeterPulse. A GUI can subscribe directly.
+        state.subscribe("test", "/MeterPulse/value")
+        observer._poll_pipewire()
+        await observer._pw_task
+        assert state.get_value(sink) == "apollo_monitor"
+        assert state.get_value(source) == "apollo_mic_1"
+        state.unsubscribe("test", "/MeterPulse/value")
+        state.subscribe("test", sink + "/value")
+        info[100]["props"]["api.alsa.pcm.card"] = 1
+        observer._poll_pipewire()
+        assert len(calls) == 1
+        observer._pw_next = 0
+        observer._poll_pipewire()
+        await observer._pw_task
+        assert events == [(sink + "/value", "")]
+        assert not state.get_value(sink)
+        assert state.get_value(source) == "apollo_mic_1"
+        assert len(calls) == 2
+        assert "panel_readback" not in state.get_prop_dict(sink)
+        assert state.get_prop_dict(source)["readonly"] is True
+        for field in ("ForceQuantum", "Streams", "Nodes", "Owner"):
+            assert state.get_prop_dict(prefix + field) is None
+        assert state.get_value("/MeterPulse") == 1
+        # A new one-shot CLI must see a pending poll, not the previous
+        # session's positive selection or an apparently unrelated default.
+        state.unsubscribe_all("test")
+        observer._expire_pipewire_if_idle()
+        assert state.get_value(source) is None
+        state.subscribe("test", "/MeterPulse/value")
+        observer._poll_pipewire()
+        state.unsubscribe_all("test")
+        observer._expire_pipewire_if_idle()
+        await observer._pw_task
+        assert state.get_value(source) is None
+        assert len(calls) == 3
+
+    asyncio.run(check())
+
+
 def test_meter_gap_clears_only_affected_holds():
     meter = daemon.ReadbackMeter([(8, 16, 16, 0), (18, 16, 12, 1)])
     meter.set_holds(-1, -1)

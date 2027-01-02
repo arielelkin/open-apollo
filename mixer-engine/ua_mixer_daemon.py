@@ -25,6 +25,7 @@ Usage:
 
 import argparse
 import asyncio
+import copy
 from collections import Counter
 import errno
 import functools
@@ -717,6 +718,8 @@ class MixerDaemon:
         self.network_id = network_id or uuid.uuid4().hex
         self.process_id = uuid.uuid4().hex
         self._meter_pulse_counter = 0
+        self._pw_next, self._pw_task = 0.0, None
+        self._defaults_card = None
 
     def __init__(self, state: StateTree, hw_router: HardwareRouter | None,
                  host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
@@ -880,7 +883,6 @@ class MixerDaemon:
         # /openapollo/pipewire/* (pipewire_state.py): the last poll, the
         # next poll time and the running one
         self.pipewire = pipewire_state.PipeWireState()
-        self._pw_next, self._pw_task = 0.0, None
         # Root /CueBusCount (Settings > CUE BUS COUNT) drives the device's
         # read-only CueBusCount and which CUE outputs are Active
         self.state.register_change_observer(
@@ -1526,6 +1528,8 @@ class MixerDaemon:
     def _set_device_online(self, online: bool):
         """Report /devices/0/DeviceOnline to clients (not persisted: it
         describes the hardware right now, not a setting)."""
+        if not online:
+            self._expire_pipewire_defaults()
         path = "/devices/0/DeviceOnline"
         if self.state.get_value(path + "/value") == online:
             return
@@ -2940,6 +2944,8 @@ class MixerDaemon:
 
     def _set_hw_paused(self, paused: bool):
         self.hw_paused = bool(paused)
+        if self.hw_paused:
+            self._expire_pipewire_defaults()
         self._refresh_chain_ids()
         if self.hw_router:
             self.hw_router.set_paused(paused)
@@ -3128,6 +3134,7 @@ class MixerDaemon:
             if self.console is not None:
                 self.console.history.disconnect(client.id)
             self.state.unsubscribe_all(client.id)
+            self._expire_pipewire_if_idle()
             self.state.unregister_callback(client.id)
             self.clients.pop(client.id, None)
             try:
@@ -4429,21 +4436,53 @@ class MixerDaemon:
                                 params)
         return True
 
+    def _observing_pipewire(self):
+        return ((self._defaults_card is not None and "/MeterPulse/value" in self.state._subs)
+                or any(p.startswith(pipewire_state.PREFIX) for p in self.state._subs))
+
+    def _expire_pipewire_if_idle(self):
+        if self._pw_next and not self._observing_pipewire():
+            self._expire_pipewire_defaults()
+
+    def _expire_pipewire_defaults(self):
+        if self._pw_next:
+            # Only one worker at a time. Let an existing one drain, but do
+            # not let its old route survive a pause, unplug or final reader.
+            self._pw_next = 0.0
+            if self._defaults_card is not None:
+                for key in pipewire_state.ROUTE_KEYS:
+                    self._publish(f"{pipewire_state.PREFIX}/{key}", None)
+            else:
+                self._publish_pipewire(dict.fromkeys(pipewire_state.ROUTE_KEYS, ""))
+
     def _poll_pipewire(self):
         """/openapollo/pipewire/*: pw-dump every 2 s while a client is
         subscribed to them, in a thread (pw-top takes a second)."""
         now = time.monotonic()
-        if (self._pw_task and not self._pw_task.done()) or now < self._pw_next \
-                or not any(p.startswith(pipewire_state.PREFIX)
-                           for p in self.state._subs):
+        if (self._pw_task and not self._pw_task.done()) or now < self._pw_next:
+            return
+        local = self._defaults_card is not None
+        if not self._observing_pipewire() or (not local and self.hw_router and not self._hw_online):
+            self._expire_pipewire_defaults()
             return
         self._pw_next = now + 2.0
-        card = (find_apollo_card(self.hw_router.backend.device_path)
-                if self.hw_router else None)
 
         async def refresh():
-            self._publish_pipewire(
-                await asyncio.to_thread(self.pipewire.poll, card))
+            if local:
+                values = await asyncio.to_thread(pipewire_state.local_defaults, self._defaults_card)
+                if self._pw_next and not self._closing:
+                    for key, value in values.items():
+                        self._publish(f"{pipewire_state.PREFIX}/{key}", value)
+            else:
+                card = (find_apollo_card(self.hw_router.backend.device_path)
+                        if self.hw_router else None)
+                # poll replaces env and values. Publish the settings backend
+                # and the client view together, only for this observation.
+                snapshot = copy.copy(self.pipewire)
+                values = await asyncio.to_thread(snapshot.poll, card)
+                if self._pw_next:
+                    self.pipewire = snapshot
+                    self._publish_pipewire(values)
         self._pw_task = asyncio.get_running_loop().create_task(refresh())
 
     def _publish_pipewire(self, values: dict):
@@ -4570,6 +4609,8 @@ class MixerDaemon:
     def _handle_unsubscribe(self, client: MixerClient, cmd: Command):
         """Handle UNSUBSCRIBE — stop notifications."""
         self.state.unsubscribe(client.id, cmd.path)
+        if cmd.path.startswith(pipewire_state.PREFIX) or cmd.path == "/MeterPulse/value":
+            self._expire_pipewire_if_idle()
 
     def _handle_json(self, client: MixerClient, cmd: Command):
         """Handle raw JSON identification messages from clients.
@@ -5086,6 +5127,14 @@ class PanelObserver(MixerDaemon):
         self._publish("/initialized", False)
         self._publish("/Sleep", False)
 
+    def observe_defaults(self, card):
+        """Only for the same-account local owner. No desktop data on a passive probe."""
+        self._defaults_card = card
+        for key in pipewire_state.ROUTE_KEYS:
+            path = f"{pipewire_state.PREFIX}/{key}"
+            # null until the first completed poll, empty if not selected.
+            self.state.add_runtime_property(path, dict(pipewire_state.PROPERTIES[path], value=None))
+
     def _publish(self, path, value):
         # Bypass both session edits and the normal readback persistence path.
         prop = self.state.get_prop_dict(path)
@@ -5194,6 +5243,8 @@ class PanelObserver(MixerDaemon):
             while self.server.is_serving():
                 await asyncio.sleep(.05)
                 self.refresh_panel()
+                if self._defaults_card is not None:
+                    self._poll_pipewire()
         finally:
             self._closing = True
             if self.monitor is not None:
@@ -5227,6 +5278,7 @@ def observe_panel(card, port, trace=False, *, engine_socket=None, panel_outputs=
     if engine_socket is None:
         asyncio.run(observer.start())
         return
+    observer.observe_defaults(card)
     # Keep the lease until asyncio.run has joined any outstanding ioctl.
     # A passive observer never imports libasound or opens the control device.
     from panel_alsa import control
