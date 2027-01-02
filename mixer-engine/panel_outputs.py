@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Explicit Twin MkII DUO output controls on the local observer socket."""
 import asyncio
+import json
 import logging
 import re
 import secrets
@@ -28,14 +29,33 @@ def _now():
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 
 
+def _raw_value(key, text):
+    if key in ("level", "hp"):
+        if re.fullmatch(r"(?:0\.0|-0\.5|-[1-9][0-9]?\.[05])", text) and float(text) >= -96:
+            return 192 + int(2 * float(text))
+        return None
+    return {"true": 1, "false": 0}.get(text)
+
+
 class PanelOutputs(LocalMonitor):
     profile_type = TwinMkII
     metadata = dict(panel_backend="twin-mkii-outputs-v1")
     pattern = re.compile(rb"([0-9a-f]{32}) (level|mute|hp|dim|mono) "
                          rb"(0|[1-9][0-9]{0,2}) (0|[1-9][0-9]{0,2}) ([1-9][0-9]{0,18})\n")
 
-    def __init__(self, observer, path, write):
-        super().__init__(observer, path, write)
+    def __init__(self, observer, path, write, *, engine=False):
+        super().__init__(observer, path, write, engine=engine)
+        if engine:
+            mon = observer.profile.mon
+            self.actions = {
+                mon + "/CRMonitorLevel/value": "level",
+                mon + "/Mute/value": "mute",
+                observer.profile.hp + "/CRMonitorLevel/value": "hp",
+                mon + "/DimOn/value": "dim",
+                mon + "/MixToMono/value": "mono",
+            }
+            for path, action in self.actions.items():
+                observer.state.get_prop_dict(path)["panel_action"] = action
         self.sample_ns = 0
         self.first_grant_ns = None
         self.pending = None
@@ -123,14 +143,38 @@ class PanelOutputs(LocalMonitor):
     async def _request(self, writer, match, accepted):
         line, nonce, key = match[0], match[1].decode(), match[2].decode()
         before, target, deadline = map(int, match.groups()[2:])
-        operation, field, maximum = OUTPUTS[key]
+
+        def receipt(outcome, successor=None):
+            prefix = outcome + " " + (successor + " " if successor else "")
+            writer.write(prefix.encode() + line)
+
+        refused = self._reserve(nonce, key, before, target, deadline, accepted)
+        if not refused:
+            await self._finish(deadline, receipt, writer.drain)
+        elif refused != "unknown":
+            receipt(refused)
+            await writer.drain()
+
+    def _reserve_engine(self, cmd, deadline):
+        key = self.actions.get(cmd.path)
+        if not key:
+            return "declined"
+        before = _raw_value(key, cmd.raw_params["expected"])
+        target = _raw_value(key, json.dumps(cmd.value))
+        if before is None or target is None:
+            return "declined"
+        return self._reserve(cmd.raw_params["if_panel"], key, before, target, deadline, self.offer)
+
+    def _reserve(self, nonce, key, before, target, deadline, accepted):
+        _, field, maximum = OUTPUTS[key]
+        attempt = nonce, key, before, target, deadline
         now = _now()
         # We can rule out a dispatch only within this owner's history.
         # An earlier owner might have issued this exact, still-live request.
         current = self.offer == nonce + OFFER
         early = self.first_grant_ns is None or deadline - OUTPUT_TIMEOUT_NS < self.first_grant_ns
-        if line in self.dispatched or (not current and (early or deadline <= now)):
-            return
+        if attempt in self.dispatched or (not current and (early or deadline <= now)):
+            return "unknown"
         if (self.busy or early or accepted != self.offer or not current
                 or before != self.baseline[field] or target > maximum or target == before
                 or not self.output_ready() or not fresh_dispatch(now, deadline)):
@@ -138,9 +182,7 @@ class PanelOutputs(LocalMonitor):
             # sample can offer the unchanged baseline for a new action.
             if current and not self.busy:
                 self.withdraw()
-            writer.write(b"declined " + line)
-            await writer.drain()
-            return
+            return "declined"
 
         self.target = self.baseline.copy()
         self.target[field] = bool(target) if maximum == 1 else target
@@ -148,18 +190,24 @@ class PanelOutputs(LocalMonitor):
             self.target["monitor_level_tapered"] = monitor_hw_to_tapered(target)
         self.fields = [k for k in self.target if self.target[k] != self.baseline[k]]
         self.dispatched = {k: v for k, v in self.dispatched.items() if v > now}
-        self.dispatched[line] = deadline
+        self.attempt = attempt
+        self.dispatched[attempt] = deadline
         self.started = self.lost = self.seen = self.changed = False
         self.confirmations = 0
         self.busy = True
         self.idle.clear()
+        self.withdraw()
+        return None
+
+    async def _finish(self, deadline, receipt, drain):
+        nonce, key, _, target, _ = self.attempt
+        operation = OUTPUTS[key][0]
         try:
-            self.withdraw()
             result = await asyncio.to_thread(self._dispatch, operation, target, deadline)
             if result is False:
-                del self.dispatched[line]
-                writer.write(b"declined " + line)
-                await writer.drain()
+                del self.dispatched[self.attempt]
+                receipt("declined")
+                await asyncio.wait_for(drain(), PANEL_TIMEOUT_NS / 1e9)
                 return
             self.completed = _now()
             if result is not True or self.lost or not self._live(self.completed):
@@ -171,9 +219,13 @@ class PanelOutputs(LocalMonitor):
             if self.lost or not self._live(now) or now >= limit:
                 raise OSError("output confirmation lost")
             next_nonce = secrets.token_hex(16)
-            prefix = b"changed " if self.changed else b"applied " + next_nonce.encode() + b" "
-            writer.write(prefix + line)
-            await asyncio.wait_for(writer.drain(), (limit - now) / 1e9)
+            if next_nonce == nonce:
+                raise OSError("output grant did not rotate")
+            if self.changed:
+                receipt("changed")
+            else:
+                receipt("applied", next_nonce)
+            await asyncio.wait_for(drain(), (limit - now) / 1e9)
             # Do not publish a continuation across any intervening movement,
             # including movement while the reply was draining.
             now = _now()
@@ -184,7 +236,7 @@ class PanelOutputs(LocalMonitor):
         except BaseException:
             # A client can disappear while reading a definite refusal.
             # Only an operation that may have reached the device is ambiguous.
-            if line in self.dispatched:
+            if self.attempt in self.dispatched:
                 self.invalid = True
                 logging.exception("Output unconfirmed. Further writes disabled.")
             raise

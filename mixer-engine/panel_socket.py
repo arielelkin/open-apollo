@@ -3,11 +3,14 @@
 import asyncio
 import errno
 import os
+import re
 import signal
 import socket
 import stat
 import struct
 import sys
+
+from panel_alsa import OUTPUT_TIMEOUT_NS
 
 
 def _require(ok, reason):
@@ -25,9 +28,12 @@ class LocalMonitor:
     """One same-UID listener, installed before the read-only observer starts."""
 
     property_path = "/devices/0/PanelControls"
-    engine = False
 
-    def __init__(self, observer, path, write):
+    def __init__(self, observer, path, write, *, engine=False):
+        self.engine = engine
+        if engine:
+            self.metadata = dict(self.metadata, panel_backend="engine-v1")
+        self.task = None
         self.offer = ""
         self.write = write
         self.observer = observer
@@ -46,6 +52,55 @@ class LocalMonitor:
     def withdraw(self):
         if self.offer:
             self._offer("")
+
+    def submit(self, client, cmd):
+        """Reserve synchronously on the peer-checked engine, then keep reading."""
+        params = cmd.raw_params
+        sent = False
+
+        def receipt(outcome, successor=None):
+            nonlocal sent
+            sent = True
+            if client.closed:
+                return
+            if outcome == "applied":
+                reply = dict(params, next_panel=successor) if successor else params
+                self.observer._send_response(client, cmd.path, cmd.value, reply)
+            else:
+                self.observer._send_engine_error(client, cmd.path, "openapollo.panel_" + outcome, params)
+
+        if (params.keys() != {"func_id", "if_panel", "expected", "until_ns"}
+                or any(not isinstance(value, str) for value in params.values())
+                or not re.fullmatch("[0-9a-f]{32}", params["if_panel"])
+                or not re.fullmatch("[1-9][0-9]{0,18}", params["until_ns"])
+                or not re.fullmatch("[1-9][0-9]{0,18}", params["func_id"])):
+            receipt("declined")
+            return
+        deadline = int(params["until_ns"])
+        if deadline - OUTPUT_TIMEOUT_NS < client.panel_since:
+            # A consumed grant could have run on a previous connection or
+            # even under a previous owner. Only a live grant proves refusal.
+            receipt("declined" if self.offer.startswith(params["if_panel"] + " ") else "unknown")
+            return
+        refused = self._reserve_engine(cmd, deadline)
+        if refused:
+            receipt(refused)
+            return
+
+        async def drain():
+            await client.writer.drain()
+            if client.closed:
+                raise OSError("panel peer disconnected")
+
+        async def finish():
+            try:
+                await self._finish(deadline, receipt, drain)
+            except Exception:
+                # A failed drain must never queue a second receipt.
+                if not sent:
+                    receipt("unknown")
+
+        self.task = asyncio.create_task(finish())
 
     async def _accept(self, reader, writer):
         self.peers.add(writer)

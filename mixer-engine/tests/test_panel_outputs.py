@@ -2,6 +2,7 @@
 """Replay through the observer with in-memory listeners and a fake ioctl."""
 import asyncio
 from contextlib import asynccontextmanager
+import json
 import re
 import stat
 from types import SimpleNamespace
@@ -15,6 +16,8 @@ import panel_readback
 import panel_socket
 from panel_mute import PanelMute
 from panel_outputs import PanelOutputs
+from test_console_gain import MemoryWriter, decode
+from ua_mixer_daemon import MixerClient
 from test_panel_observer import observer  # noqa: F401
 from test_panel_readback import TEXT, source  # noqa: F401
 
@@ -50,9 +53,9 @@ def session(observer, monkeypatch):
     monkeypatch.setattr(panel_mute, "_now", lambda: panel_readback.time.now)
 
     @asynccontextmanager
-    async def open_session(controller=PanelOutputs, initial=BASE):
+    async def open_session(controller=PanelOutputs, initial=BASE, *, engine=False):
         path.unlink.reset_mock()
-        async with controller(observer, path, Mock(return_value=True)) as ctl:
+        async with controller(observer, path, Mock(return_value=True), engine=engine) as ctl:
             observer.server = Mock(is_serving=lambda: True)
             advance(ctl, initial)
             yield ctl
@@ -373,4 +376,185 @@ def test_unexpired_replay_after_owner_restart_is_unknown(session):
             assert not await exchange(second, line)
             second.write.assert_not_called()
             assert second.offer and not second.invalid
+    asyncio.run(run())
+
+
+def peer(ctl, *, local=True):
+    writer = MemoryWriter()
+    writer.drain = AsyncMock()
+    writer.transport = Mock()
+    client = MixerClient(None, writer)
+    if local:
+        ctl.peers.add(writer)
+        client.panel_since = panel_readback.time.now
+    return client
+
+
+def send(ctl, client, request):
+    ctl.observer._feed_client_data(client, (request + "\0").encode())
+
+
+def edit(ctl, path, before="-74.0", target="0.0"):
+    nonce = ctl.offer[:32]
+    deadline = panel_readback.time.now + 2_000_000_000
+    return (f"set {path}?if_panel={nonce}&expected={before}&until_ns={deadline}"
+            f"&func_id=7 {target}")
+
+
+def test_engine_output_actions_and_confirmed_receipts(session):
+    async def run():
+        async with session(engine=True) as ctl:
+            state, profile = ctl.observer.state, ctl.observer.profile
+            mon, hp = profile.mon, profile.hp
+            controls = state.get_prop_dict(ctl.property_path)
+            assert controls["panel_control"] and controls["readonly"] and "panel_mute_only" not in controls
+            assert controls["panel_backend"] == "engine-v1" and controls["type"] == "string"
+            assert state.get_value("/devices/0/PanelReadOnly") is True
+            level, phones = mon + "/CRMonitorLevel", hp + "/CRMonitorLevel"
+            mute, dim, mono = mon + "/Mute", mon + "/DimOn", mon + "/MixToMono"
+            actions = {p: state.get_prop_dict(p)["panel_action"] for p in state.all_paths()
+                       if "panel_action" in state.get_prop_dict(p)}
+            assert actions == {level: "level", phones: "hp", mute: "mute", dim: "dim", mono: "mono"}
+            client = peer(ctl)
+            sample = BASE
+            for prop, target, op, raw, old, new in [
+                (level, -0.5, 1, 191, "raw 0", "raw 191"),
+                (level, 0.0, 1, 192, "raw 191", "raw 192"),
+                (phones, -96.0, 5, 0, "raw 44", "raw 0"),
+                (mute, True, 2, 1, "mute 0", "mute 1"),
+                (mute, False, 2, 0, "mute 1", "mute 0"),
+                (dim, True, 6, 1, "dim 0", "dim 1"),
+                (mono, False, 7, 0, "mono 1", "mono 0"),
+            ]:
+                info = state.get_prop_dict(prop)
+                assert info["readonly"] and info["panel_readback"]
+                assert info["type"] == ("bool" if type(target) is bool else "float")
+                generation, nonce = ctl.generation, ctl.offer[:32]
+                path, before = prop + "/value", json.dumps(state.get_value(prop))
+                deadline = panel_readback.time.now + 2_000_000_000
+                line = edit(ctl, path, before, json.dumps(target))
+                send(ctl, client, line)
+                assert not ctl.offer and not ctl.idle.is_set()
+                assert json.dumps(state.get_value(prop)) == before
+                await wait_pending(ctl, ctl.task)
+                ctl.write.assert_called_once_with(op, raw, generation, deadline)
+                sample = sample.replace(old, new)
+                advance(ctl, sample, since=generation + 1)
+                assert not client.writer.frames and not ctl.offer
+                advance(ctl, sample, since=generation + 1)
+                await ctl.task
+                assert re.fullmatch(r"[a-f0-9]{32} outputs level mute hp dim mono", ctl.offer)
+                assert ctl.offer[:32] != nonce
+                params = dict(if_panel=nonce, expected=before, until_ns=str(deadline),
+                              func_id=7, next_panel=ctl.offer[:32])
+                reply, = decode(client.writer.frames, False)
+                assert reply == dict(path=path, parameters=params, data=target)
+                assert type(reply["data"]) is type(target)
+                ctl.write.reset_mock()
+                client.writer.frames.clear()
+
+        async with session(initial=sample, engine=True) as restarted:
+            client = peer(restarted)
+            send(restarted, client, line)
+            assert decode(client.writer.frames, False)[0]["error"] == "openapollo.panel_unknown"
+            restarted.write.assert_not_called()
+    asyncio.run(run())
+
+
+def test_engine_only_canonical_requests_reach_reservation(session):
+    async def run():
+        async with session(engine=True) as ctl:
+            path = ctl.observer.profile.hp + "/CRMonitorLevel/value"
+            line = edit(ctl, path)
+            public, client = peer(ctl, local=False), peer(ctl)
+            send(ctl, public, line)
+            assert "read-only" in decode(public.writer.frames, False)[0]["error"]
+            for old, bad in [
+                (" 0.0", " 0"), (" 0.0", " -0.0"), (" 0.0", " -0.25"), (" 0.0", " 0.00"),
+                (" 0.0", " -96.5"), (" 0.0", " -1e0"), (" 0.0", ' "0.0"'), (" 0.0", " false"),
+                ("-74.0", "-074.0"), ("-74.0", "-74"), ("-74.0", "-74%2E0"),
+                ("&expected", "&expected=-74.0&expected"), ("&func_id", "&extra=1&func_id"),
+                ("CRMonitorLevel", "CRMonitorLevelTapered"), ("/value?", "?"), ("set ", "set  "),
+                ("6300000000", "6299999999"), ("func_id=7", "func_id=0"),
+            ]:
+                send(ctl, client, line.replace(old, bad))
+                assert decode(client.writer.frames[-1:], False)[0]["error"] == "openapollo.panel_declined"
+            assert ctl.offer
+            for before, target in [("-73.5", "0.0"), ("-74.0", "-74.0")]:
+                send(ctl, client, edit(ctl, path, before, target))
+                assert not ctl.offer
+                advance(ctl)
+            assert not ctl.task
+            ctl.write.assert_not_called()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["changed", "draining", "disconnect", "ambiguous", "declined"])
+def test_engine_competing_requests_and_interrupted_continuation(session, case):
+    async def run():
+        async with session(engine=True) as ctl:
+            path = ctl.observer.profile.hp + "/CRMonitorLevel/value"
+            nonce, line = ctl.offer[:32], edit(ctl, path)
+            client, other = peer(ctl), peer(ctl)
+            if case == "ambiguous":
+                ctl.write.side_effect = OSError("no receipt")
+            elif case == "declined":
+                ctl.write.return_value = False
+
+            def drain():
+                assert not ctl.offer
+                if case == "draining":
+                    advance(ctl, BASE, since=46, manual=46)
+                if case == "disconnect":
+                    raise ConnectionError("lost client")
+
+            client.writer.drain.side_effect = drain
+            send(ctl, client, line)
+            send(ctl, other, line.replace("func_id=7", "func_id=8"))
+            assert decode(other.writer.frames, False)[0]["error"] == "openapollo.panel_unknown"
+            if case not in ("ambiguous", "declined"):
+                await wait_pending(ctl, ctl.task)
+                advance(ctl, HP, since=44)
+                advance(ctl, HP, since=45, manual=45 if case == "changed" else 41)
+            await ctl.task
+            ctl.write.assert_called_once()
+            assert ctl.idle.is_set() and not ctl.offer
+            reply, = decode(client.writer.frames, False)
+            params = dict(if_panel=nonce, expected="-74.0",
+                          until_ns="6300000000", func_id=7)
+            if case in ("draining", "disconnect"):
+                assert reply["data"] == 0.0
+                assert "next_panel" in reply["parameters"]
+            else:
+                outcome = "unknown" if case == "ambiguous" else case
+                assert reply == dict(path=path, parameters=params, error="openapollo.panel_" + outcome)
+            generation = ctl.observer.source.generation + 1
+            advance(ctl, BASE, since=generation, manual=generation)
+            assert ctl.invalid == (case in ("ambiguous", "disconnect"))
+            assert bool(ctl.offer) != ctl.invalid
+            assert ctl.offer[:32] != reply["parameters"].get("next_panel")
+            send(ctl, other, "get " + path)
+            assert decode(other.writer.frames, False)[-1] == dict(path=path, data=-74.0)
+    asyncio.run(run())
+
+
+def test_engine_without_output_opt_in_stays_mute_only(session):
+    async def run():
+        async with session(PanelMute, engine=True) as ctl:
+            client = peer(ctl)
+            state = ctl.observer.state
+            assert state.get_prop_dict(ctl.property_path)["panel_mute_only"]
+            assert state.get_prop_dict(ctl.property)["panel_action"] == "mute-on"
+            send(ctl, client, edit(ctl, ctl.observer.profile.hp + "/CRMonitorLevel/value"))
+            assert decode(client.writer.frames, False)[0]["error"] == "openapollo.panel_declined"
+            assert ctl.offer
+            path = ctl.property + "/value"
+            nonce = ctl.offer[:32]
+            send(ctl, client, edit(ctl, path, "false", "true"))
+            await wait_pending(ctl, ctl.task)
+            advance(ctl, BASE.replace("mute 0", "mute 1"), since=0)
+            await ctl.task
+            ctl.write.assert_called_once_with(43, 6_300_000_000)
+            params = dict(if_panel=nonce, expected="false", until_ns="6300000000", func_id=7)
+            assert decode(client.writer.frames, False)[-1] == dict(path=path, parameters=params, data=True)
     asyncio.run(run())

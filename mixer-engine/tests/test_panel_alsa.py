@@ -232,3 +232,34 @@ def test_output_lease_uses_distinct_element_and_original_deadline(synthetic_alsa
     assert fields == [5, 192, GENERATION, DEADLINE]
     lib.snd_ctl_elem_write.assert_called_once()
     lib.snd_ctl_close.assert_called_once_with(handle)
+
+
+@pytest.mark.parametrize("outputs", [False, True])
+def test_engine_leases_only_explicit_profile(synthetic_alsa, monkeypatch, outputs):
+    from pathlib import Path
+    import panel_readback
+    import panel_socket
+    import ua_mixer_daemon as daemon
+    from panel_mute import PanelMute
+    from panel_outputs import PanelOutputs
+
+    lib, source, _ = synthetic_alsa
+    endpoint = Path("/mock/engine")
+    monkeypatch.setattr(panel_readback, "Panel", lambda card: source)
+    observer = Mock(source=source, profile=SimpleNamespace(mon="/mon", hp="/hp"))
+    observer.state.get_prop_dict.side_effect = lambda path: {}
+    monkeypatch.setattr(daemon, "PanelObserver", Mock(return_value=observer))
+
+    async def run(monitor):
+        assert monitor.engine and monitor.path == endpoint
+        assert type(monitor) is (PanelOutputs if outputs else PanelMute)
+        lib.snd_ctl_elem_lock.assert_called_once()
+        lib.snd_ctl_close.assert_not_called()
+
+    monkeypatch.setattr(panel_socket, "run_with_monitor", run)
+    daemon.observe_panel(SYNTHETIC_CARD, 4710, engine_socket=endpoint, panel_outputs=outputs)
+    handle, ident = lib.snd_ctl_elem_lock.call_args.args
+    name = panel_alsa.OUTPUTS_NAME if outputs else panel_alsa.NAME
+    lib.snd_ctl_elem_id_set_name.assert_called_once_with(ident, name)
+    lib.snd_ctl_elem_write.assert_not_called()
+    lib.snd_ctl_close.assert_called_once_with(handle)

@@ -22,13 +22,10 @@ class PanelMute(LocalMonitor):
     pattern = re.compile(rb"[0-9a-f]{32} mute 1\n")
 
     def __init__(self, observer, path, write, *, engine=False):
-        super().__init__(observer, path, write)
-        self.engine = engine
+        super().__init__(observer, path, write, engine=engine)
         if engine:
-            self.metadata = dict(panel_backend="engine-v1", panel_mute_only=True)
             self.property = observer.profile.mon + "/Mute"
             observer.state.get_prop_dict(self.property)["panel_action"] = "mute-on"
-        self.task = None
         self.pending = None
         self.dispatched = None
 
@@ -118,43 +115,14 @@ class PanelMute(LocalMonitor):
             writer.write(outcome.encode("ascii") + b" " + line)
             await writer.drain()
 
-    def submit(self, client, cmd):
-        """Only reached on a peer-checked engine connection."""
-        params = cmd.raw_params
-        def receipt(outcome):
-            if client.closed:
-                return
-            if outcome == "applied":
-                self.observer._send_response(client, cmd.path, True, params)
-            else:
-                self.observer._send_engine_error(client, cmd.path, "openapollo.panel_" + outcome, params)
-
+    def _reserve_engine(self, cmd, deadline):
         if (cmd.path != self.property + "/value" or cmd.value is not True
-                or params.keys() != {"func_id", "if_panel", "expected", "until_ns"}
-                or any(not isinstance(value, str) for value in params.values())
-                or params["expected"] != "false"
-                or not re.fullmatch("[0-9a-f]{32}", params["if_panel"])
-                or not re.fullmatch("[1-9][0-9]{0,18}", params["until_ns"])
-                or not re.fullmatch("[1-9][0-9]{0,18}", params["func_id"])):
-            receipt("declined")
-            return
-        deadline = int(params["until_ns"])
-        if deadline - OUTPUT_TIMEOUT_NS < client.panel_since:
-            receipt("declined")
-            return
-        refused = self._reserve(params["if_panel"] + " mute", deadline)
-        if refused:
-            receipt(refused)
-            return
+                or cmd.raw_params["expected"] != "false"):
+            return "declined"
+        return self._reserve(cmd.raw_params["if_panel"] + " mute", deadline)
 
-        async def finish():
-            try:
-                outcome = await self._apply(deadline)
-            except Exception:
-                outcome = "unknown"
-            receipt(outcome)
-
-        self.task = asyncio.create_task(finish())
+    async def _finish(self, deadline, receipt, drain):
+        receipt(await self._apply(deadline))
 
 
 async def run_with_mute(observer, path, write):

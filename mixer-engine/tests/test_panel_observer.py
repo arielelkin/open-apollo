@@ -172,9 +172,11 @@ def test_explicit_option_precedes_backend_and_state(monkeypatch):
     argv = ["daemon", "--observe-panel", "0"]
     monkeypatch.setattr(sys, "argv", argv)
     daemon.main()
-    observe.assert_called_once_with(0, 4710, False, mute_socket=None, output_socket=None, engine_socket=None)
+    observe.assert_called_once_with(0, 4710, False, mute_socket=None, output_socket=None, engine_socket=None, panel_outputs=False)
     for conflict in (["--usb"], ["--preserve-hardware"], ["--no-hardware"],
                      ["--engine-sock=/mock"], ["--engine-socket", "relative"],
+                     ["--panel-outputs"], ["--panel-outputs", "--panel-output-socket=/mock"],
+                     ["--engine-socket=/mock", "--panel-outputs", "--panel-outputs"],
                      ["--engine-socket=/mock", "--engine-sock=/other"],
                      ["--engine-socket=/mock", "--panel-mute-socket=/other"],
                      ["--panel", "/nonexistent"], ["--panel-mute=/nonexistent"],
@@ -191,7 +193,12 @@ def test_explicit_option_precedes_backend_and_state(monkeypatch):
         daemon.main()
     monkeypatch.setattr(sys, "argv", argv + ["--panel-output-socket", "foo"])
     daemon.main()
-    observe.assert_called_with(0, 4710, False, mute_socket=None, output_socket=Path("foo"), engine_socket=None)
+    observe.assert_called_with(0, 4710, False, mute_socket=None, output_socket=Path("foo"), engine_socket=None, panel_outputs=False)
     monkeypatch.setattr(sys, "argv", argv + ["--engine-socket", "/mock/engine"])
     daemon.main()
-    observe.assert_called_with(0, 4710, False, mute_socket=None, output_socket=None, engine_socket=Path("/mock/engine"))
+    observe.assert_called_with(0, 4710, False, mute_socket=None, output_socket=None,
+                               engine_socket=Path("/mock/engine"), panel_outputs=False)
+    monkeypatch.setattr(sys, "argv", argv + ["--engine-socket=/mock/engine", "--panel-outputs"])
+    daemon.main()
+    observe.assert_called_with(0, 4710, False, mute_socket=None, output_socket=None,
+                               engine_socket=Path("/mock/engine"), panel_outputs=True)
