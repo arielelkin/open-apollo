@@ -12,13 +12,17 @@ import unittest
 HERE = Path(__file__).resolve().parent
 
 
-def apollo(label, device, card=None, widths=(16, 10)):
+def apollo(label, device, card=None, widths=(16, 10), *, profiles=None):
     def obj(kind, props):
         props["alsa.driver_name"] = "ua_apollo"
         return {"type": "PipeWire:Interface:" + kind, "info": {"props": props}}
 
     dev = obj("Device", {} if card is None else {"api.alsa.card": card})
     dev["id"] = device
+    if profiles is not None:
+        dev["info"]["params"] = {"EnumProfile": [
+            {"index": index, "name": name} for index, name in profiles
+        ]}
     result = [dev]
     for direction, width in zip(("input", "output"), widths):
         props = {"node.name": f"alsa_{direction}.{label}.pro-{direction}-0", "audio.channels": width}
@@ -31,7 +35,8 @@ def apollo(label, device, card=None, widths=(16, 10)):
 class CardSelection(unittest.TestCase):
     def setup_map(self, objects, *, expected=None, model="twin-mkii", card="2", rate="48k",
                   delay=False, status=" 99. Apollo Twin MkII [alsa]", restart=None,
-                  restart_error=None, switching=False, omit_model=False, dsp_state=None):
+                  restart_error=None, switching=False, omit_model=False, dsp_state=None,
+                  profile_calls=None):
         # Restrict PATH to the tools used for file processing. Neither the
         # desktop nor the service manager can be contacted from this test.
         with tempfile.TemporaryDirectory() as folder:
@@ -52,7 +57,7 @@ pw-dump() {
 wpctl() {
     if [ "$1" = status ]; then echo "$STATUS"; fi
     if [ "$1" = set-profile ]; then
-        echo "$2" >> "$HOME/profiles"
+        echo "$2 $3" >> "$HOME/profiles"
         printf '%s' "$SWITCHING" > "$HOME/switching"
     fi
 }
@@ -82,6 +87,10 @@ source "$@"
                                     executable=shutil.which("bash"), text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             config = home / ".config/pipewire/pipewire.conf.d/apollo-io-map.conf"
+            profiles = home / "profiles"
+            calls = profiles.read_text().splitlines() if profiles.exists() else []
+            if profile_calls is not None:
+                self.assertEqual(calls, profile_calls, result.stdout)
             if restart_error:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(restart_error, result.stdout)
@@ -89,7 +98,6 @@ source "$@"
                 self.assertIn(f"Unverified config remains at {config}", result.stdout)
                 self.assertIn("may already be active", result.stdout)
                 self.assertNotIn("Setup complete!", result.stdout)
-                self.assertEqual((home / "profiles").read_text().split(), expected)
                 return
             if expected is None:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -115,8 +123,8 @@ source "$@"
                        if "node.target" in line}
             self.assertEqual(targets, {f"alsa_input.{name}.pro-input-0",
                                        f"alsa_output.{name}.pro-output-0"})
-            if restart:
-                self.assertEqual((home / "profiles").read_text().split(), [str(device), "52"])
+            if profile_calls is None:
+                self.assertEqual(calls, [f"{device} 1"] + (["52 1"] if restart else []))
             return generated
 
     def test_duo_model_matches_captured_alsa_order(self):
@@ -162,9 +170,36 @@ source "$@"
         old = apollo("mkii", 12, 2)
         other = apollo("x4", 12, 1, (22, 24))
         self.setup_map(old, expected=(12, "mkii"), restart=other + apollo("mkii", 52, 2))
-        self.setup_map(old, expected=["12"], restart=other, restart_error="did not return")
-        self.setup_map(old, expected=["12", "52"], restart=apollo("changed", 52, 2),
-                       restart_error="node names changed")
+        self.setup_map(old, restart=other, restart_error="did not return", profile_calls=["12 1"])
+        self.setup_map(old, restart=apollo("changed", 52, 2), restart_error="node names changed",
+                       profile_calls=["12 1", "52 1"])
+
+    def test_device_profile_index_reselected_after_restart(self):
+        other = apollo("x4", 11, 1, (22, 24), profiles=[(1, "pro-audio")])
+        old = apollo("mkii", 12, 2, profiles=[(1, "multichannel"), (4, "pro-audio")])
+        restarted = apollo("mkii", 52, 2, profiles=[(1, "multichannel"), (7, "pro-audio")])
+        self.setup_map(other + old, expected=(12, "mkii"), restart=restarted + other,
+                       profile_calls=["12 4", "52 7"])
+
+    def test_empty_profile_list_preserves_legacy_fallback(self):
+        self.setup_map(apollo("mkii", 12, 2, profiles=[]), expected=(12, "mkii"),
+                       profile_calls=["12 1"])
+
+    def test_device_profile_conflicts_prevent_profile_switch(self):
+        for profiles in ([(1, "multichannel")],
+                         [("4", "pro-audio")],
+                         [(True, "pro-audio")],
+                         [(-1, "pro-audio")],
+                         [(4, "pro-audio"), (7, "pro-audio")],
+                         [(4, "pro-audio"), (4, "multichannel")]):
+            with self.subTest(profiles=profiles):
+                self.setup_map(apollo("mkii", 12, 2, profiles=profiles), profile_calls=[])
+
+    def test_profile_conflict_after_restart_leaves_config_unverified(self):
+        old = apollo("mkii", 12, 2, profiles=[(4, "pro-audio")])
+        restarted = apollo("mkii", 52, 2, profiles=[(7, "pro-audio"), (7, "multichannel")])
+        self.setup_map(old, restart=restarted, restart_error="one pro-audio profile index",
+                       profile_calls=["12 4"])
 
     def test_profile_switch_before_and_after_restart(self):
         self.setup_map(apollo("mkii", 12, 2), expected=(12, "mkii"), switching=True,

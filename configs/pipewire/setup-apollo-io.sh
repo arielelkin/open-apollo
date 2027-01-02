@@ -711,17 +711,35 @@ def cards(props):
     return {str(props[k]) for k in ("alsa.card", "api.alsa.card", "api.alsa.pcm.card")
             if k in props}
 
+def pro_audio_index(info):
+    profiles = (info.get("params") or {}).get("EnumProfile")
+    if profiles is None or profiles == []:
+        return 1  # Older graphs do not expose profile metadata.
+    if not isinstance(profiles, list) or not all(isinstance(p, dict) for p in profiles):
+        return "unresolved"
+    indices = [p.get("index") for p in profiles if p.get("name") == "pro-audio"]
+    if not indices or any(type(i) is not int or i < 0 for i in indices) or len(set(indices)) != 1:
+        return "unresolved"
+    index = indices[0]
+    if any(p.get("index") == index and p.get("name") != "pro-audio" for p in profiles):
+        return "unresolved"
+    return index
+
 devices = {}
+device_info = {}
 nodes = []
 all_names = []
 for obj in objs:
-    props = (obj.get("info") or {}).get("props") or {}
+    info = obj.get("info") or {}
+    props = info.get("props") or {}
     if obj.get("type") == "PipeWire:Interface:Node":
         all_names.append(props.get("node.name"))
     if props.get("alsa.driver_name") != "ua_apollo":
         continue
     if obj.get("type") == "PipeWire:Interface:Device":
-        devices[str(obj["id"])] = cards(props)
+        dev = str(obj["id"])
+        devices[dev] = cards(props)
+        device_info[dev] = info
     elif obj.get("type") == "PipeWire:Interface:Node":
         nodes.append(props)
 
@@ -748,8 +766,11 @@ if devices:
     selected = matches[0]
 elif not single:
     sys.exit(0)
-if mode == "device":
-    print(selected or "unlisted")
+if mode == "profile":
+    if selected:
+        print(selected, pro_audio_index(device_info[selected]), sep="\t")
+    else:
+        print("unlisted")
     sys.exit(0)
 
 def node(direction, width):
@@ -794,35 +815,45 @@ pw_query() {
 }
 
 # Text fallback only when pw-dump has no Apollo device, never on a mismatch.
-find_device_id() {
-    local id name
-    id=$(pw_query device)
-    if [ "$id" = unlisted ]; then
+find_device_profile() {
+    local selection name id
+    selection=$(pw_query profile)
+    if [ "$selection" = unlisted ]; then
         name=$(model_of "$IO_MAP_FILE" "$APOLLO_CARD")
         [ -n "$name" ] || return 0
         id=$(wpctl status 2>/dev/null | grep '\[alsa\]' | grep -F "$name" \
             | awk 'match($0, /[0-9]+\./) { id=substr($0,RSTART,RLENGTH-1); n++ }
                    END { if (n == 1) print id }' || true)
+        selection=""
+        [ -z "$id" ] || selection="$id"$'\t'1
     fi
-    echo "$id"
+    echo "$selection"
 }
 
-DEVICE_ID=""
-for _ in 1 2 3 4 5; do
-    DEVICE_ID=$(find_device_id)
-    [ -n "$DEVICE_ID" ] && break
-    sleep 1
-done
+# Read the device ID and profile index from the same graph snapshot.
+wait_for_device_profile() {   # attempts
+    local i selection
+    for ((i = 0; i < $1; i++)); do
+        selection=$(find_device_profile)
+        if [ -n "$selection" ]; then
+            IFS=$'\t' read -r DEVICE_ID PROFILE_INDEX <<< "$selection"
+            [ "$PROFILE_INDEX" != unresolved ] ||
+                die "Cannot identify one pro-audio profile index on Apollo device $DEVICE_ID."
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
 
-if [ -z "$DEVICE_ID" ]; then
+wait_for_device_profile 5 ||
     die "Cannot identify one ua_apollo device in PipeWire for this channel map. Check the driver and --card N."
-fi
 
 log "Found Apollo device ID: $DEVICE_ID"
 
-# Set pro-audio profile (index 1) — required for multi-channel access
+# Set the pro-audio profile required for multi-channel access.
 # WirePlumber's alsa_monitor.rules doesn't auto-select pro-audio
-if wpctl set-profile "$DEVICE_ID" 1 2>/dev/null; then
+if wpctl set-profile "$DEVICE_ID" "$PROFILE_INDEX" 2>/dev/null; then
     log "Set pro-audio profile on device $DEVICE_ID"
 else
     log "Warning: failed to set pro-audio profile (may already be set)"
@@ -878,21 +909,15 @@ if systemctl --user is-active pipewire.service &>/dev/null; then
 
     # Re-set pro-audio profile after restart (lost during restart)
     sleep 1
-    NEW_DEVID=""
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        NEW_DEVID=$(find_device_id)
-        [ -n "$NEW_DEVID" ] && break
-        sleep 1
-    done
-    [ -n "$NEW_DEVID" ] ||
+    wait_for_device_profile 10 ||
         die "The selected Apollo did not return after PipeWire restarted."
-    wpctl set-profile "$NEW_DEVID" 1 2>/dev/null || true
-    ACTIVE_NODES=$(wait_for_nodes "$NEW_DEVID") ||
+    wpctl set-profile "$DEVICE_ID" "$PROFILE_INDEX" 2>/dev/null || true
+    ACTIVE_NODES=$(wait_for_nodes "$DEVICE_ID") ||
         die "Cannot verify the selected Apollo after PipeWire restarted."
     [ "$ACTIVE_NODES" = "$NODES" ] ||
         die "Apollo node names changed after PipeWire restarted. Re-run setup for this card."
     trap - EXIT
-    log "Verified pro-audio nodes on device $NEW_DEVID"
+    log "Verified pro-audio nodes on device $DEVICE_ID"
 fi
 
 # ── Step 9: Verify ──
