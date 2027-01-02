@@ -4345,6 +4345,7 @@ version = "0.1.0"
 dependencies = [
  "log",
  "mdns-sd",
+ "rustix 1.1.5",
  "serde_json",
  "socket2",
  "tokio",

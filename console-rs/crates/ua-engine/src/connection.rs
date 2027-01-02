@@ -1,4 +1,4 @@
-//! TCP connection to a UA Mixer Engine (4710): NUL framing, identity handshake, `func_id` request
+//! UA Mixer Engine over TCP (4710) or an explicit local socket: NUL framing, identity, `func_id` request
 //! correlation and reconnect with backoff, on a tokio runtime on its own thread.
 //!
 //! **Read-only by default.** Unless [`Options::allow_writes`] is set, `set` and `post` are refused
@@ -16,7 +16,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc as tmpsc;
 
@@ -94,6 +94,10 @@ impl fmt::Display for Endpoint {
 /// Connection options. The defaults are read-only.
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Use only this absolute Unix socket path. The endpoint must be loopback and
+    /// serves as a label only. Never inferred from an address or Bonjour record.
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    pub local_socket: Option<std::path::PathBuf>,
     /// Sent as `{"path":"client_id","data":…}` (Console sends `console`).
     pub client_id: String,
     /// 32 hex digits identifying this client machine, sent as `{"path":"networkID",…}`.
@@ -126,6 +130,8 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
+            #[cfg(all(feature = "local-socket", target_os = "linux"))]
+            local_socket: None,
             client_id: "uaconsole".into(),
             network_id: random_network_id(),
             network_id_key: "networkID".into(),
@@ -685,6 +691,12 @@ struct Task {
     meters: Arc<MeterStore>,
 }
 
+enum Stream {
+    Tcp(TcpStream),
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    Local(tokio::net::UnixStream),
+}
+
 enum End {
     Closed,
     Lost(String),
@@ -753,6 +765,42 @@ impl Task {
         self.shared.closed.load(Relaxed)
     }
 
+    async fn connect(&self) -> std::io::Result<Stream> {
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        if let Some(path) = &self.options.local_socket {
+            use std::io::{Error, ErrorKind};
+            if !self.endpoint.is_local()
+                || !path.is_absolute()
+                || path.as_os_str().as_encoded_bytes().contains(&0)
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "expected loopback endpoint and absolute socket path",
+                ));
+            }
+            let uid = rustix::process::getuid();
+            if uid.is_root() || uid != rustix::process::geteuid() {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            let stream = tokio::net::UnixStream::connect(path).await?;
+            if stream.peer_cred()?.uid() != uid.as_raw() {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            return Ok(Stream::Local(stream));
+        }
+
+        let stream = TcpStream::connect((self.endpoint.host.as_str(), self.endpoint.port)).await?;
+        let _ = stream.set_nodelay(true);
+        {
+            let sock = socket2::SockRef::from(&stream);
+            let ka = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(10))
+                .with_interval(Duration::from_secs(5));
+            let _ = sock.set_tcp_keepalive(&ka);
+        }
+        Ok(Stream::Tcp(stream))
+    }
+
     async fn run(self, mut rx: tmpsc::UnboundedReceiver<Request>) {
         let mut attempt = 0u32;
         loop {
@@ -760,16 +808,17 @@ impl Task {
                 break;
             }
             self.set_state(ConnectionState::Connecting);
-            let connect = tokio::time::timeout(
-                self.options.connect_timeout,
-                TcpStream::connect((self.endpoint.host.as_str(), self.endpoint.port)),
-            );
+            let connect = tokio::time::timeout(self.options.connect_timeout, self.connect());
             let reason = match connect.await {
                 Ok(Ok(stream)) => {
                     attempt = 0;
                     self.shared.counters.connects.fetch_add(1, Relaxed);
                     self.shared.generation.fetch_add(1, Relaxed);
-                    let end = self.session(stream, &mut rx).await;
+                    let end = match stream {
+                        Stream::Tcp(s) => self.session(s.into_split(), &mut rx).await,
+                        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+                        Stream::Local(s) => self.session(s.into_split(), &mut rx).await,
+                    };
                     self.meters.reset_progress();
                     match end {
                         End::Closed => break,
@@ -840,17 +889,12 @@ impl Task {
         self.shared.next_func_id.fetch_add(1, Relaxed)
     }
 
-    async fn session(&self, stream: TcpStream, rx: &mut tmpsc::UnboundedReceiver<Request>) -> End {
-        let _ = stream.set_nodelay(true);
-        {
-            let sock = socket2::SockRef::from(&stream);
-            let ka = socket2::TcpKeepalive::new()
-                .with_time(Duration::from_secs(10))
-                .with_interval(Duration::from_secs(5));
-            let _ = sock.set_tcp_keepalive(&ka);
-        }
+    async fn session(
+        &self,
+        (mut rd, mut wr): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+        rx: &mut tmpsc::UnboundedReceiver<Request>,
+    ) -> End {
         let generation = self.shared.generation.load(Relaxed);
-        let (mut rd, mut wr) = stream.into_split();
         let mut out: Vec<u8> = Vec::new();
         let mut count_out = 0u64;
         if self.options.send_identity {
@@ -1308,11 +1352,96 @@ mod tests {
         (handle, BufReader::new(peer))
     }
 
-    fn command(peer: &mut BufReader<Peer>) -> String {
+    fn command(peer: &mut impl BufRead) -> String {
         let mut frame = Vec::new();
         peer.read_until(0, &mut frame).unwrap();
         assert_eq!(frame.pop(), Some(0));
         String::from_utf8(frame).unwrap()
+    }
+
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    #[test]
+    fn local_socket_carries_one_gated_engine_session() {
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!("ua-{}.sock", random_network_id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let options = Options {
+            local_socket: Some(path.clone()),
+            send_identity: false,
+            console_hello: false,
+            load_tree: false,
+            reconnect: false,
+            ..Options::default()
+        };
+        let remote = Engine::connect(Endpoint::new("192.0.2.1", 0), options.clone());
+        let next = || remote.updates().recv_timeout(WAIT).unwrap();
+        assert!(matches!(next(), Update::State(ConnectionState::Connecting)));
+        assert!(matches!(next(), Update::State(ConnectionState::Failed(_))));
+        assert_eq!(remote.generation(), 0);
+        drop(remote);
+
+        let handle = Engine::connect(Endpoint::new("127.0.0.1", 0), options);
+        let next = || handle.updates().recv_timeout(WAIT).unwrap();
+        assert!(matches!(next(), Update::State(ConnectionState::Connecting)));
+        let state = next();
+        std::fs::remove_file(path).unwrap();
+        let uid = rustix::process::getuid();
+        if uid.is_root() || uid != rustix::process::geteuid() {
+            assert!(matches!(state, Update::State(ConnectionState::Failed(_))));
+            assert_eq!(handle.generation(), 0);
+            return;
+        }
+        assert!(matches!(state, Update::State(ConnectionState::Ready)));
+        assert_eq!(handle.generation(), 1);
+        listener.set_nonblocking(true).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        let mut peer = BufReader::new(socket);
+        let read = handle.request("/probe/value", false);
+        assert_eq!(command(&mut peer), "get /probe/value?func_id=1");
+        let reply = serde_json::json!({"path":"/probe/value","parameters":{"func_id":1},"data":false});
+        write!(peer.get_mut(), "{reply}\0").unwrap();
+        assert_eq!(read.wait(WAIT).unwrap().value(), Some(Value::Bool(false)));
+
+        handle.send(Command::Subscribe("/probe/value".into())).unwrap();
+        assert_eq!(command(&mut peer), "subscribe /probe/value");
+        let edit = Command::set_raw("/probe/value", "true");
+        assert!(matches!(handle.send(edit.clone()), Err(Error::WriteRefused)));
+        handle.set_allow_writes(true);
+        handle.send(edit).unwrap();
+        assert_eq!(command(&mut peer), "set /probe/value?func_id=2 true");
+        let push = serde_json::json!({"path":"/probe/value","data":true});
+        write!(peer.get_mut(), "{push}\0").unwrap();
+        let Update::Values(values) = next() else { panic!() };
+        assert_eq!(values, [("/probe".to_owned(), Value::Bool(true))]);
+        let counters = handle.counters();
+        assert_eq!(counters.connects, 1);
+        assert_eq!(counters.commands_out, 3);
+        assert_eq!(counters.refused_writes, 1);
+    }
+
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    #[test]
+    fn local_socket_failure_never_falls_back_to_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
+        let missing = std::env::temp_dir().join(format!("missing-{}", random_network_id()));
+        for path in [missing, "relative.sock".into()] {
+            let options = Options {
+                local_socket: Some(path),
+                reconnect: false,
+                ..Options::default()
+            };
+            let handle = Engine::connect(endpoint.clone(), options);
+            let next = || handle.updates().recv_timeout(WAIT).unwrap();
+            assert!(matches!(next(), Update::State(ConnectionState::Connecting)));
+            assert!(matches!(next(), Update::State(ConnectionState::Failed(_))));
+            assert_eq!(handle.generation(), 0);
+            assert_eq!(handle.counters().commands_out, 0);
+        }
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]

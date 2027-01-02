@@ -10,6 +10,8 @@ repository.workspace = true
 default = []
 # Bonjour discovery of `_uamixer._tcp` engines (pure Rust, no system daemon needed).
 mdns = ["dep:mdns-sd"]
+# Explicit, same-user Unix engine connection on Linux.
+local-socket = ["dep:rustix"]
 # `Snapshot::bundled_x4()`: a sanitized live Apollo x4 capture (engine 12.0.0) compiled into
 # the binary (~0.5 MB) for offline rendering without a snapshot file.
 bundled-snapshot = []
@@ -20,6 +22,9 @@ serde_json = "1"
 socket2 = "0.6"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
 mdns-sd = { version = "0.21", optional = true, default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { optional = true, version = "1.1.5", features = ["process"] }
 
 [[bin]]
 name = "ua-engine-probe"
