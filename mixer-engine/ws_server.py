@@ -204,6 +204,8 @@ class WsServer:
         """Handle SET — update state and write to hardware."""
         path = cmd.path
         # This transport writes the tree directly and cannot honor a native lease guard.
+        if any(k.lower().startswith("if_") and k != "if_plugin" for k in cmd.raw_params):
+            return [encode_ws_error(path, "openapollo.stale_chain", cmd.message_id)]
         if "if_plugin" in cmd.raw_params:
             return [encode_ws_error(path, "openapollo.stale_plugin", cmd.message_id)]
         if path.lower() == "/sleep":

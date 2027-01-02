@@ -104,7 +104,7 @@ class PluginLifecycle:
                     "Plugin transaction publisher must own the daemon state views"
                 )
 
-    def handle(self, path, value, *, if_plugin=None):
+    def handle(self, path, value, *, if_plugin=None, chain_guard=None):
         """None means unrelated SET; PluginResult means intercepted, never mutate."""
         match = _SLOT.fullmatch(_canonical_path(path))
         if not match:
@@ -139,6 +139,8 @@ class PluginLifecycle:
                     "Plugin slot identity metadata is incomplete or invalid",
                 )
             if value == "" and current == "" and instance == 0:
+                if chain_guard is not None:
+                    return PluginResult("openapollo.stale_chain")
                 if self.helper_tree is not None:
                     helper_name = self.helper_tree.get_value(
                         slot + "/EffectName"
@@ -167,9 +169,9 @@ class PluginLifecycle:
             args = (slot, value) if value else (slot,)
             if self.transactions is not None:
                 result = (
-                    self.transactions.load(slot, value)
+                    self.transactions.load(slot, value, chain_guard=chain_guard)
                     if value
-                    else self.transactions.unload(slot)
+                    else self.transactions.unload(slot, chain_guard=chain_guard)
                 )
                 return PluginResult(
                     result.error,

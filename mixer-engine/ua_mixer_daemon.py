@@ -25,6 +25,7 @@ Usage:
 
 import argparse
 import asyncio
+from collections import Counter
 import errno
 import functools
 import glob
@@ -37,6 +38,7 @@ import shutil
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import NamedTuple
 
@@ -224,6 +226,7 @@ _NATIVE_REFUSED_PATHS = frozenset({'/UndoRedo', '/Session', '/ModifiedSessions'}
 # The rate and clock change while nothing is loaded: hosting pauses and comes back
 # by itself at 48 kHz (MixerDaemon._native_pause).
 _NATIVE_RATE_PROPS = frozenset({'SampleRate', 'ClockSource'})
+_NATIVE_CHAIN_SET = re_mod.compile(r'/devices/0/inputs/(0|[1-9][0-9]?)/effects/[0-3]/EffectName(?:/value)?')
 _NATIVE_PARAMETER_SET = re_mod.compile(
     r'/devices/\d+/inputs/\d+/(?:preamps/\d+/)?effects/\d+/parameters/\d+/(?:NormalizedValue|StepValue)')
 # A saved insert intent key (MixerDaemon._publish_plugin_commit_inner): slot, field.
@@ -745,6 +748,9 @@ class MixerDaemon:
         self._native_executor = None
         self._native_busy = False
         self._native_waiting: list = []
+        self._native_chain_ids = {}
+        self._defer_chain_refresh = False
+        self._chain_refresh_pending = False
         # Hosting asked for but not available yet (no cold start since the driver loaded, a rate
         # other than 48 kHz): _native_attach retries it, the reason is published meanwhile.
         self._native_attach = None
@@ -928,7 +934,61 @@ class MixerDaemon:
             # A daemon restart rewrites the values the driver already holds.
             hw_router._handle_solo_recalc()
 
+        self.state.register_change_observer("openapollo.native_chain", self._chain_changed)
         self._publish_native_capabilities()
+
+    def _chain_changed(self, path, value):
+        key = path.removesuffix('/value')
+        if key in ('/NativePluginHosting', '/SampleRate', '/devices/0/DeviceOnline'):
+            self._refresh_chain_ids()
+        elif key.endswith(('/Active', '/Stereo', '/RecordPreEffects', '/EffectName')):
+            match = re_mod.fullmatch(r'/devices/0/inputs/([0-9]{1,2})/.+', key)
+            if match and int(match[1]) in DSP_INPUTS:
+                first = int(match[1])
+                self._refresh_chain_ids((first, first ^ 1))
+
+    def _chain_snapshot(self, first):
+        tx = self.plugin_lifecycle.transactions
+        if (not self.plugins_enabled or self._native_plugin_backend is None or tx is None
+                or tx.backend is not self._native_plugin_backend or self.hw_paused
+                or self._identity_pending or self.state.get_value('/devices/0/DeviceOnline') is not True):
+            return None
+        return tx.chain_snapshot(first)
+
+    def _refresh_chain_ids(self, inputs=DSP_INPUTS):
+        """Publish runtime-only revisions. A transient Loading status isn't a new chain."""
+        # Internal observers run before subscribers. Both trees must finish
+        # delivering the slot changes before a new revision can authorize edits.
+        if self._defer_chain_refresh:
+            self._chain_refresh_pending = True
+            return
+        # A concurrent layout change revokes issued IDs immediately. Read
+        # the worker's leases only once it has returned ownership to us.
+        self._chain_refresh_pending = self._native_busy
+        for first in inputs:
+            path = f'/devices/0/inputs/{first}/NativeChainId'
+            prior, token = self._native_chain_ids.get(first, (None, ''))
+            snapshot = None if self._native_busy else self._chain_snapshot(first)
+            if prior != snapshot:
+                token = uuid.uuid4().hex if snapshot else ''
+                self._native_chain_ids[first] = snapshot, token
+            if not self.state.path_exists(path):
+                # Subscriptions carry values only. Include type and readonly
+                # in the initial tree even before attachment or map discovery.
+                if self._native_attach is None and not hasattr(self._native_plugin_backend, 'chain_snapshot'):
+                    continue
+                if not self.state.path_exists(f'/devices/0/inputs/{first}/effects'):
+                    continue
+                self.state.add_runtime_property(path, {'type': 'string', 'readonly': True})
+            self._publish_license(path, token, 'string')
+
+    def _chain_admits(self, path, name, token, status=''):
+        first = int(_NATIVE_CHAIN_SET.fullmatch(path)[1])
+        snapshot, current = self._native_chain_ids.get(first, (None, ''))
+        return (snapshot is not None and current == token
+                and self.state.get_value(f'/devices/0/inputs/{first}/NativeChainId') == token
+                and self._chain_snapshot(first) == snapshot
+                and self._native_plugin_backend.accepts_chain_edit(plugin_slot_from_path(path), name, status))
 
     def _publish_native_capabilities(self):
         """Advertise executable providers separately from catalogue and licence status.
@@ -941,6 +1001,7 @@ class MixerDaemon:
             if self._native_attach is not None or self._native_unavailable_reason:
                 self._publish_license('/NativePluginHosting', False, 'bool')
                 self._publish_license('/NativePluginHostingReason', self._native_unavailable_reason, 'string')
+                self._refresh_chain_ids()
             return
         # A map refresh cannot restore a quarantined session.
         if self.plugin_lifecycle.transactions.quarantined:
@@ -974,11 +1035,12 @@ class MixerDaemon:
         self._publish_license('/NativeReplacementSupported', native.replacement, 'bool')
         self._publish_license('/NativeDelayCompSupported', getattr(native, 'compensation_supported', False), 'bool')
         self._publish_native_delay_status()
-        for path in list(self.state._props):
-            if not re_mod.fullmatch(r'/plugins/\d+/Name', path):
-                continue
-            name = self.state.get_value(path)
-            cap = by_name.get(name)
+        titles = {path: self.state.get_value(path) for path in self.state._props
+                  if re_mod.fullmatch(r'/plugins/\d+/Name', path)}
+        counts = Counter(titles.values()) if hasattr(native, 'chain_snapshot') else {}
+        for path, name in titles.items():
+            ambiguous = counts.get(name, 0) > 1
+            cap = None if ambiguous else by_name.get(name)
             base = path.rsplit('/', 1)[0]
             slots = cap['slots'] if cap else []
             rate = cap['sample_rate'] if cap else 0
@@ -998,6 +1060,8 @@ class MixerDaemon:
                          else 'One insert at a time.' if native.max_instances == 1
                          else 'Independent input chains; remove to replace.')
                 hint = f'Native DSP: {location}; {layouts}, {rate / 1000:g} kHz. {limit}'
+            elif ambiguous:
+                hint = 'More than one catalogue entry has this name.'
             else:
                 hint = 'No native DSP loader for this plug-in.'
             for key, value, kind in (
@@ -1008,6 +1072,7 @@ class MixerDaemon:
                     ('NativeSampleRate', rate, 'int'),
                     ('NativeLoadHint', hint, 'string')):
                 self._publish_license(base + '/' + key, value, kind)
+        self._refresh_chain_ids()
 
     def attach_native(self, backend, transactions):
         """Turn native hosting on in a running daemon (it was unavailable at start)."""
@@ -1550,6 +1615,7 @@ class MixerDaemon:
         self._events_attach()
         self._hw_online = True
         self._set_device_online(True)
+        self._refresh_chain_ids()
         self._on_device_connected()
         return True
 
@@ -2872,6 +2938,7 @@ class MixerDaemon:
 
     def _set_hw_paused(self, paused: bool):
         self.hw_paused = bool(paused)
+        self._refresh_chain_ids()
         if self.hw_router:
             self.hw_router.set_paused(paused)
 
@@ -3563,6 +3630,22 @@ class MixerDaemon:
     # ── Command parsing ─────────────────────────────────────────────
 
     @staticmethod
+    def _ambiguous_guard(msg, params):
+        # UBJSON keeps the last value for duplicate keys. Only a SET with
+        # a condition in a repeated field must be rejected.
+        if any(key.lower().startswith('if_') for key, _ in getattr(params, 'overwritten', ())):
+            return True
+        for key, old in getattr(msg, 'overwritten', ()):
+            if key not in ('url', 'parameters'):
+                continue
+            for value in (old, msg[key]):
+                if key == 'url' and isinstance(value, str):
+                    value = _parse_path_with_params(value)[3]
+                if isinstance(value, dict) and any(k.lower().startswith('if_') for k in value):
+                    return True
+        return False
+
+    @staticmethod
     def _parse_ubjson_command(msg) -> Command | None:
         """Convert a framed (UBJSON or JSON) command dict to a Command.
 
@@ -3593,10 +3676,13 @@ class MixerDaemon:
 
             # Merge "parameters" dict if present
             params = msg.get("parameters")
+            if verb == "set" and (any(str(k).lower().startswith("if_") for k in msg)
+                                  or MixerDaemon._ambiguous_guard(msg, params)):
+                raw_params["if_chain"] = ""  # Never fall back to an unguarded SET.
             if params and isinstance(params, dict):
                 for key, param in params.items():
                     # A URL guard cannot be overridden by a second, framed one.
-                    if verb == "set" and key == "if_plugin" and (
+                    if verb == "set" and key in ("if_plugin", "if_chain") and (
                             key in raw_params or not isinstance(param, str)):
                         raw_params[key] = ""
                     else:
@@ -3773,6 +3859,12 @@ class MixerDaemon:
         else:
             client.send(encode_error_bytes(path, "get"))
 
+    def _plugin_set(self, path, value, params, status=''):
+        guard = None
+        if 'if_chain' in params:
+            guard = functools.partial(self._chain_admits, path, value, params['if_chain'], status)
+        return self.plugin_lifecycle.handle(path, value, if_plugin=params.get('if_plugin'), chain_guard=guard)
+
     def _native_run(self, client, path, cmd, resp_params) -> bool:
         """Run a native plug-in transaction on the worker thread; True when it finishes later.
 
@@ -3796,9 +3888,11 @@ class MixerDaemon:
         slot = plugin_slot_from_path(path)
         loading = (path.removesuffix("/value").endswith("/EffectName")
                    and isinstance(cmd.value, str) and cmd.value != "")
+        status = ""
         if loading:
             preparing = isinstance(cmd.value, str) and cmd.value in self._native_preparing.values()
-            self._publish_license(slot + "/Status", "Preparing plug-in…" if preparing else "Loading", "string")
+            status = "Preparing plug-in…" if preparing else "Loading"
+            self._publish_license(slot + "/Status", status, "string")
         self._native_busy = True
 
         timing = {'submitted': time.monotonic()}
@@ -3821,8 +3915,7 @@ class MixerDaemon:
             transactions.publish_on = on_loop
             try:
                 with transactions.owned_by_current_thread():
-                    return self.plugin_lifecycle.handle(
-                        path, cmd.value, if_plugin=resp_params.get("if_plugin"))
+                    return self._plugin_set(path, cmd.value, resp_params, status)
             finally:
                 transactions.publish_on = inline
 
@@ -3854,6 +3947,8 @@ class MixerDaemon:
     def _finish_plugin_set(self, client, path, cmd, resp_params, plugin_result):
         if plugin_result.committed:
             self._publish_plugin_commit(plugin_result.events)
+        elif self._chain_refresh_pending:
+            self._refresh_chain_ids()
         transactions = getattr(self.plugin_lifecycle, 'transactions', None)
         if getattr(transactions, 'quarantined', False) and self._native_plugin_backend is not None:
             self._publish_native_capabilities()
@@ -3877,6 +3972,13 @@ class MixerDaemon:
             path = "/Sleep"
         resp_params = dict(cmd.raw_params) if cmd.raw_params else {}
         guarded = "if_plugin" in resp_params
+        chain = "if_chain" in resp_params
+        if (any(str(k).lower().startswith('if_') and k not in ('if_chain', 'if_plugin') for k in resp_params)
+                or chain and (guarded or not isinstance(resp_params['if_chain'], str)
+                              or not re_mod.fullmatch(r'[a-f0-9]{32}', resp_params['if_chain'])
+                              or not _NATIVE_CHAIN_SET.fullmatch(path) or not isinstance(cmd.value, str))):
+            self._send_local_plugin_error(client, path, "openapollo.stale_chain", resp_params)
+            return
         if guarded and (
                 not isinstance(resp_params["if_plugin"], str)
                 or not re_mod.fullmatch(r"[a-f0-9]{32}", resp_params["if_plugin"])
@@ -3931,6 +4033,9 @@ class MixerDaemon:
             self._native_waiting.append((client, cmd))
             return
 
+        if chain and not self._chain_admits(path, cmd.value, resp_params['if_chain']):
+            self._send_local_plugin_error(client, path, "openapollo.stale_chain", resp_params)
+            return
         native = self._native_plugin_backend
         canonical = path.removesuffix('/value')
         if native and canonical.rsplit('/', 1)[-1] in _NATIVE_RATE_PROPS and self._native_idle():
@@ -3969,8 +4074,7 @@ class MixerDaemon:
             return
 
         if self.plugins_enabled:
-            plugin_result = self.plugin_lifecycle.handle(
-                path, cmd.value, if_plugin=resp_params.get("if_plugin"))
+            plugin_result = self._plugin_set(path, cmd.value, resp_params)
             if plugin_result is not None:
                 self._finish_plugin_set(client, path, cmd, resp_params, plugin_result)
                 return
@@ -4168,8 +4272,14 @@ class MixerDaemon:
             raise RuntimeError("Plugin publication is already in progress")
         self._plugin_publication_active = True
         try:
-            self._publish_plugin_commit_inner(events)
-            self._publish_native_delay_status()
+            self._defer_chain_refresh = True
+            try:
+                self._publish_plugin_commit_inner(events)
+                self._publish_native_delay_status()
+            finally:
+                self._defer_chain_refresh = False
+            if self._chain_refresh_pending:
+                self._refresh_chain_ids()
         finally:
             self._plugin_publication_active = False
 

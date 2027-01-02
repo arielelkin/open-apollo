@@ -213,6 +213,15 @@ class PluginTransactions:
         """Publication serial fences numeric handle reuse within one session."""
         return self.publisher.version
 
+    def chain_snapshot(self, first):
+        snapshot = getattr(self.backend, "chain_snapshot", None)
+        if snapshot is None or self.quarantined or not self.publisher.connected:
+            return None
+        try:
+            return snapshot(first, self._current_leases)
+        except ValueError:
+            return None
+
     def current_remote_handle(self, slot):
         """Return an established current lease for readback, never acquire one.
 
@@ -334,7 +343,7 @@ class PluginTransactions:
                     "replacement must retain a distinct previous lease"
                 )
 
-    def load(self, slot: str, name: str) -> TransactionResult:
+    def load(self, slot: str, name: str, *, chain_guard=None) -> TransactionResult:
         if get_ident() != self._owner_thread:
             return TransactionResult(
                 "openapollo.plugin_publication_owner_mismatch",
@@ -348,6 +357,8 @@ class PluginTransactions:
                 )
             self._busy = True
             try:
+                if chain_guard is not None and not self.publish_on(chain_guard):
+                    return TransactionResult("openapollo.stale_chain")
                 return self._load(slot, name)
             finally:
                 self._busy = False
@@ -500,7 +511,7 @@ class PluginTransactions:
             )
         return TransactionResult(committed=True, events=tuple(events))
 
-    def unload(self, slot: str) -> TransactionResult:
+    def unload(self, slot: str, *, chain_guard=None) -> TransactionResult:
         """Publish empty only after exact owned allocation retires conclusively."""
         if get_ident() != self._owner_thread:
             return TransactionResult(
@@ -513,6 +524,8 @@ class PluginTransactions:
                 )
             self._busy = True
             try:
+                if chain_guard is not None and not self.publish_on(chain_guard):
+                    return TransactionResult("openapollo.stale_chain")
                 return self._unload(slot)
             finally:
                 self._busy = False

@@ -112,6 +112,24 @@ receives `openapollo.superseded` and does not execute. Never retry unguarded.
 The `func_id` reply echoes the request. Read the slot again for confirmed, possibly quantized
 or coupled values. Ordinary SETs and saved insert restoration remain unguarded.
 
+A native chain host can publish a read-only `NativeChainId` on an online input leader.
+Read the input subtree together, including its link, `RecordPreEffects` and slot identities.
+An empty or missing ID means guarded changes are unavailable. A live ID covers the current
+layout, recording tap and chain. Discard it on a change or disconnect. A parameter edit uses
+the individual `PluginLoadId` instead.
+
+To add a uniquely named effect to a **vacant** slot, use the following form.
+
+```text
+set /devices/0/inputs/0/effects/0/EffectName/value?if_chain=<NativeChainId>&func_id=8 "Title"
+```
+
+An empty JSON string removes the existing owned effect. Replacement takes a separate
+decision after readback. The daemon checks the revision again at admission, including
+after a wait for another transaction. A stale revision yields `openapollo.stale_chain`
+without a load. Check the tagged reply and read the chain again. A timeout or retirement
+error can follow a committed change. Never drop the guard or resend automatically.
+
 Each change becomes a plan: the writes, the exact words to read back, the display text, the
 proposed state. The state is accepted only when the hardware readback matches, so a refused value
 shows up as an error in `journalctl --user -u ua-mixer-daemon`, never as a silently wrong knob.

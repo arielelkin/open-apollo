@@ -527,6 +527,88 @@ class NativeChainBackend(NativePluginBackend):
                                         for i in range(self.max_inserts)])}
                 for entry in super().capabilities()]
 
+    def chain_snapshot(self, first, leases):
+        """Stable logical identities only. Recomposition keeps surviving loads."""
+        p = self.publisher
+        get = p.state.get_value
+        base = f'/devices/0/inputs/{first}'
+        channels = self._channels(base + '/effects/0')
+        rate, pre = get('/SampleRate'), get(base + '/RecordPreEffects')
+        linked = len(channels) == 2
+        if (not channels or type(rate) is not int or type(pre) is not bool
+                or get(base + '/Active') is not True or get('/NativePluginHosting') is not True
+                or get('/NativeChainSupported') is not True
+                or get(base + '/Stereo') is not linked
+                or get(f'/devices/0/inputs/{first ^ 1}/Stereo') is not linked
+                or linked and (not self.stereo or get(f'/devices/0/inputs/{first + 1}/Active') is not False)):
+            return None
+        if not any(slot == base + '/effects/0' and layout == channels and provider.sample_rate == rate
+                   for (slot, _, layout), provider in self.providers.items()):
+            return None
+        chain = self._chains.get(channels)
+        if any(set(channels).intersection(other) for other in self._chains if other != channels):
+            return None
+        current = chain.leases if chain else {}
+        if current.keys() != {k for k in leases if k.startswith(base + '/')}:
+            return None
+        if chain:
+            self._check_chain_views(chain)
+        identities = []
+        for slot, lease in current.items():
+            handle, load_id = leases[slot]
+            if (lease.loaded.handle != handle or not load_id
+                    or any(v.get_value(slot + '/PluginLoadId') != load_id for v in (p.state, p.helper))):
+                return None
+            identities.append((slot, handle, load_id))
+        # Bind vacancies as well, including sparse chains. An untouched
+        # helper tree has UUID paths only, a numeric mirror must agree.
+        for index in range(self.max_inserts):
+            slot = f'{base}/effects/{index}'
+            if slot in current or not p.state.path_exists(slot):
+                continue
+            for view in (p.state, p.helper):
+                if view is p.helper and not p.helper.path_exists(slot):
+                    continue
+                instance = view.get_value(slot + '/EffectInstance')
+                if (view.get_value(slot + '/EffectName') != '' or type(instance) is not int or instance != 0
+                        or view.get_value(slot + '/PluginLoadId') not in (None, '')):
+                    return None
+            identities.append((slot, None, None))
+        return self, p.generation, channels, rate, pre, tuple(sorted(identities))
+
+    def accepts_chain_edit(self, slot, name, status):
+        """A guarded EffectName can only add to a vacancy or remove an owned load."""
+        state, helper = self.publisher.state, self.publisher.helper
+        get = state.get_value
+        mirror = (helper._resolve(slot) or {}).get('properties', {}).get('EffectName', {})
+        if (self._pending or self._compensating or state.is_readonly(slot + '/EffectName')
+                or isinstance(mirror, dict) and (mirror.get('read_only') or mirror.get('readonly'))
+                or get(slot + '/Status') != status or helper.get_value(slot + '/Status') not in (None, '')
+                or int(slot.rsplit('/', 1)[1]) >= self.max_inserts
+                or get('/NativeMaxInserts') != self.max_inserts
+                or get('/NativeMaxInstances') != self.max_instances):
+            return False
+        channels = self._channels(slot)
+        if not name:
+            return channels in self._chains and slot in self._chains[channels].leases
+        if slot in self._leases or channels not in self._chains and len(self._chains) >= self.max_instances:
+            return False
+        provider = self.providers.get((slot.rsplit('/', 1)[0] + '/0', name, channels))
+        if provider is None or provider.sample_rate != get('/SampleRate'):
+            return False
+        plugins, _ = state._resolve_path('/plugins')
+        matches = [f'/plugins/{i}' for i in (plugins or {}).get('children', {})
+                   if i.isdecimal() and get(f'/plugins/{i}/Name') == name]
+        if len(matches) != 1:
+            return False
+        base = matches[0]
+        layout = '/NativeStereoSlots' if len(channels) == 2 else '/NativeMonoSlots'
+        return (get(base + '/NativeLoadSupported') is True
+                and (get(base + '/Authorized') is True or get(base + '/Demoing') is True)
+                and get(base + '/NativeSampleRate') == provider.sample_rate
+                and all(isinstance(paths, str) and slot in paths.split(',')
+                        for paths in (get(base + '/NativeLoadSlots'), get(base + layout))))
+
     def _owned(self, slot, handle):
         if self._pending or self._compensating:
             raise ValueError('physical chain transition is pending')
@@ -534,6 +616,9 @@ class NativeChainBackend(NativePluginBackend):
 
     def _current(self, chain):
         self._session()
+        self._check_chain_views(chain)
+
+    def _check_chain_views(self, chain):
         if self._chains.get(chain.channels) is not chain:
             raise ValueError('physical chain ownership changed')
         for slot, lease in chain.leases.items():

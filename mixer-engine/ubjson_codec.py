@@ -304,6 +304,23 @@ def decode(data: bytes, pos: int = 0) -> tuple[Any, int]:
     raise ValueError(f"Unknown UBJSON marker {chr(marker)!r} (0x{marker:02x}) at pos {pos - 1}")
 
 
+class _RepeatedKeys(dict):
+    """Retain overwritten fields so a command can detect a lost condition."""
+
+    def __init__(self, fields):
+        super().__init__(fields)
+        self.overwritten = []
+
+
+def _put_field(result, key, value):
+    if key in result:
+        if not isinstance(result, _RepeatedKeys):
+            result = _RepeatedKeys(result)
+        result.overwritten.append((key, result[key]))
+    result[key] = value
+    return result
+
+
 def _decode_object(data: bytes, pos: int) -> tuple[dict, int]:
     """Decode a UBJSON object starting after the '{' marker.
 
@@ -326,7 +343,7 @@ def _decode_object(data: bytes, pos: int) -> tuple[dict, int]:
                 key = data[pos:pos + key_len].decode("utf-8")
                 pos += key_len
                 val, pos = _decode_typed_value(data, pos, value_type)
-                result[key] = val
+                result = _put_field(result, key, val)
             return result, pos
         raise ValueError(f"Expected '#' after '$<type>' in object at pos {pos}")
 
@@ -342,7 +359,7 @@ def _decode_object(data: bytes, pos: int) -> tuple[dict, int]:
             pos += key_len
             # Value: normal UBJSON value
             val, pos = decode(data, pos)
-            result[key] = val
+            result = _put_field(result, key, val)
         return result, pos
     else:
         # Uncounted format: read until '}'
@@ -354,7 +371,7 @@ def _decode_object(data: bytes, pos: int) -> tuple[dict, int]:
             pos += key_len
             # Value
             val, pos = decode(data, pos)
-            result[key] = val
+            result = _put_field(result, key, val)
         if pos < len(data) and data[pos] == ord("}"):
             pos += 1  # skip '}'
         return result, pos
