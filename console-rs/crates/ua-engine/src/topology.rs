@@ -114,6 +114,17 @@ pub struct InsertPaths {
 }
 
 impl InsertPaths {
+    /// Only ordinary input inserts use the native host's guarded control RPC.
+    pub(crate) fn input_slot(base: &str) -> Option<(usize, usize, usize)> {
+        let (device, rest) = base.strip_prefix("/devices/")?.split_once("/inputs/")?;
+        let (channel, slot) = rest.split_once("/effects/")?;
+        let index = |s: &str| {
+            let n = s.parse::<u32>().ok()?;
+            (s == n.to_string()).then_some(n as usize)
+        };
+        Some((index(device)?, index(channel)?, index(slot)?))
+    }
+
     /// The 11 properties Console subscribes per slot, in its order.
     pub const SUBSCRIBED: [&'static str; 12] = [
         "Latency",
@@ -144,6 +155,10 @@ impl InsertPaths {
     }
     pub fn effect_instance(&self) -> String {
         format!("{}/EffectInstance", self.base)
+    }
+    /// Optional per-load identity published by the native plug-in host.
+    pub fn load_id(&self) -> String {
+        format!("{}/PluginLoadId", self.base)
     }
     pub fn dirty(&self) -> String {
         format!("{}/Dirty", self.base)

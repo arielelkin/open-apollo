@@ -27,6 +27,8 @@ use crate::tree::{Meta, Property, Snapshot, SnapshotInfo, Tree};
 use crate::value::{Json, Value};
 use crate::writer::{LocalModel, Writer};
 
+mod plugin_edits;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     /// Nothing loaded.
@@ -84,7 +86,11 @@ const STRUCTURAL: [&str; 13] = [
 /// `EffectName` or `EffectInstance` means the slot's `parameters` subtree was replaced.
 /// A change of these re-reads the node's metadata (`48V/enabled` and the like): the Hi-Z jack
 /// too, which takes the preamp out of Mic.
-const METADATA_TRIGGERS: [&str; 5] = ["Stereo", "IOType", "EffectName", "EffectInstance", "HiZ"];
+const METADATA_TRIGGERS: [&str; 6] = ["Stereo", "IOType", "EffectName", "EffectInstance", "PluginLoadId", "HiZ"];
+
+fn plugin_identity(name: &str) -> bool {
+    matches!(name, "EffectName" | "EffectInstance" | "PluginLoadId")
+}
 /// `<device>/inputs/N/preamps/K` + `HiZ` → `<device>/inputs/N` and its pair partner `inputs/N^1`.
 fn hi_z_inputs(node: &str, name: &str) -> Option<[String; 2]> {
     if name != "HiZ" {
@@ -155,6 +161,8 @@ struct Model {
     echo_hold: Duration,
     topology_dirty: bool,
     refresh_wanted: Vec<String>,
+    /// A slot identity push invalidates its old parameters until a coherent GET.
+    changing_plugins: HashSet<String>,
     /// A session identity property changed: re-read the session lists.
     values_wanted: bool,
     /// `/UndoRedo` changed (another client, the hardware): re-read its list.
@@ -188,10 +196,13 @@ impl Model {
         }
         self.record(pp);
         let (node, name) = path::split(pp);
-        if matches!(name, "EffectName" | "EffectInstance") {
+        if plugin_identity(name) {
             // A replacement may reuse every numeric parameter path.
             let prefix = path::join(node, "parameters/");
             self.holds.retain(|p, _| !p.starts_with(&prefix));
+            if self.live {
+                self.changing_plugins.insert(node.to_owned());
+            }
         }
         if STRUCTURAL.contains(&name) {
             self.topology_dirty = true;
@@ -291,6 +302,8 @@ pub struct Store {
     /// On-demand `<property>/value` subscriptions (plug-in windows), reference counted.
     retained: HashMap<String, u32>,
     handle: Option<EngineHandle>,
+    generation: u64,
+    plugin_edits: HashMap<String, plugin_edits::Edit>,
     sink: Option<Box<dyn CommandSink + Send>>,
     subscribed: HashSet<String>,
     refresh_due: HashMap<String, Instant>,
@@ -356,6 +369,7 @@ impl Store {
                 echo_hold: Duration::from_millis(350),
                 topology_dirty: false,
                 refresh_wanted: Vec::new(),
+                changing_plugins: HashSet::new(),
                 values_wanted: false,
                 undo_values_wanted: false,
                 lists_wanted: Vec::new(),
@@ -374,6 +388,8 @@ impl Store {
             meters,
             retained: HashMap::new(),
             handle: None,
+            generation: 0,
+            plugin_edits: HashMap::new(),
             sink: None,
             subscribed: HashSet::new(),
             refresh_due: HashMap::new(),
@@ -631,6 +647,8 @@ impl Store {
     // Neither delayed echoes nor read replies belong to the next tree, even
     // if the replacement has exactly the same property names.
     fn discard_pending_reads(&mut self) {
+        self.plugin_edits.clear();
+        self.model.changing_plugins.clear();
         self.model.holds.clear();
         self.model.refresh_wanted.clear();
         self.model.values_wanted = false;
@@ -666,6 +684,7 @@ impl Store {
         let rev = self.model.revision;
         let topo = self.topology_revision;
         let status = self.status.clone();
+        let edits = self.completed_plugin_edits();
         let updates: Vec<Update> = match &self.handle {
             Some(h) => h.updates().try_iter().collect(),
             None => Vec::new(),
@@ -676,7 +695,9 @@ impl Store {
         let now = Instant::now();
         self.release_holds(now);
         self.writer.poll(now, &self.model, sink_of(&self.sink, &self.handle));
+        self.finish_plugin_edits(edits);
         self.poll_refresh(now);
+        self.retire_plugin_readbacks();
         self.poll_values();
         self.poll_rereads();
         if self.model.topology_dirty {
@@ -708,8 +729,9 @@ impl Store {
                     self.status = Status::Offline("disconnected".into());
                 }
             },
-            Update::Tree { tree, info } => {
+            Update::Tree { tree, info, generation } => {
                 self.install(*tree, info);
+                self.generation = generation;
                 self.status = Status::Live;
                 self.model.live = true;
                 self.sync_subscriptions();
@@ -721,8 +743,6 @@ impl Store {
                 }
             }
             Update::Error { path, message } => {
-                self.last_error = Some(format!("{message} ({path})"));
-                self.model.revision += 1;
                 let property = path::property_path(path.split('?').next().unwrap_or(&path)).to_owned();
                 let (node, field) = path::split(&property);
                 // Failed loads must not leave the optimistic name/parameter tree on screen:
@@ -747,6 +767,8 @@ impl Store {
     /// shows what the engine has. Console itself only snaps back on a value push; the open-apollo
     /// daemon sends one before its error, a UA engine may not.
     fn refused(&mut self, path: &str, message: String) {
+        self.last_error = Some(format!("{message} ({path})"));
+        self.model.revision += 1;
         let prop = path::property_path(path.split('?').next().unwrap_or(path)).to_owned();
         if !self.model.tree.has_property(&prop) {
             log::debug!("engine error {path}: {message}");
@@ -1085,10 +1107,12 @@ impl Store {
             .iter()
             .filter_map(|(p, old)| {
                 let (slot, name) = path::split(p);
-                (matches!(name, "EffectName" | "EffectInstance") && old.value.as_ref() != self.model.tree.value(p))
+                (plugin_identity(name) && old.value.as_ref() != self.model.tree.value(p))
                     .then_some(slot)
             })
             .collect();
+        let changing = &mut self.model.changing_plugins;
+        changing.retain(|slot| slot != node && !slot.starts_with(&prefix));
         // Keep newer pushes and writes, including values pushed for paths
         // absent from the reply. Still take the refreshed ranges and flags.
         for (p, prop) in &before {
@@ -1167,13 +1191,16 @@ impl Store {
     }
 
     pub fn set_writes_enabled(&mut self, enabled: bool) {
+        if !enabled {
+            self.cancel_queued_plugin_edits();
+        }
         self.writer.writes_enabled = enabled;
     }
 
     /// Opens or closes both write gates: the writer's and the connection's (which
     /// [`Options::allow_writes`] set at connect). The user's WRITES switch.
     pub fn set_engine_writes(&mut self, enabled: bool) {
-        self.writer.writes_enabled = enabled;
+        self.set_writes_enabled(enabled);
         if let Some(h) = &self.handle {
             h.set_allow_writes(enabled);
         }

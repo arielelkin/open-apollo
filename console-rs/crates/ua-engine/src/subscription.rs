@@ -214,6 +214,7 @@ impl SubscriptionPlan {
                         .iter()
                         .filter_map(|k| value(&format!("{base}/effects/{e}/{k}"))),
                 );
+                p.extend(value(&format!("{base}/effects/{e}/PluginLoadId")));
             }
             if tree.has_node(&format!("{base}/preamps/0/effects/0")) {
                 p.extend(

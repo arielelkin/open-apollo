@@ -229,6 +229,8 @@ pub enum Update {
     Tree {
         tree: Box<Tree>,
         info: SnapshotInfo,
+        /// Session that produced this tree, even if a reconnect is already queued.
+        generation: u64,
     },
     /// Non-meter `…/value` pushes (property paths without `/value`), in arrival order.
     Values(Vec<(String, Value)>),
@@ -289,6 +291,14 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    fn require_writes(&self) -> Result<()> {
+        if self.allow_writes.load(Relaxed) {
+            return Ok(());
+        }
+        self.counters.refused_writes.fetch_add(1, Relaxed);
+        Err(Error::WriteRefused)
+    }
+
     fn wake(&self) {
         let w = self.waker.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(w) = w {
@@ -301,6 +311,14 @@ enum Request {
     Send {
         command: Command,
         generation: u64,
+    },
+    PluginParameter {
+        generation: u64,
+        property: String,
+        load_id: String,
+        value: f64,
+        deadline: Instant,
+        reply: mpsc::Sender<Result<Message>>,
     },
     Get {
         id: u64,
@@ -419,6 +437,17 @@ pub struct EngineHandle {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+pub(crate) fn valid_plugin_load_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn input_parameter(property: &str) -> bool {
+    let Some((base, param)) = property.strip_suffix("/NormalizedValue")
+        .and_then(|path| path.split_once("/parameters/")) else { return false };
+    crate::topology::InsertPaths::input_slot(base).is_some()
+        && param.parse::<u16>().is_ok_and(|n| n.to_string() == param)
+}
+
 impl fmt::Debug for EngineHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EngineHandle")
@@ -488,8 +517,7 @@ impl EngineHandle {
     /// Queues a command. `set`/`post` are refused unless `allow_writes`; anything is refused while
     /// disconnected (commands are never replayed into a later connection).
     pub fn send(&self, command: Command) -> Result<()> {
-        if command.is_write() && !command.is_socket_hint() && !self.allows_writes() {
-            self.shared.counters.refused_writes.fetch_add(1, Relaxed);
+        if command.is_write() && !command.is_socket_hint() && self.shared.require_writes().is_err() {
             log::info!("refused write on read-only connection: {command}");
             return Err(Error::WriteRefused);
         }
@@ -506,6 +534,39 @@ impl EngineHandle {
                 generation,
             })
             .map_err(|_| Error::Closed)
+    }
+
+    /// Store has checked its writer gate and the live slot. The reply acknowledges
+    /// the request only. Read the slot again for the actual parameter values.
+    pub(crate) fn request_plugin_parameter(
+        &self,
+        generation: u64,
+        property: &str,
+        load_id: &str,
+        value: f64,
+    ) -> Result<PendingReply> {
+        self.shared.require_writes()?;
+        if self.shared.closed.load(Relaxed) {
+            return Err(Error::Closed);
+        }
+        if self.status() != ConnectionState::Ready || generation != self.generation() {
+            return Err(Error::NotConnected);
+        }
+        if !valid_plugin_load_id(load_id) || !input_parameter(property) || !(0.0..=1.0).contains(&value) {
+            return Err(Error::Other("invalid plug-in parameter edit".into()));
+        }
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(Request::PluginParameter {
+                generation,
+                property: property.to_owned(),
+                load_id: load_id.to_owned(),
+                value,
+                deadline: Instant::now() + self.options.request_timeout,
+                reply,
+            })
+            .map_err(|_| Error::Closed)?;
+        Ok(PendingReply { rx })
     }
 
     /// Sends `get <path>` with a fresh `func_id`; the reply that echoes it is delivered to the
@@ -621,8 +682,8 @@ enum PendingKind {
 struct Pending {
     kind: PendingKind,
     deadline: Instant,
-    /// The requested path without its query, for replies that do not echo `func_id`.
-    path: String,
+    /// Only reads can match an error without a func_id by its path.
+    fallback_path: Option<String>,
 }
 
 fn without_query(path: &str) -> &str {
@@ -635,7 +696,7 @@ fn pending_for_path(pending: &HashMap<u64, Pending>, path: &str) -> Option<u64> 
     let path = without_query(path);
     pending
         .iter()
-        .filter(|(_, p)| p.path == path)
+        .filter(|(_, p)| p.fallback_path.as_deref() == Some(path))
         .map(|(id, _)| *id)
         .min()
 }
@@ -745,7 +806,9 @@ impl Task {
     fn reject(&self, req: Request) -> bool {
         match req {
             Request::Close => false,
-            Request::Get { reply, .. } | Request::ReadPost { reply, .. } => {
+            Request::Get { reply, .. }
+            | Request::ReadPost { reply, .. }
+            | Request::PluginParameter { reply, .. } => {
                 let _ = reply.send(Err(Error::NotConnected));
                 true
             }
@@ -807,7 +870,7 @@ impl Task {
                 Pending {
                     kind: PendingKind::Tree,
                     deadline: Instant::now() + self.options.tree_timeout,
-                    path: "/".into(),
+                    fallback_path: Some("/".into()),
                 },
             );
             load = Some(TreeLoad {
@@ -876,7 +939,10 @@ impl Task {
                     for id in expired {
                         if let Some(p) = pending.remove(&id) {
                             match p.kind {
-                                PendingKind::Reply(tx) => { let _ = tx.send(Err(Error::Timeout)); }
+                                PendingKind::Reply(tx) => {
+                                    let _ = tx.send(Err(Error::Timeout));
+                                    self.shared.wake();
+                                }
                                 PendingKind::Tree | PendingKind::Stub(_) => return self.lost(&mut pending, "tree request timed out".into()),
                             }
                         }
@@ -925,9 +991,9 @@ impl Task {
             } => {
                 if g != generation {
                     self.shared.counters.dropped.fetch_add(1, Relaxed);
-                } else if command.is_write() && !command.is_socket_hint() && !self.shared.allow_writes.load(Relaxed) {
+                } else if command.is_write() && !command.is_socket_hint() && self.shared.require_writes().is_err() {
                     // Defence in depth: the handle already refuses these.
-                    self.shared.counters.refused_writes.fetch_add(1, Relaxed);
+                    return true;
                 } else {
                     let command = if command.is_write() {
                         command.with_func_id(self.next_func_id())
@@ -936,6 +1002,33 @@ impl Task {
                     };
                     out.extend(NulFramer::encode(&command.text()));
                     self.shared.counters.commands_out.fetch_add(1, Relaxed);
+                }
+            }
+            Request::PluginParameter {
+                generation: requested_generation,
+                property,
+                load_id,
+                value,
+                deadline,
+                reply,
+            } => {
+                if requested_generation != generation {
+                    let _ = reply.send(Err(Error::Disconnected));
+                } else if let Err(e) = self.shared.require_writes() {
+                    let _ = reply.send(Err(e));
+                } else if Instant::now() >= deadline {
+                    let _ = reply.send(Err(Error::Timeout));
+                } else {
+                    let id = self.next_func_id();
+                    let path = format!("{property}/value?if_plugin={load_id}&func_id={id}");
+                    let cmd = Command::set_raw(path, Value::Number(value).wire_text(false));
+                    out.extend(NulFramer::encode(&cmd.text()));
+                    self.shared.counters.commands_out.fetch_add(1, Relaxed);
+                    pending.insert(id, Pending {
+                        kind: PendingKind::Reply(reply),
+                        deadline,
+                        fallback_path: None,
+                    });
                 }
             }
             Request::Get {
@@ -957,7 +1050,7 @@ impl Task {
                     Pending {
                         kind: PendingKind::Reply(reply),
                         deadline: Instant::now() + timeout,
-                        path: without_query(&path).to_owned(),
+                        fallback_path: Some(without_query(&path).to_owned()),
                     },
                 );
             }
@@ -973,7 +1066,7 @@ impl Task {
                 out.extend(NulFramer::encode(&command.with_func_id(id).text()));
                 self.shared.counters.commands_out.fetch_add(1, Relaxed);
                 pending.insert(id, Pending {
-                    kind: PendingKind::Reply(reply), deadline: Instant::now() + timeout, path,
+                    kind: PendingKind::Reply(reply), deadline: Instant::now() + timeout, fallback_path: Some(path),
                 });
             }
         }
@@ -1002,24 +1095,42 @@ impl Task {
                 );
                 continue;
             };
-            let id = match msg.func_id() {
-                Some(id) => Some(id),
-                None if msg.error.is_some() => pending_for_path(pending, &msg.path),
-                None => None,
-            };
-            if let Some(id) = id
-                && let Some(p) = pending.remove(&id)
-            {
-                self.resolve(p.kind, msg, pending, load, out);
-                continue;
-            }
             let multi = msg.is_multi();
-            let inner = msg.flattened();
+            // Some engines address the entire envelope to a single GET.
+            let inner = if multi && msg.func_id().is_some_and(|id| pending.contains_key(&id)) {
+                vec![msg]
+            } else {
+                msg.flattened()
+            };
             if multi {
                 c.multi_frames.fetch_add(1, Relaxed);
                 c.multi_items.fetch_add(inner.len() as u64, Relaxed);
             }
             for m in inner {
+                let guarded = m.parameters.as_ref().is_some_and(|p| p.contains_key("if_plugin"));
+                let id = match m.func_id() {
+                    Some(id) => Some(id),
+                    None if !guarded && m.error.is_some() => pending_for_path(pending, &m.path),
+                    None => None,
+                };
+                if let Some(id) = id
+                    && let Some(p) = pending.remove(&id)
+                {
+                    // Store collects completed edits before draining pushes.
+                    // Preserve wire order across the two channels so an earlier
+                    // unlink cannot be overtaken by a queued knob position.
+                    if p.fallback_path.is_none() && !values.is_empty() {
+                        let _ = self.updates.send(Update::Values(std::mem::take(&mut values)));
+                    }
+                    // A no-op edit may have no corresponding push to wake the owner.
+                    sent |= matches!(p.kind, PendingKind::Reply(_));
+                    self.resolve(p, m, pending, load, out);
+                    continue;
+                }
+                // A late guarded refusal must not undo a subsequent edit of this path.
+                if guarded {
+                    continue;
+                }
                 if m.is_value_push() {
                     let v = m.value().unwrap_or(Value::Null);
                     if self.meters.ingest(&m.path, &v) {
@@ -1054,14 +1165,19 @@ impl Task {
 
     fn resolve(
         &self,
-        kind: PendingKind,
+        request: Pending,
         msg: Message,
         pending: &mut HashMap<u64, Pending>,
         load: &mut Option<TreeLoad>,
         out: &mut Vec<u8>,
     ) {
-        match kind {
+        match request.kind {
             PendingKind::Reply(tx) => {
+                // Don't accept an expired edit between periodic timeout sweeps.
+                if request.fallback_path.is_none() && Instant::now() >= request.deadline {
+                    let _ = tx.send(Err(Error::Timeout));
+                    return;
+                }
                 let r = match msg.error_text() {
                     Some(message) => Err(Error::Engine {
                         path: msg.path.clone(),
@@ -1121,7 +1237,7 @@ impl Task {
                     Pending {
                         kind: PendingKind::Stub(path.clone()),
                         deadline: Instant::now() + self.options.tree_timeout,
-                        path,
+                        fallback_path: Some(path),
                     },
                 );
                 l.outstanding += 1;
@@ -1140,6 +1256,7 @@ impl Task {
         let _ = self.updates.send(Update::Tree {
             tree: Box::new(tree),
             info,
+            generation: self.shared.generation.load(Relaxed),
         });
         self.set_state(ConnectionState::Ready);
     }
@@ -1148,6 +1265,124 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream as Peer};
+
+    const PARAM: &str = "/devices/2/inputs/3/effects/1/parameters/511/NormalizedValue";
+    const LOAD: &str = "0123456789abcdef0123456789abcdef";
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn ready_peer() -> (EngineHandle, BufReader<Peer>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
+        let handle = Engine::connect(endpoint, Options {
+            send_identity: false,
+            console_hello: false,
+            load_tree: false,
+            reconnect: false,
+            ..Options::default()
+        });
+        while !matches!(handle.updates().recv_timeout(WAIT).unwrap(), Update::State(ConnectionState::Ready)) {}
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(WAIT)).unwrap();
+        (handle, BufReader::new(peer))
+    }
+
+    fn command(peer: &mut BufReader<Peer>) -> String {
+        let mut frame = Vec::new();
+        peer.read_until(0, &mut frame).unwrap();
+        assert_eq!(frame.pop(), Some(0));
+        String::from_utf8(frame).unwrap()
+    }
+
+    #[test]
+    fn plugin_set_rechecks_the_gate_and_generation_at_dispatch() {
+        let (handle, _peer) = ready_peer();
+        let gen_id = handle.generation();
+        let edit = |g, p: &str, id: &str, v| handle.request_plugin_parameter(g, p, id, v);
+        assert!(matches!(edit(gen_id, PARAM, LOAD, 0.5), Err(Error::WriteRefused)));
+        handle.set_allow_writes(true);
+        assert!(matches!(edit(gen_id - 1, PARAM, LOAD, 0.5), Err(Error::NotConnected)));
+        for id in ["", "0123456789abcdef0123456789abcdeA", &format!("{LOAD}&func_id=0")] {
+            assert!(edit(gen_id, PARAM, id, 0.5).is_err());
+        }
+        for p in [
+            PARAM.replace("NormalizedValue", "StepValue"),
+            PARAM.replace("inputs", "outputs"),
+            PARAM.replace("/511/", "/-1/"),
+            format!("{PARAM}/value?x=1"),
+        ] {
+            assert!(edit(gen_id, &p, LOAD, 0.5).is_err());
+        }
+        for v in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            assert!(edit(gen_id, PARAM, LOAD, v).is_err());
+        }
+        // Simulate requests admitted before the transport or gate changed.
+        let queued = |generation, deadline| {
+            let (reply, rx) = mpsc::channel();
+            handle.tx.send(Request::PluginParameter {
+                generation,
+                property: PARAM.into(),
+                load_id: LOAD.into(),
+                value: 0.5,
+                deadline,
+                reply,
+            }).unwrap();
+            rx.recv_timeout(WAIT).unwrap()
+        };
+        assert!(matches!(queued(gen_id - 1, Instant::now() + WAIT), Err(Error::Disconnected)));
+        assert!(matches!(queued(gen_id, Instant::now()), Err(Error::Timeout)));
+        handle.set_allow_writes(false);
+        assert!(matches!(queued(gen_id, Instant::now() + WAIT), Err(Error::WriteRefused)));
+        assert_eq!(handle.counters().commands_out, 0);
+    }
+
+    #[test]
+    fn get_can_address_the_whole_multi_envelope() {
+        let (handle, mut peer) = ready_peer();
+        let read = handle.request_with_timeout("/probe", false, WAIT);
+        assert_eq!(command(&mut peer), "get /probe?func_id=1");
+        let reply = serde_json::json!({"path":"multi", "parameters":{"func_id":1},
+            "data":[{"path":"/probe/value", "data":0.65}]});
+        write!(peer.get_mut(), "{reply}\0").unwrap();
+        assert!(read.wait(WAIT).unwrap().is_multi());
+        assert!(handle.updates().try_recv().is_err());
+    }
+
+    #[test]
+    fn plugin_ack_and_late_replies_never_replace_a_push_or_get() {
+        use serde_json::json;
+        let (mut handle, mut peer) = ready_peer();
+        handle.set_allow_writes(true);
+        let generation = handle.generation();
+        let path = format!("{PARAM}/value");
+        let pending = handle.request_plugin_parameter(generation, PARAM, LOAD, 0.8).unwrap();
+        assert_eq!(command(&mut peer), format!("set {path}?if_plugin={LOAD}&func_id=1 0.8"));
+        let push = json!({"path": path, "data": 0.75});
+        let ack = json!({"path": path, "parameters": {"func_id":"1", "if_plugin":LOAD}, "data":0.8});
+        write!(peer.get_mut(), "{push}\0{ack}\0").unwrap();
+        assert_eq!(pending.wait(WAIT).unwrap().func_id(), Some(1));
+        let Update::Values(values) = handle.updates().recv_timeout(WAIT).unwrap() else { panic!() };
+        assert_eq!(values, [(PARAM.to_owned(), Value::Number(0.75))]);
+
+        handle.options.request_timeout = Duration::from_secs(1);
+        let lost = handle.request_plugin_parameter(generation, PARAM, LOAD, 0.4).unwrap();
+        assert_eq!(command(&mut peer), format!("set {path}?if_plugin={LOAD}&func_id=2 0.4"));
+        assert!(matches!(lost.wait(WAIT), Err(Error::Timeout)));
+        let read = handle.request_with_timeout(&path, false, WAIT);
+        assert_eq!(command(&mut peer), format!("get {path}?func_id=3"));
+        let late = json!({"path":path, "parameters":{"func_id":2, "if_plugin":LOAD}, "data":0.4});
+        let error = json!({"path":path, "parameters":{"if_plugin":LOAD}, "error":"openapollo.stale_plugin"});
+        let reply = json!({"path":path, "parameters":{"func_id":3}, "data":0.75});
+        write!(peer.get_mut(), "{late}\0{error}\0{reply}\0").unwrap();
+        assert_eq!(read.wait(WAIT).unwrap().value(), Some(Value::Number(0.75)));
+        let refused = handle.request_plugin_parameter(generation, PARAM, LOAD, 0.3).unwrap();
+        assert_eq!(command(&mut peer), format!("set {path}?if_plugin={LOAD}&func_id=4 0.3"));
+        let error = json!({"path":path, "parameters":{"func_id":4, "if_plugin":LOAD}, "error":"openapollo.stale_plugin"});
+        write!(peer.get_mut(), "{error}\0").unwrap();
+        assert!(matches!(refused.wait(WAIT), Err(Error::Engine { message, .. }) if message == "openapollo.stale_plugin"));
+        assert!(handle.updates().try_recv().is_err());
+    }
 
     #[test]
     fn a_local_engine_is_retried_at_least_every_second() {

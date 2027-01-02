@@ -68,6 +68,10 @@ fn decodes_value_kinds() {
 fn decodes_envelope_fields() {
     let m = message(r#"{"path": "/devices/0/inputs/0/FaderLevel/value", "parameters": {"func_id": 9}, "data": -0.01}"#).unwrap();
     assert_eq!(m.func_id(), Some(9));
+    assert!(m.is_value_push(), "preserve ordinary engine echoes");
+    let late = message(r#"{"path":"/a/value","data":0.8,"parameters":{"func_id":"12","if_plugin":"0123456789abcdef0123456789abcdef"}}"#).unwrap();
+    assert!(!late.is_value_push());
+    assert!(message(r#"{"path":"/a/value","data":0.75}"#).unwrap().is_value_push());
     // The open-apollo daemon echoes query parameters as strings.
     assert_eq!(
         message(r#"{"path": "/", "parameters": {"func_id": "12"}, "data": {}}"#)
