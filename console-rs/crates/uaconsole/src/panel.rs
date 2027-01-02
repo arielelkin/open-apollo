@@ -121,6 +121,13 @@ pub fn phantom_at(hits: &[rack::Hit], x: f32, y: f32) -> Option<&rack::ControlId
     matches!(PanelControl::from_surface_id(&hit.id), Some(PanelControl::Phantom(_))).then_some(&hit.id)
 }
 
+// Only these managed switches retain a visual Tab stop across grant changes.
+// 48V always requires fresh focus, and stock and peer hits use surface IDs.
+fn managed_switch(id: &rack::ControlId) -> Option<PanelControl> {
+    use PanelControl::{Link, MicLine, MicPad};
+    PanelControl::from_id(id).filter(|kind| matches!(kind, MicLine(_) | MicPad(_) | Link(_)))
+}
+
 // A pump can rebuild hits before the window has presented their new labels.
 // In particular MON and REC can occupy exactly the same button.
 #[derive(Default)]
@@ -130,6 +137,7 @@ impl PendingTargets {
     pub(super) fn guarded(id: &rack::ControlId) -> bool {
         inserts::change_key(id).is_some()
             || PanelControl::is_peer_hit(id)
+            || managed_switch(id).is_some()
             || matches!(PanelControl::from_surface_id(id), Some(PanelControl::Phantom(_) | PanelControl::Link(_)))
     }
 

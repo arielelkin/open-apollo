@@ -49,7 +49,7 @@ fn target(id: &ControlId) -> Option<Focus> {
 #[derive(Default)]
 pub struct Keyboard {
     focus: Option<Focus>,
-    // A tabbed relay must never follow a change of state or owner.
+    // Only the exact grant captured by Tab can authorize a relay action.
     relay_tab: Option<ControlId>,
     selected_input: Option<usize>,
     // Informational regions stay outside the action and Tab lists.
@@ -162,12 +162,23 @@ impl Keyboard {
         }
     }
 
+    fn sync_relay(&mut self, hits: &[Hit]) {
+        let Some(id) = &self.relay_tab else { return };
+        if hits.iter().any(|h| &h.id == id) { return; }
+        // The owner temporarily withdraws all switches during a write.
+        // Keep the position through that gap, never its activation grant.
+        // Losing the panel itself still clears all focus in the app.
+        if super::managed_switch(id).is_some() {
+            self.relay_tab = None;
+        } else {
+            self.clear();
+        }
+    }
+
     /// A menu row is only meaningful while its original menu is visible.
     /// Preserve the underlying strip's Tab stop on dismissal or expiry.
     pub fn sync_menu(&mut self, view: &mut rack::ViewState, hits: &[Hit]) {
-        if self.relay_tab.as_ref().is_some_and(|id| !hits.iter().any(|h| &h.id == id)) {
-            self.clear();
-        }
+        self.sync_relay(hits);
         if !hits.first().is_some_and(inserts::dismiss) { view.input_menu = None; }
         if view.input_menu.is_none() { view.input_filter.clear(); }
         // If access returns, don't let a focused dismissal turn the knob
@@ -375,6 +386,7 @@ impl Keyboard {
             self.tabbed = true;
             return vec![];
         }
+        self.sync_relay(hits);
         let Some(focus) = self.focus else { return vec![] };
         let Some(hit) = hits.iter().find(|h| target(&h.id) == Some(focus)) else {
             return vec![];
@@ -385,7 +397,7 @@ impl Keyboard {
                     // Consume this exact grant once. Keep the visual Tab
                     // position so the next Tab moves to the next control.
                     if self.relay_tab.take().as_ref() != Some(&hit.id) {
-                        self.clear();
+                        if super::managed_switch(&hit.id).is_none() { self.clear(); }
                         return vec![];
                     }
                 }
@@ -473,6 +485,70 @@ mod tests {
             assert_eq!(kb.press(&hits, key, physical(key), false, false, true), vec![Action::Tap(hits[0].id.clone())]);
             for repeat in [true, false] {
                 assert!(kb.press(&next, key, physical(key), false, repeat, true).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn managed_relay_refresh_keeps_navigation_but_retires_the_grant() {
+        for name in ["micline1", "micpad2", "link"] {
+            let frame = |grant: &str| [
+                hit("panel-live-level", HitKind::Tap),
+                hit(&format!("panel-{grant}-{name}"), HitKind::Tap),
+                hit("panel-live-hp", HitKind::Tap),
+            ];
+            let old = frame("old.monitor.0");
+            for next in [frame("new.monitor.0"), frame("old.input2.0"), frame("old.monitor.0.mic")] {
+                let mut pending = crate::panel::PendingTargets::default();
+                pending.rebuilt(&old, &next);
+                let mut kb = Keyboard::default();
+                kb.key(&old, Tab, false);
+                kb.key(&old, Tab, false);
+                kb.sync_menu(&mut rack::ViewState::default(), &next);
+                let mut marks = DrawList::default();
+                kb.draw(&next, &mut marks);
+                assert_eq!(marks.len(), 4, "{name} lost its outline");
+                assert!(kb.key(&next, Enter, false).is_empty());
+                assert!(kb.key(&old, Space, false).is_empty());
+                kb.key(&next, Tab, false);
+                assert_eq!(kb.focus, target(&next[2].id));
+                kb.key(&next, Tab, true);
+                let tap = Action::Tap(next[1].id.clone());
+                let actions = kb.key(&next, Enter, false);
+                assert_eq!(actions, [tap.clone()]);
+                assert!(pending.blocks_action(&actions[0]));
+                pending.presented();
+                assert!(kb.key(&next, Enter, false).is_empty());
+                kb.key(&next, Tab, false);
+                kb.key(&next, Tab, true);
+                assert!(!pending.blocks_action(&tap));
+                assert_eq!(kb.key(&next, Space, false), [tap]);
+                assert!(kb.key(&next, Enter, false).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn busy_managed_strip_remembers_its_tab_stop_only() {
+        for name in ["micline2", "micpad1", "link"] {
+            for grant in ["old", "new"] {
+                let frame = |id: &str| [
+                    hit("panel-live-level", HitKind::Tap),
+                    hit(&format!("panel-{id}.input1.0-{name}"), HitKind::Tap),
+                    hit("panel-live-hp", HitKind::Tap),
+                ];
+                let old = frame("old");
+                let next = frame(grant);
+                let mut kb = Keyboard::default();
+                kb.key(&old, Tab, false);
+                kb.key(&old, Tab, false);
+                kb.sync_menu(&mut rack::ViewState::default(), &[]);
+                kb.sync_menu(&mut rack::ViewState::default(), &next);
+                assert_eq!(kb.focus, target(&next[1].id));
+                assert!(kb.key(&next, Space, false).is_empty());
+                assert!(kb.key(&next, Enter, false).is_empty());
+                kb.key(&next, Tab, false);
+                assert_eq!(kb.focus, target(&next[2].id));
             }
         }
     }
