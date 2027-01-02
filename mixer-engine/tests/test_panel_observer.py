@@ -172,13 +172,18 @@ def test_explicit_option_precedes_backend_and_state(monkeypatch):
     argv = ["daemon", "--observe-panel", "0"]
     monkeypatch.setattr(sys, "argv", argv)
     daemon.main()
-    observe.assert_called_once_with(0, 4710, False, engine_socket=None, panel_outputs=False)
+    observe.assert_called_once_with(0, 4710, False, engine_socket=None, panel_outputs=False,
+                                    panel_gains=False)
     for conflict in (["--usb"], ["--preserve-hardware"], ["--no-hardware"],
                      ["--engine-sock=/mock"], ["--engine-socket", "relative"],
                      ["--panel-outputs"], ["--panel-outputs", "--panel-output-socket=/mock"],
                      ["--engine-socket=/mock", "--panel-outputs", "--panel-outputs"],
                      ["--engine-socket=/mock", "--engine-sock=/other"],
                      ["--engine-socket=/mock", "--panel-output"],
+                     ["--panel-gains"], ["--panel-outputs", "--panel-gains"],
+                     ["--engine-socket=/mock", "--panel-gains"],
+                     ["--engine-socket=/mock", "--panel-outputs", "--panel-gain"],
+                     ["--engine-socket=/mock", "--panel-outputs", "--panel-gains", "--panel-gains"],
                      ["--panel-mute-socket=/mock"], ["--panel-output-socket=/mock"],
                      ["--panel-output-s=/mock"],
                      ["--panel", "/nonexistent"], ["--panel-mute=/nonexistent"],
@@ -195,7 +200,13 @@ def test_explicit_option_precedes_backend_and_state(monkeypatch):
         daemon.main()
     monkeypatch.setattr(sys, "argv", argv + ["--engine-socket", "/mock/engine"])
     daemon.main()
-    observe.assert_called_with(0, 4710, False, engine_socket=Path("/mock/engine"), panel_outputs=False)
+    observe.assert_called_with(0, 4710, False, engine_socket=Path("/mock/engine"),
+                               panel_outputs=False, panel_gains=False)
     monkeypatch.setattr(sys, "argv", argv + ["--engine-socket=/mock/engine", "--panel-outputs"])
     daemon.main()
-    observe.assert_called_with(0, 4710, False, engine_socket=Path("/mock/engine"), panel_outputs=True)
+    observe.assert_called_with(0, 4710, False, engine_socket=Path("/mock/engine"),
+                               panel_outputs=True, panel_gains=False)
+    monkeypatch.setattr(sys, "argv", sys.argv + ["--panel-gains"])
+    daemon.main()
+    observe.assert_called_with(0, 4710, False, engine_socket=Path("/mock/engine"),
+                               panel_outputs=True, panel_gains=True)

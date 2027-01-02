@@ -250,3 +250,76 @@ def test_output_evidence_bound_to_generation(source):
     source.path.write_text(TEXT.replace("41", "43") + "outputs since 43 manual 39\n")
     with pytest.raises(ValueError, match="manual change"):
         source.poll()
+
+
+OUTPUT_ROW = "outputs since 41 manual 40\n"
+GAIN_ROW = "gains mask 3 raw 29 30\n"
+
+
+def test_all_gain_codes_and_source_eligibility():
+    base = TEXT.replace("phantom 1", "phantom 0").replace("link 1", "link 0")
+    for code in range(64):
+        db = (0, *range(10, 66), *([65] * 7))[code]
+        sample = base.replace("gain 38", f"gain {db}").replace("gain 39", f"gain {db}")
+        sample += OUTPUT_ROW
+        for mask in range(4):
+            text = sample + f"gains mask {mask} raw {code} {code}\n"
+            if (mask and code > 56) or (mask & 1 and not code):
+                with pytest.raises(ValueError, match="eligibility"):
+                    panel.decode(text)
+            else:
+                _, values, _ = panel.decode(text)
+                assert [values[f"preamp_{i}_gain_raw"] for i in range(2)] == [code, code]
+
+
+@pytest.mark.parametrize("rows", [
+    GAIN_ROW, "mute since 41\n" + GAIN_ROW, "outputs since 0 manual 40\n" + GAIN_ROW,
+    OUTPUT_ROW + GAIN_ROW * 2, OUTPUT_ROW + "gains mask 4 raw 29 30",
+    OUTPUT_ROW + "gains mask 0 raw 29 31", OUTPUT_ROW + "gains mask 1 raw 029 30",
+    OUTPUT_ROW + "gains mask 3 raw -1 30", OUTPUT_ROW + "gains mask 2 raw 64 30",
+    OUTPUT_ROW + "gains mask 3 raw 29", OUTPUT_ROW + "gains mask 3 raw 29 30 31",
+])
+def test_invalid_gain_evidence(rows):
+    with pytest.raises(ValueError):
+        panel.decode(TEXT + rows)
+
+
+def test_gain_page_conflicts_and_same_generation_withdrawal(source):
+    text = TEXT.replace("gain 39", "gain 65")
+    source.path.write_text(text + OUTPUT_ROW + "gains mask 0 raw 29 57\n")
+    assert source.poll() is None
+    source.path.write_text(text + OUTPUT_ROW + "gains mask 0 raw 29 63\n")
+    with pytest.raises(ValueError, match="without a new generation"):
+        source.poll()
+    source.path.write_text(text + "outputs since 0 manual 40\ngains mask 0 raw 29 57\n")
+    assert source.poll() is None and not source.outputs_since
+    source.path.write_text(text + OUTPUT_ROW + "gains mask 1 raw 29 57\n")
+    assert source.poll() is None and not source.outputs_since and not source.gain_mask
+
+
+def test_busy_gain_write_can_retire_a_peer_without_a_new_sample(source):
+    busy = "outputs since 0 manual 40\ngains mask 0 raw 29 30\n"
+    source.path.write_text(TEXT + busy)
+    assert source.poll() is None and source.manual_generation == 40
+    # A wake after publication sees that the peer lost ownership. It marks
+    # this page interrupted. It cannot grant an edit or create a new sample.
+    source.path.write_text(TEXT + busy.replace("manual 40", "manual 41"))
+    assert source.poll() is None and source.manual_generation == 41
+    assert not source.gain_mask and not source.outputs_since
+    source.path.write_text(TEXT + busy)
+    with pytest.raises(ValueError, match="manual change"):
+        source.poll()
+
+
+@pytest.mark.parametrize("initial, later", [
+    ("outputs since 0 manual 40\n", "outputs since 0 manual 41\n"),
+    (OUTPUT_ROW + GAIN_ROW, OUTPUT_ROW.replace("manual 40", "manual 41") + GAIN_ROW),
+    ("outputs since 0 manual 38\n" + GAIN_ROW.replace("mask 3", "mask 0"),
+     "outputs since 0 manual 40\n" + GAIN_ROW.replace("mask 3", "mask 0")),
+])
+def test_manual_change_with_same_sample_requires_busy_gain_fence(source, initial, later):
+    source.path.write_text(TEXT + initial)
+    assert source.poll() is None
+    source.path.write_text(TEXT + later)
+    with pytest.raises(ValueError, match="manual change"):
+        source.poll()

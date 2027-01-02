@@ -234,8 +234,8 @@ def test_output_lease_uses_distinct_element_and_original_deadline(synthetic_alsa
     lib.snd_ctl_close.assert_called_once_with(handle)
 
 
-@pytest.mark.parametrize("outputs", [False, True])
-def test_engine_leases_only_explicit_profile(synthetic_alsa, monkeypatch, outputs):
+@pytest.mark.parametrize("outputs,gains", [(False, False), (True, False), (True, True)])
+def test_engine_leases_only_explicit_profile(synthetic_alsa, monkeypatch, outputs, gains):
     from pathlib import Path
     import panel_readback
     import panel_socket
@@ -246,20 +246,25 @@ def test_engine_leases_only_explicit_profile(synthetic_alsa, monkeypatch, output
     lib, source, _ = synthetic_alsa
     endpoint = Path("/mock/engine")
     monkeypatch.setattr(panel_readback, "Panel", lambda card: source)
-    observer = Mock(source=source, profile=SimpleNamespace(mon="/mon", hp="/hp"))
+    observer = Mock(source=source, profile=SimpleNamespace(mon="/mon", hp="/hp", inputs=("/a", "/b")))
     observer.state.get_prop_dict.side_effect = lambda path: {}
     monkeypatch.setattr(daemon, "PanelObserver", Mock(return_value=observer))
 
     async def run(monitor):
         assert monitor.path == endpoint
         assert type(monitor) is (PanelOutputs if outputs else PanelMute)
+        if outputs:
+            assert monitor.gains is gains
         lib.snd_ctl_elem_lock.assert_called_once()
         lib.snd_ctl_close.assert_not_called()
 
     monkeypatch.setattr(panel_socket, "run_with_monitor", run)
-    daemon.observe_panel(SYNTHETIC_CARD, 4710, engine_socket=endpoint, panel_outputs=outputs)
+    daemon.observe_panel(SYNTHETIC_CARD, 4710, engine_socket=endpoint, panel_outputs=outputs,
+                         panel_gains=gains)
     handle, ident = lib.snd_ctl_elem_lock.call_args.args
     name = panel_alsa.OUTPUTS_NAME if outputs else panel_alsa.NAME
+    if gains:
+        name = b"Twin MkII Panel"
     lib.snd_ctl_elem_id_set_name.assert_called_once_with(ident, name)
     lib.snd_ctl_elem_write.assert_not_called()
     lib.snd_ctl_close.assert_called_once_with(handle)
@@ -277,3 +282,28 @@ def test_passive_observer_skips_control_lease(monkeypatch):
     daemon.observe_panel(SYNTHETIC_CARD, 4710)
     start.assert_awaited_once()
     control.assert_not_called()
+
+
+def test_gain_lease_shares_outputs_and_rechecks_after_binding(synthetic_alsa):
+    lib, source, _ = synthetic_alsa
+    ready = Mock(return_value=True)
+    with panel_alsa.control(SYNTHETIC_CARD, source, outputs=True, gains=True, output_ready=ready) as write:
+        for op, target in [(8, 65), (9, 10), (2, 1)]:
+            assert write(op, target, GENERATION, DEADLINE)
+            calls = lib.snd_ctl_elem_value_set_integer64.call_args_list
+            assert [entry.args[2].value for entry in calls] == [op, target, GENERATION, DEADLINE]
+            lib.snd_ctl_elem_value_set_integer64.reset_mock()
+        ready.return_value = False
+        assert write(8, 10, GENERATION, DEADLINE) is False
+        assert lib.snd_ctl_elem_write.call_count == 3
+    lib.snd_ctl_elem_lock.assert_called_once()
+    lib.snd_ctl_close.assert_called_once()
+
+
+def test_gains_without_outputs_never_opens_control(monkeypatch):
+    loader = Mock()
+    monkeypatch.setattr(panel_alsa.c, "CDLL", loader)
+    with pytest.raises(ValueError):
+        with panel_alsa.control(SYNTHETIC_CARD, None, gains=True):
+            pytest.fail("gains require output permission")
+    loader.assert_not_called()

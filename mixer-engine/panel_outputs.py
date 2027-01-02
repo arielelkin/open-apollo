@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Explicit Twin MkII DUO output controls on the local observer socket."""
+"""Explicit Twin MkII DUO output and gain controls on the local observer socket."""
 import asyncio
 import json
 import logging
@@ -22,14 +22,24 @@ OUTPUTS = {
     "dim": (6, "monitor_dim", 1),
     "mono": (7, "monitor_mono", 1),
 }
-OFFER = " outputs " + " ".join(OUTPUTS)
+GAINS = {
+    "gain1": (8, "preamp_0_gain", 65),
+    "gain2": (9, "preamp_1_gain", 65),
+}
+ACTIONS = {**OUTPUTS, **GAINS}
 
 
 def _now():
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 
 
-def _raw_value(key, text):
+def _raw_value(key, text, *, expected=False):
+    if key in GAINS:
+        if expected and text == "0.0":
+            return 0
+        if re.fullmatch(r"(?:[1-5][0-9]|6[0-5])\.0", text):
+            return int(text[:-2])
+        return None
     if key in ("level", "hp"):
         if re.fullmatch(r"(?:0\.0|-0\.5|-[1-9][0-9]?\.[05])", text) and float(text) >= -96:
             return 192 + int(2 * float(text))
@@ -41,8 +51,10 @@ class PanelOutputs(LocalMonitor):
     profile_type = TwinMkII
     metadata = dict(panel_backend="engine-v1")
 
-    def __init__(self, observer, path, write):
+    def __init__(self, observer, path, write, *, gains=False):
         super().__init__(observer, path, write)
+        self.gains = gains
+        self.gain_mask = None
         mon = observer.profile.mon
         self.actions = {
             mon + "/CRMonitorLevel/value": "level",
@@ -51,6 +63,9 @@ class PanelOutputs(LocalMonitor):
             mon + "/DimOn/value": "dim",
             mon + "/MixToMono/value": "mono",
         }
+        if gains:
+            for base, key in zip(observer.profile.inputs, GAINS, strict=True):
+                self.actions[base + "/preamps/0/Gain/value"] = key
         for path, action in self.actions.items():
             observer.state.get_prop_dict(path)["panel_action"] = action
         self.sample_ns = 0
@@ -77,7 +92,12 @@ class PanelOutputs(LocalMonitor):
             self.first_grant_ns = _now()
         self.baseline = values.copy()
         self.generation = self.observer.source.generation
-        self._offer(nonce + OFFER)
+        keys = list(OUTPUTS)
+        if self.gains:
+            self.gain_mask = self.observer.source.gain_mask
+            keys.extend(key for i, key in enumerate(GAINS) if self.gain_mask & (1 << i))
+        self.offered_keys = keys
+        self._offer(" ".join([nonce, "mixer" if self.gains else "outputs", *keys]))
 
     def sample(self, values):
         if self.invalid:
@@ -87,6 +107,7 @@ class PanelOutputs(LocalMonitor):
         gap = now - self.sample_ns >= OUTPUT_MAX_AGE_NS
         self.sample_ns = source.sample_ns
         valid = (self._live(now) and source.generation < 1 << 63
+                 and (not self.gains or source.gain_mask is not None)
                  and self.observer.profile.can_control_outputs(values))
         if self.busy:
             self.lost |= gap or not valid
@@ -94,6 +115,7 @@ class PanelOutputs(LocalMonitor):
         elif not valid or not source.outputs_since:
             self.withdraw()
         elif (gap or not self.offer or source.outputs_since > self.generation
+              or (self.gains and self.gain_mask != source.gain_mask)
               or self.baseline != values):
             self._grant(values, secrets.token_hex(16))
 
@@ -102,12 +124,16 @@ class PanelOutputs(LocalMonitor):
         source = self.observer.source
         if not self.started:
             self.lost |= (values != self.baseline or
+                          (self.gains and self.gain_mask != source.gain_mask) or
                           not 0 < source.outputs_since <= self.generation)
             return
         # The driver records even a manual change and return between polls.
         # An independent physical edit also cancels a held knob's next step.
         physical = source.manual_generation > self.generation
         self.changed |= physical
+        # A busy driver suppresses all capabilities until the post completes.
+        if self.gains and source.outputs_since and self.gain_mask != source.gain_mask:
+            self.changed = True
         if all(values[k] == self.target[k] for k in self.fields):
             self.seen = True
             self.changed |= values != self.target
@@ -128,6 +154,7 @@ class PanelOutputs(LocalMonitor):
 
     def output_ready(self):
         return (self._live(_now()) and not (self.busy and self.lost)
+                and (not self.gains or self.gain_mask == self.observer.source.gain_mask)
                 and 0 < self.observer.source.outputs_since <= self.generation)
 
     def _dispatch(self, operation, target, deadline):
@@ -141,23 +168,23 @@ class PanelOutputs(LocalMonitor):
         key = self.actions.get(cmd.path)
         if not key:
             return "declined"
-        before = _raw_value(key, cmd.raw_params["expected"])
+        before = _raw_value(key, cmd.raw_params["expected"], expected=True)
         target = _raw_value(key, json.dumps(cmd.value))
         if before is None or target is None:
             return "declined"
         return self._reserve(cmd.raw_params["if_panel"], key, before, target, deadline)
 
     def _reserve(self, nonce, key, before, target, deadline):
-        _, field, maximum = OUTPUTS[key]
+        _, field, maximum = ACTIONS[key]
         attempt = nonce, key, before, target, deadline
         now = _now()
         # We can rule out a dispatch only within this owner's history.
         # An earlier owner might have issued this exact, still-live request.
-        current = self.offer == nonce + OFFER
+        current = self.offer.startswith(nonce + " ")
         early = self.first_grant_ns is None or deadline - OUTPUT_TIMEOUT_NS < self.first_grant_ns
         if attempt in self.dispatched or (not current and (early or deadline <= now)):
             return "unknown"
-        if (self.busy or early or not current
+        if (self.busy or early or not current or key not in self.offered_keys
                 or before != self.baseline[field] or target > maximum or target == before
                 or not self.output_ready() or not fresh_dispatch(now, deadline)):
             # A client treats even a declined gesture as consumed. A new
@@ -170,6 +197,8 @@ class PanelOutputs(LocalMonitor):
         self.target[field] = bool(target) if maximum == 1 else target
         if key == "level":
             self.target["monitor_level_tapered"] = monitor_hw_to_tapered(target)
+        elif key in GAINS:
+            self.target[field + "_raw"] = target - 9
         self.fields = [k for k in self.target if self.target[k] != self.baseline[k]]
         self.dispatched = {k: v for k, v in self.dispatched.items() if v > now}
         self.attempt = attempt
@@ -183,7 +212,7 @@ class PanelOutputs(LocalMonitor):
 
     async def _finish(self, deadline, receipt, drain):
         nonce, key, _, target, _ = self.attempt
-        operation = OUTPUTS[key][0]
+        operation = ACTIONS[key][0]
         try:
             result = await asyncio.to_thread(self._dispatch, operation, target, deadline)
             if result is False:

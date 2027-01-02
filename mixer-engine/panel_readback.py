@@ -93,10 +93,23 @@ def _snapshot(text):
         for key, value in (("micline", line), ("48v", phantom), ("pad", pad),
                            ("lowcut", lowcut), ("phase", phase), ("link", link)):
             values[prefix + key] = bool(value)
+    gain_mask = None
+    if "gains" in rows:
+        gain_mask, *codes = fields("gains", r"mask ([0-3]) raw (0|[1-9]\d?) (0|[1-9]\d?)")
+        if manual is None or (gain_mask and not outputs_since):
+            raise ValueError("gain eligibility requires output evidence")
+        for i, code in enumerate(codes):
+            prefix = f"preamp_{i}_"
+            db = min(code + 9, 65) if code else 0
+            if code > 63 or values[prefix + "gain"] != db:
+                raise ValueError("inconsistent raw preamp gain")
+            if gain_mask & (1 << i) and (code > 56 or not (code or values[prefix + "micline"])):
+                raise ValueError("invalid gain eligibility")
+            values[prefix + "gain_raw"] = code
     lanes = fields("meter", r"words ([0-9a-f]{8}) ([0-9a-f]{8})", lambda word: int(word, 16))
     if rows.keys() - {"low_noise", "temperature_raw", "analog_board_id"}:
         raise ValueError("unexpected mixer readback format")
-    return generation, values, lanes, sample_ns, mute_since, outputs_since, manual
+    return generation, values, lanes, sample_ns, mute_since, outputs_since, manual, gain_mask
 
 
 class Panel:
@@ -115,6 +128,7 @@ class Panel:
         self.generation = 0
         self.sample_ns = 0
         self.mute_since = self.outputs_since = self.manual_generation = 0
+        self.gain_mask = self._gain_page = None
         self.started_ns = None
 
     def binding(self):
@@ -143,7 +157,8 @@ class Panel:
             if now - self.started_ns >= PANEL_TIMEOUT_NS:
                 raise ValueError("panel readback stalled")
             return None
-        generation, values, lanes, sample_ns, mute_since, outputs_since, manual = _snapshot(text)
+        (generation, values, lanes, sample_ns, mute_since,
+         outputs_since, manual, gain_mask) = _snapshot(text)
         if sample_ns is None:
             raise ValueError("panel sample_ns missing from driver, need a timed Twin MkII readback")
         if generation < self.generation:
@@ -161,17 +176,26 @@ class Panel:
         # passive samples readable. Never forget a previous manual change.
         if manual is None:
             manual = self.manual_generation
-        if manual < self.manual_generation or (
-                generation == self.generation and manual != self.manual_generation):
+        if manual < self.manual_generation:
             raise ValueError("inconsistent manual change generation")
         if generation == self.generation:
             if sample_ns != self.sample_ns:
                 raise ValueError("panel timestamp changed without a new generation")
+            if gain_mask is not None and self._gain_page is not None and values != self._gain_page:
+                raise ValueError("panel values changed without a new generation")
+            if manual != self.manual_generation:
+                # The in-flight gain writer can observe a peer lose ownership
+                # after this page was published. It can only fence the current
+                # generation, never change the sample or grant another edit.
+                if self._gain_page is None or outputs_since or gain_mask != 0 or manual != generation:
+                    raise ValueError("inconsistent manual change generation")
+                self.manual_generation = manual
             # STOP can withdraw eligibility even before a new page arrives.
             if not mute_since:
                 self.mute_since = 0
-            if outputs_since != self.outputs_since:
+            if outputs_since != self.outputs_since or gain_mask != self.gain_mask:
                 self.outputs_since = 0
+                self.gain_mask = None if gain_mask is None else 0
             return None
         if sample_ns <= self.sample_ns:
             raise ValueError("panel timestamp did not advance")
@@ -179,4 +203,7 @@ class Panel:
         self.generation, self.sample_ns = generation, sample_ns
         self.mute_since = mute_since
         self.outputs_since, self.manual_generation = outputs_since, manual
+        # A busy ioctl can temporarily suppress the mask on an unchanged page.
+        self.gain_mask = gain_mask
+        self._gain_page = values if gain_mask is not None else None
         return None if first else (values, lanes)

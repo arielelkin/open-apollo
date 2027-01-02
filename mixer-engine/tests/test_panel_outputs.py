@@ -16,6 +16,7 @@ import panel_readback
 import panel_socket
 from panel_mute import PanelMute
 from panel_outputs import PanelOutputs
+from hardware import preamp_db_to_tapered
 from test_console_gain import MemoryWriter, decode
 from ua_mixer_daemon import MixerClient
 from test_panel_observer import observer  # noqa: F401
@@ -24,6 +25,10 @@ from test_panel_readback import TEXT, source  # noqa: F401
 
 BASE = TEXT.replace("phantom 1", "phantom 0").replace("link 1", "link 0")
 HP = BASE.replace("raw 44", "raw 192")
+MIXER = BASE + "gains mask 3 raw 29 30\n"
+GAIN1 = "/devices/0/inputs/0/preamps/0/Gain/value"
+GAIN2 = "/devices/0/inputs/1/preamps/0/Gain/value"
+GAIN65 = MIXER.replace("gain 38", "gain 65").replace("raw 29", "raw 56")
 
 
 def advance(ctl, text=BASE, since=41, manual=41, *, steps=1):
@@ -33,7 +38,8 @@ def advance(ctl, text=BASE, since=41, manual=41, *, steps=1):
     row = f"outputs since {since} manual {manual}\n"
     if isinstance(ctl, PanelMute):
         row = f"mute since {since}\n"
-    observer.source.path.write_text(text.replace("41", str(n)) + row)
+    sample = text.replace("generation 41", f"generation {n}").replace("4100000000", str(n * 100_000_000))
+    observer.source.path.write_text(sample + row)
     assert observer.refresh_panel()
 
 
@@ -53,9 +59,9 @@ def session(observer, monkeypatch):
     monkeypatch.setattr(panel_mute, "_now", lambda: panel_readback.time.now)
 
     @asynccontextmanager
-    async def open_session(controller=PanelOutputs, initial=BASE):
+    async def open_session(controller=PanelOutputs, initial=BASE, **options):
         path.unlink.reset_mock()
-        async with controller(observer, path, Mock(return_value=True)) as ctl:
+        async with controller(observer, path, Mock(return_value=True), **options) as ctl:
             observer.server = Mock(is_serving=lambda: True)
             advance(ctl, initial)
             yield ctl
@@ -542,4 +548,189 @@ def test_engine_without_output_opt_in_stays_mute_only(session):
             ctl.write.assert_called_once_with(43, 6_300_000_000)
             params = dict(if_panel=nonce, expected="false", until_ns="6300000000", func_id=7)
             assert decode(client.writer.frames, False)[-1] == dict(path=path, parameters=params, data=True)
+    asyncio.run(run())
+
+
+def test_mixer_profile_and_per_lane_eligibility(session):
+    async def run():
+        async with session(initial=MIXER, gains=True) as ctl:
+            state = ctl.observer.state
+            prop = state.get_prop_dict(ctl.property_path)
+            assert prop["panel_backend"] == "engine-v1" and "panel_mute_only" not in prop
+            client = peer(ctl)
+            for mask, keys in [(3, " gain1 gain2"), (2, " gain2"), (1, " gain1"), (0, "")]:
+                old = ctl.offer
+                sample = MIXER.replace("mask 3", f"mask {mask}")
+                advance(ctl, sample)
+                assert (old == ctl.offer) == (mask == 3)
+                assert ctl.offer[32:] == " mixer level mute hp dim mono" + keys
+                for path, key in [(GAIN1, "gain1"), (GAIN2, "gain2")]:
+                    info = state.get_prop_dict(path)
+                    assert info["panel_action"] == key and info["readonly"] and info["panel_readback"]
+                    assert info["type"] == "float"
+            send(ctl, client, edit(ctl, GAIN1, "38.0", "65.0"))
+            assert reply(client)["error"] == "openapollo.panel_declined"
+            advance(ctl, BASE)
+            assert not ctl.offer
+            advance(ctl, MIXER)
+            stale = edit(ctl, GAIN1, "38.0", "65.0")
+            path = ctl.observer.source.path
+            path.write_text(path.read_text().replace("mask 3", "mask 2"))
+            assert not ctl.observer.refresh_panel() and not ctl.offer
+            advance(ctl, MIXER)
+            send(ctl, client, stale)
+            assert reply(client)["error"] == "openapollo.panel_declined"
+            ctl.write.assert_not_called()
+    asyncio.run(run())
+
+
+def test_gain_and_output_use_one_grant_and_exact_receipts(session):
+    async def run():
+        initial = MIXER.replace("gain 39", "gain 0").replace("29 30", "29 0")
+        initial = initial.replace("unset", "headphone").replace("raw 44", "raw 192")
+        async with session(initial=initial, gains=True) as ctl:
+            client, other = peer(ctl), peer(ctl)
+            state = ctl.observer.state
+            mute = ctl.observer.profile.mon + "/Mute/value"
+            sample = initial
+            for path, before, target, op, raw, changes in [
+                (GAIN2, 0.0, 10.0, 9, 10, [("gain 0", "gain 10"), ("29 0", "29 1")]),
+                (GAIN1, 38.0, 65.0, 8, 65, [("gain 38", "gain 65"), ("raw 29", "raw 56")]),
+                (mute, False, True, 2, 1, [("mute 0", "mute 1")]),
+            ]:
+                generation = ctl.generation
+                nonce = ctl.offer[:32]
+                deadline = panel_readback.time.now + 2_000_000_000
+                line = edit(ctl, path, json.dumps(before), json.dumps(target))
+                competing = (edit(ctl, mute, "false", "true") if path != mute else
+                             edit(ctl, GAIN1, "65.0", "10.0"))
+                send(ctl, client, line)
+                send(ctl, other, competing)
+                assert reply(other)["error"] == "openapollo.panel_declined"
+                assert not ctl.offer and state.get_value(path) == before
+                await wait_pending(ctl)
+                ctl.write.assert_called_once_with(op, raw, generation, deadline)
+                for old, new in changes:
+                    sample = sample.replace(old, new)
+                advance(ctl, sample, since=generation + 1)
+                assert not ctl.offer and not ctl.pending.done()
+                advance(ctl, sample, since=generation + 1)
+                await ctl.task
+                assert ctl.offer[32:] == " mixer level mute hp dim mono gain1 gain2"
+                assert ctl.offer[:32] != nonce
+                params = dict(if_panel=nonce, expected=json.dumps(before), until_ns=str(deadline),
+                              func_id=7, next_panel=ctl.offer[:32])
+                assert reply(client) == dict(path=path, parameters=params, data=target)
+                assert type(reply(client)["data"]) is type(target)
+                if path != mute:
+                    tapered = path.replace("Gain/", "GainTapered/")
+                    assert state.get_value(tapered) == preamp_db_to_tapered(raw)
+                    base = path.partition("/preamps")[0]
+                    assert state.get_value(base + "/IOType") == ("Mic" if path == GAIN1 else "Line")
+                send(ctl, other, line)
+                assert reply(other)["error"] == "openapollo.panel_unknown"
+                ctl.write.assert_called_once()
+                ctl.write.reset_mock()
+    asyncio.run(run())
+
+
+def test_gain_refuses_bad_types_ranges_paths_and_unsafe_samples(session):
+    async def run():
+        async with session(initial=MIXER, gains=True) as ctl:
+            client = peer(ctl)
+            line = edit(ctl, GAIN1, "38.0", "65.0")
+            for bad in ["0.0", "-0.0", "9.0", "66.0", "10.5", "true", "65", "65.00", "6.5e1", '"65.0"']:
+                send(ctl, client, line.replace("65.0", bad))
+                assert reply(client)["error"] == "openapollo.panel_declined" and ctl.offer
+            for bad in ["-0.0", "38", "038.0", "38.00", "38.5", "true"]:
+                send(ctl, client, line.replace("38.0", bad))
+                assert reply(client)["error"] == "openapollo.panel_declined" and ctl.offer
+            for bad in ["GainTapered", "48V", "HiZ", "IOType", "Gain/value"]:
+                send(ctl, client, line.replace("Gain", bad))
+                assert reply(client)["error"] == "openapollo.panel_declined"
+            for old, new in [("38.0", "37.0"), ("65.0", "38.0")]:
+                send(ctl, client, edit(ctl, GAIN1, "38.0", "65.0").replace(old, new))
+                assert reply(client)["error"] == "openapollo.panel_declined" and not ctl.offer
+                advance(ctl, MIXER)
+            for old, new in [("phantom 0", "phantom 1"), ("link 0", "link 1"), ("hiz1 0", "hiz1 1")]:
+                advance(ctl, MIXER.replace(old, new))
+                assert not ctl.offer
+            ctl.write.assert_not_called()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", ["source", "mask", "hidden", "stalled"])
+def test_gain_dispatch_rechecks_queued_gesture(session, monkeypatch, reason):
+    async def run():
+        async with session(initial=MIXER, gains=True) as ctl:
+            client = peer(ctl)
+
+            async def delay(fn, *args):
+                if reason == "source":
+                    advance(ctl, MIXER.replace("input 1 line 0", "input 1 line 1"))
+                elif reason == "mask":
+                    advance(ctl, MIXER.replace("mask 3", "mask 2"))
+                elif reason == "hidden":
+                    advance(ctl, MIXER, since=44, manual=44)
+                else:
+                    # Fresh observations cannot extend a stalled client's deadline.
+                    for _ in range(5):
+                        advance(ctl, MIXER)
+                return fn(*args)
+
+            monkeypatch.setattr(asyncio, "to_thread", delay)
+            send(ctl, client, edit(ctl, GAIN1, "38.0", "65.0"))
+            await ctl.task
+            assert reply(client)["error"] == "openapollo.panel_declined"
+            assert not ctl.invalid and not ctl.offer
+            ctl.write.assert_not_called()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("motion", ["none", "peer", "focus", "capability", "alias", "stalled"])
+def test_gain_during_ioctl_and_receipt(session, monkeypatch, motion):
+    async def run():
+        async with session(initial=MIXER, gains=True) as ctl:
+            client = peer(ctl)
+            if motion == "stalled":
+                # Hold the reply while the panel keeps advancing.
+                async def drain():
+                    for _ in range(9):
+                        advance(ctl, GAIN65, since=44)
+                client.writer.drain.side_effect = drain
+
+            async def worker(fn, *args):
+                result = fn(*args)
+                # A driver publication temporarily withdraws all capabilities.
+                observed = GAIN65 if motion != "alias" else MIXER
+                advance(ctl, observed.replace("mask 3", "mask 0"), since=0)
+                if motion in ("peer", "focus"):
+                    moved = observed.replace("raw 44", "raw 45") if motion == "peer" else (
+                        observed.replace("unset", "monitor"))
+                    advance(ctl, moved.replace("mask 3", "mask 0"), since=0, manual=45)
+                return result
+
+            monkeypatch.setattr(asyncio, "to_thread", worker)
+            send(ctl, client, edit(ctl, GAIN1, "38.0", "65.0"))
+            await wait_pending(ctl)
+            latest = GAIN65
+            if motion == "alias":
+                latest = latest.replace("mask 3 raw 56", "mask 2 raw 57")
+            if motion == "capability":
+                latest = latest.replace("mask 3", "mask 1")
+            manual = 46 if motion in ("peer", "focus") else 41
+            for _ in range(2):
+                advance(ctl, latest, since=max(44, manual), manual=manual)
+            await ctl.task
+            ctl.write.assert_called_once_with(8, 65, 43, 6_300_000_000)
+            assert len(client.writer.frames) == 1
+            if motion == "none":
+                assert ctl.offer and reply(client)["parameters"]["next_panel"] == ctl.offer[:32]
+            elif motion == "stalled":
+                assert "next_panel" in reply(client)["parameters"] and ctl.invalid and not ctl.offer
+            elif motion == "alias":
+                assert reply(client)["error"] == "openapollo.panel_unknown" and ctl.invalid
+            else:
+                assert reply(client)["error"] == "openapollo.panel_changed"
+                assert not ctl.invalid and not ctl.offer
     asyncio.run(run())
