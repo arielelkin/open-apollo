@@ -169,6 +169,12 @@ change may already have taken effect.
 
 The [Twin MkII DUO observer](../docs/twin-panel-observer.md) is read-only
 over TCP in both layouts, even with `--writes`. The optional Linux
+`local-socket` feature lets both layouts observe the same private mixer
+connection as the CLI. Its [guarded MON mute](../docs/twin-panel-observer.md#optional-local-mon-mute)
+requires explicit `--writes` in each GUI. It has only been tested against
+a simulated device.
+
+The separate Linux
 `panel-compat` build retains the existing managed Twin launch protocol and
 its local input FX editor. With a matching owner and an explicit private
 socket the panel also supports the separate [bench output

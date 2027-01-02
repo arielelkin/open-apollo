@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use rack::{MixerModel, PreviewMixer};
 
-use crate::cli::EngineAddr;
+use crate::cli::{Args, EngineAddr};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelSource {
@@ -15,6 +15,8 @@ pub enum ModelSource {
     Mock(PathBuf, Option<usize>),
     /// A live UA Mixer Engine (open-apollo daemon or UA's). Read-only unless `writes`.
     Engine { addr: EngineAddr, writes: bool, panel_device: Option<usize> },
+    /// Private engine connection. Only the offered monitor mute may be authorized.
+    Local { path: PathBuf, writes: bool, panel: bool },
     /// Require the loopback daemon's panel readback, without a helper.
     Panel(EngineAddr, Option<PathBuf>, bool),
 }
@@ -28,15 +30,41 @@ pub struct OpenedModel {
 }
 
 impl ModelSource {
+    pub fn from_args(args: &Args, panel_device: Option<usize>) -> Self {
+        if let Some(path) = &args.engine_socket {
+            return Self::Local {
+                path: path.clone(),
+                writes: args.writes,
+                panel: panel_device.is_some(),
+            };
+        }
+        // Only ordinary windows default to a loopback connection.
+        let engine = args.engine.clone().or_else(|| (!args.headless()).then(EngineAddr::local));
+        match (&args.mock, engine) {
+            (_, addr) if args.panel => Self::Panel(
+                addr.unwrap_or_else(EngineAddr::local), args.monitor_socket.clone(), args.desktop_session,
+            ),
+            _ if args.preview => Self::Preview,
+            (Some(path), _) => Self::Mock(path.clone(), panel_device),
+            (None, Some(addr)) => Self::Engine { addr, writes: args.writes, panel_device },
+            (None, None) => Self::Preview,
+        }
+    }
+
+    pub fn persists_settings(&self) -> bool {
+        !self.uses_panel() && !matches!(self, Self::Local { .. })
+    }
+
     /// Both presentations use the normal engine or snapshot. Only the
     /// dedicated local observer can attach to the desktop session owner.
     pub fn uses_panel(&self) -> bool {
-        matches!(self, Self::Panel(..) | Self::Engine { panel_device: Some(_), .. } | Self::Mock(_, Some(_)))
+        matches!(self, Self::Panel(..) | Self::Local { panel: true, .. }
+            | Self::Engine { panel_device: Some(_), .. } | Self::Mock(_, Some(_)))
     }
 
     pub fn open_or_preview(&self) -> Result<OpenedModel, String> {
         match self.open() {
-            Err(e) if !self.uses_panel() => {
+            Err(e) if !self.uses_panel() && !matches!(self, Self::Local { .. }) => {
                 eprintln!("uaconsole: {e}; showing preview data");
                 Ok(preview("preview"))
             }
@@ -46,6 +74,20 @@ impl ModelSource {
 
     pub fn open(&self) -> Result<OpenedModel, String> {
         Ok(match self {
+            #[cfg(all(feature = "local-socket", target_os = "linux"))]
+            ModelSource::Local { path, writes, panel } => {
+                let mut mixer = engine_model::EngineMixer::connect_local(path.clone(), *writes);
+                if *panel {
+                    mixer.select_panel_device(0);
+                }
+                OpenedModel {
+                    model: Box::new(mixer),
+                    live_meters: true,
+                    label: "Local engine".into(),
+                }
+            }
+            #[cfg(not(all(feature = "local-socket", target_os = "linux")))]
+            ModelSource::Local { .. } => return Err("this build has no local engine socket".into()),
             ModelSource::Panel(addr, socket, desktop) => {
                 #[cfg(not(all(feature = "panel-compat", target_os = "linux")))]
                 if socket.is_some() || *desktop {

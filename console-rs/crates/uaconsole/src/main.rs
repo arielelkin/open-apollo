@@ -52,33 +52,13 @@ fn main() -> ExitCode {
         }
     };
     let panel_layout = args.panel || panel_device.is_some();
-    let headless = args.render.is_some() || args.bench.is_some() || args.drive.is_some();
-    let settings = if panel_layout { Settings::default() } else { Settings::load() };
-
-    // The window connects to the local engine unless told otherwise; headless modes use
-    // preview data unless --engine/--mock is given.
-    let engine = args
-        .engine
-        .clone()
-        .or_else(|| (!headless).then(cli::EngineAddr::local));
-    let source = match (&args.mock, engine) {
-        (_, addr) if args.panel => ModelSource::Panel(
-            addr.unwrap_or_else(cli::EngineAddr::local), args.monitor_socket.clone(), args.desktop_session,
-        ),
-        _ if args.preview => ModelSource::Preview,
-        (Some(path), _) => ModelSource::Mock(path.clone(), panel_device),
-        (None, Some(addr)) => ModelSource::Engine {
-            addr,
-            writes: args.writes,
-            panel_device,
-        },
-        (None, None) => ModelSource::Preview,
-    };
-    if args.writes && !matches!(source, ModelSource::Engine { .. }) {
+    let source = ModelSource::from_args(&args, panel_device);
+    let settings = if source.persists_settings() { Settings::load() } else { Settings::default() };
+    if args.writes && !matches!(source, ModelSource::Engine { .. } | ModelSource::Local { .. }) {
         eprintln!("uaconsole: --writes has no effect without an engine");
     }
 
-    if headless {
+    if args.headless() {
         let mut opened = match source.open_or_preview() {
             Ok(model) => model,
             Err(error) => {
@@ -86,23 +66,36 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        if !args.desktop_session && matches!(source, ModelSource::Engine { .. } | ModelSource::Panel(..)) {
+        if !args.desktop_session
+            && matches!(source, ModelSource::Engine { .. } | ModelSource::Local { .. } | ModelSource::Panel(..))
+        {
             // Headless frames from a live engine: wait (≤10 s) for the tree and first pushes.
+            let local_console = matches!(source, ModelSource::Local { panel: false, .. });
+            let ready = |model: &dyn rack::MixerModel| {
+                if panel_layout {
+                    panel::observer(model).is_some_and(|p| p.surface_live())
+                } else if local_console {
+                    model.as_any().and_then(|m| m.downcast_ref::<engine_model::EngineMixer>())
+                        .is_some_and(|m| m.store().status() == &ua_engine::Status::Live)
+                } else {
+                    !model.inputs().is_empty()
+                }
+            };
             let deadline = Instant::now() + std::time::Duration::from_secs(10);
             while Instant::now() < deadline {
                 opened.model.pump();
-                if panel::observer(&*opened.model).is_some_and(|p| p.surface_live())
-                    || (!panel_layout && !opened.model.inputs().is_empty()) {
+                if ready(&*opened.model) {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                     opened.model.pump();
-                    if !panel_layout || panel::observer(&*opened.model).is_some_and(|p| p.surface_live()) {
+                    if !(panel_layout || local_console) || ready(&*opened.model) {
                         break;
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            if panel_layout && !panel::observer(&*opened.model).is_some_and(|p| p.surface_live()) {
-                eprintln!("uaconsole: timed out waiting for a live front panel");
+            if (panel_layout || local_console) && !ready(&*opened.model) {
+                let target = if panel_layout { "front panel" } else { "local engine" };
+                eprintln!("uaconsole: timed out waiting for a live {target}");
                 return ExitCode::from(3);
             }
             eprintln!("engine: {} inputs, {} auxes", opened.model.inputs().len(), opened.model.auxes().len());

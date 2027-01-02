@@ -226,7 +226,8 @@ pub fn draw_monitor_column(ui: &mut Ui, model: &dyn MixerModel, view: &ViewState
             }
         }
         ui.toggle("Switch-Tight-Kerning", Some("MONO"), m.mono, true, Rect::new(8.0, st.mono_mute, 40.0, 40.0), Some(mid(Control::MonitorMono)), None);
-        ui.toggle("Switch-Red-Tight-Kerning", Some("MUTE"), m.mute, true, Rect::new(48.0, st.mono_mute, 40.0, 40.0), Some(mid(Control::MonitorMute)), None);
+        let mute = model.output_control(mid(Control::MonitorMute));
+        ui.toggle("Switch-Red-Tight-Kerning", Some("MUTE"), m.mute, mute.is_some(), Rect::new(48.0, st.mono_mute, 40.0, 40.0), mute, None);
 
         gain_and_session(ui, &m, &opts, st.gain);
     });

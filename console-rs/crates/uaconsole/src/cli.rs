@@ -11,6 +11,7 @@ uaconsole — a native UAD Console for open-apollo
 
 usage:
   uaconsole --layout panel [--device-index N] [--engine host[:port] [--writes] | --mock FILE]
+  uaconsole --engine-socket PATH [--layout panel|console] [--writes] [--drive FILE]
   uaconsole --panel [--engine 127.0.0.1:PORT]           local front-panel observer
              [--monitor-socket PATH]                  use controls offered by a local owner (Linux)
   uaconsole --panel --desktop-session                  panel managed by a local session owner
@@ -49,7 +50,10 @@ and write permissions as --layout console. A window uses the panel if there is n
 Console artwork and no layout was requested. The panel shows device 0 unless
 --device-index selects another engine device. A --mock snapshot is view-only.
 
-Without --engine/--mock the window connects to the local engine (127.0.0.1:4710); --preview
+--engine-socket selects a private local engine by absolute path (Linux, local-socket feature).
+Use device 0. --writes permits the offered monitor mute action only.
+
+Without --engine/--engine-socket/--mock the window connects to the local engine (127.0.0.1:4710); --preview
 forces preview data. Engine writes (set/post) stay off unless --writes is given.";
 
 pub const DEFAULT_ENGINE_PORT: u16 = 4710;
@@ -133,6 +137,7 @@ pub struct Args {
     pub desktop_session: bool,
     pub view: Option<ViewMode>,
     pub engine: Option<EngineAddr>,
+    pub engine_socket: Option<PathBuf>,
     pub mock: Option<PathBuf>,
     pub preview: bool,
     pub writes: bool,
@@ -173,6 +178,10 @@ pub enum WindowsMode {
 }
 
 impl Args {
+    pub fn headless(&self) -> bool {
+        self.render.is_some() || self.bench.is_some() || self.drive.is_some()
+    }
+
     pub fn panel_device(&self) -> Option<usize> {
         (self.layout == Some(Layout::Panel)).then_some(self.device_index.unwrap_or(0))
     }
@@ -187,15 +196,31 @@ impl Args {
     /// scripts, explicit layout choices and authorization modes intact.
     pub fn fallback_panel(&self) -> bool {
         !self.panel && self.layout.is_none() && !self.needs_console_artwork()
-            && self.render.is_none() && self.drive.is_none() && self.bench.is_none()
+            && !self.headless()
             && (self.mock.is_none() || !self.writes)
     }
 
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut out = Args::default();
+        let args: Vec<_> = args.into_iter().collect();
+        let local = args.iter().any(|a| a == "--engine-socket");
+        let mut seen = std::collections::HashSet::new();
         let mut it = args.into_iter();
         while let Some(a) = it.next() {
-            let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+            if local {
+                let key = match a.as_str() {
+                    "--1:1" | "--1to1" | "--fit" => "--fit",
+                    "-h" => "--help",
+                    other => other,
+                };
+                if !seen.insert(key.to_owned()) {
+                    return Err(format!("duplicate or conflicting option {a} with --engine-socket"));
+                }
+            }
+            let mut value = |name: &str| {
+                it.next().filter(|v| !local || !v.starts_with("--"))
+                    .ok_or_else(|| format!("{name} needs a value"))
+            };
             match a.as_str() {
                 "--panel" => out.panel = true,
                 "--layout" => {
@@ -234,6 +259,7 @@ impl Args {
                 "--compact" => out.compact = true,
                 "--fit" => out.view = Some(ViewMode::Fit),
                 "--1to1" | "--1:1" => out.view = Some(ViewMode::OneToOne),
+                "--engine-socket" => out.engine_socket = Some(value("--engine-socket")?.into()),
                 "--engine" => out.engine = Some(value("--engine")?.parse()?),
                 "--mock" => out.mock = Some(value("--mock")?.into()),
                 "--preview" => out.preview = true,
@@ -275,6 +301,25 @@ impl Args {
                 other => return Err(format!("unknown argument {other:?}")),
             }
         }
+        if let Some(path) = &out.engine_socket {
+            if !cfg!(all(feature = "local-socket", target_os = "linux")) {
+                return Err("--engine-socket requires the local-socket feature on Linux".into());
+            }
+            if !path.is_absolute() {
+                return Err("--engine-socket needs an absolute socket path".into());
+            }
+            if out.panel || out.desktop_session || out.monitor_socket.is_some()
+                || out.engine.is_some() || out.mock.is_some() || out.preview
+            {
+                return Err("--engine-socket cannot be combined with another source or --panel".into());
+            }
+            if out.device_index.is_some_and(|index| index != 0) {
+                return Err("--engine-socket supports device 0 only".into());
+            }
+            if out.render.is_some() || out.bench.is_some() {
+                return Err("--engine-socket cannot be combined with --render or --bench".into());
+            }
+        }
         if out.engine.is_some() && out.mock.is_some() {
             return Err("--engine and --mock are exclusive".into());
         }
@@ -297,9 +342,9 @@ impl Args {
             return Err("a panel snapshot is read only".into());
         }
         if out.panel_device().is_some() && out.mock.is_none() && out.engine.is_none()
-            && (out.render.is_some() || out.drive.is_some() || out.bench.is_some())
+            && out.engine_socket.is_none() && out.headless()
         {
-            return Err("headless --layout panel requires --mock or --engine".into());
+            return Err("headless --layout panel requires --mock, --engine or --engine-socket".into());
         }
         if out.panel {
             if out.engine.as_ref().is_some_and(|a| a.host != "127.0.0.1" || a.port == 0) {
@@ -416,6 +461,58 @@ mod tests {
                      "--layout panel --layout console", "--layout bogus"] {
             assert!(parse(args).is_err(), "{args}");
         }
+    }
+
+    #[test]
+    fn engine_socket_rejects_mixed_sources_and_ambiguous_options() {
+        for suffix in [
+            "--panel", "--monitor-socket /run/session", "--desktop-session",
+            "--engine studio", "--connect studio", "--mock file", "--snapshot file", "--preview",
+            "--engine-socket /other", "--writes --writes", "--layout panel --device-index 1",
+            "--fit --1:1", "--1to1 --1:1",
+            "--layout panel --device-index 1 --device-index 0", "--drive --writes",
+            "--bench 5", "--render frame.png",
+        ] {
+            let cmd = format!("--engine-socket /run/private/socket {suffix}");
+            assert!(parse(&cmd).is_err(), "{cmd}");
+        }
+        for cmd in [
+            "--engine-socket", "--engine-socket relative", "--engine --engine-socket",
+            "--preview --engine-socket /run/private/socket",
+        ] {
+            assert!(parse(cmd).is_err(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn engine_socket_preserves_layout_and_explicit_authorization() {
+        use crate::source::ModelSource;
+
+        let base = "--engine-socket /run/private/socket";
+        if !cfg!(all(feature = "local-socket", target_os = "linux")) {
+            assert!(parse(base).is_err());
+            let unsupported = ModelSource::Local {
+                path: "/run/private/socket".into(), writes: false, panel: false,
+            };
+            assert!(unsupported.open_or_preview().is_err());
+            return;
+        }
+        for (layout, panel) in [("--layout panel --device-index 0", true), ("--layout console", false)] {
+            for (flags, writes) in [("", false), ("--writes", true), ("--drive test", false), ("--drive test --writes", true)] {
+                let args = parse(&format!("{layout} {flags} {base}")).unwrap();
+                let source = ModelSource::from_args(&args, args.panel_device());
+                assert_eq!(source, ModelSource::Local {
+                    path: "/run/private/socket".into(), writes, panel,
+                });
+                assert_eq!(source.uses_panel(), panel);
+                assert!(!source.persists_settings());
+            }
+        }
+        let args = parse(base).unwrap();
+        assert!(args.fallback_panel());
+        assert!(matches!(ModelSource::from_args(&args, Some(0)), ModelSource::Local {
+            writes: false, panel: true, ..
+        }));
     }
 
     #[test]

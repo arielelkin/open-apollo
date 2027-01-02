@@ -9,6 +9,8 @@ license.workspace = true
 webview = ["plugin-ui/webview"]
 # Optional attachment to an existing local desktop audio owner.
 panel-compat = ["engine-model/panel-compat"]
+# Connect directly to an explicitly named private Linux engine socket.
+local-socket = ["engine-model/local-socket"]
 
 [dependencies]
 engine-model = { version = "0.1.0", path = "../engine-model" }

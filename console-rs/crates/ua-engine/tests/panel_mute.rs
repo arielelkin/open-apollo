@@ -81,8 +81,8 @@ fn tick(peer: &mut Peer, first: u64) {
 fn request(store: &mut Store, peer: &mut Peer) -> (PendingPanelMute, Json) {
     let offer = store.panel_mute_offer().unwrap();
     assert_eq!(offer.property(), MUTE);
-    let pending = store.request_panel_mute(&offer).unwrap();
-    assert!(store.request_panel_mute(&offer).is_err());
+    let pending = store.request_panel_mute(&offer, ua_engine::PanelGesture::begin()).unwrap();
+    assert!(store.request_panel_mute(&offer, ua_engine::PanelGesture::begin()).is_err());
     let frame = command(peer);
     let (until, id) = frame.strip_prefix(&format!("set {MUTE}/value?if_panel={NONCE}&expected=false&until_ns="))
         .unwrap().strip_suffix(" true").unwrap().split_once("&func_id=").unwrap();
@@ -117,6 +117,24 @@ fn shared_meter_activity_does_not_make_another_connection_writable() {
     assert!(other.panel_mute_offer().is_none());
     tick(&mut b, 6);
     drain_until(&mut other, "second progressed", WAIT, |s| s.panel_mute_offer().is_some());
+}
+
+#[test]
+fn pumping_the_same_live_session_cannot_extend_the_click() {
+    if !same_user() { return; }
+    let (mut store, mut peer) = attach(tree(), true);
+    let offer = store.panel_mute_offer().unwrap();
+    let click = ua_engine::PanelGesture::begin();
+    std::thread::sleep(Duration::from_millis(510));
+    tick(&mut peer, 4);
+    drain_until(&mut store, "new pulse", WAIT, |s| s.meters().pulse() == 5);
+    assert_eq!(store.panel_mute_offer().as_ref(), Some(&offer));
+    assert!(store.request_panel_mute(&offer, click).is_err());
+    // Reading the first valid frame also proves that the stale one was
+    // never queued, even with no change in the mute state.
+    let (pending, frame) = request(&mut store, &mut peer);
+    write!(peer.get_mut(), "{frame}\0").unwrap();
+    receipt(pending, PanelMuteReceipt::Confirmed);
 }
 
 #[test]
@@ -221,7 +239,7 @@ fn typed_role_explicit_consent_and_observed_revision_are_required() {
     // on one connection must never be resubmitted through the other one.
     let (mut other, _other_peer) = attach(tree(), true);
     assert!(other.panel_mute_offer().is_some());
-    assert!(other.request_panel_mute(&stale).is_err());
+    assert!(other.request_panel_mute(&stale, ua_engine::PanelGesture::begin()).is_err());
     store.apply([(CONTROLS.into(), format!("{NONCE} mute").into())]);
     assert_eq!(store.panel_mute_offer().as_ref(), Some(&stale));
     let changes = json!({"path":"multi","data":[
@@ -230,9 +248,9 @@ fn typed_role_explicit_consent_and_observed_revision_are_required() {
     ]});
     write!(peer.get_mut(), "{changes}\0").unwrap();
     wait_until("queued changes", WAIT, || store.meters().pulse() == 4);
-    assert!(store.request_panel_mute(&stale).is_err());
+    assert!(store.request_panel_mute(&stale, ua_engine::PanelGesture::begin()).is_err());
     drain_until(&mut store, "resumed", WAIT, |s| s.panel_mute_offer().is_some());
-    assert!(store.request_panel_mute(&stale).is_err());
+    assert!(store.request_panel_mute(&stale, ua_engine::PanelGesture::begin()).is_err());
     store.apply([(CONTROLS.into(), "".into()), (CONTROLS.into(), format!("{NONCE} mute").into())]);
     assert!(store.panel_mute_offer().is_none());
 }

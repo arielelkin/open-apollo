@@ -49,6 +49,31 @@ is off by default. It requires a matching opt-in driver and an already
 running cold duplex session. It has only been exercised in software.
 Keep ordinary observation passive. Do not start a second owner.
 
+For the shared mixer connection, use one observer with
+`--observe-panel CARD --engine-socket PATH`. Give the socket an absolute
+path in a private directory owned by the account running the observer
+(mode 0700). The same account can use any combination of these clients.
+Build Console on Linux with `--features uaconsole/local-socket`. The
+artwork-independent layout requires no extracted files.
+
+```sh
+uaconsole --layout panel --engine-socket "$path" --writes
+uaconsole --layout console --engine-socket "$path" --writes
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --mute --json
+```
+
+Omit `--writes` for a passive GUI or `--mute` for a CLI snapshot. Each
+client observes the same mixer and binds commands to its own connection.
+Only a current offer can mute MON. Nothing on this profile can unmute it.
+A request never moves a control locally. The owner checks the card and
+freshness, then waits for hardware readback before acknowledging the
+change. A receipt and a fresh observation are distinct. If a command is
+unconfirmed, check the panel before further action. The service keeps
+readback available after disabling writes. A local connection failure
+doesn't switch clients to another device or TCP.
+
+### Earlier single-command interface
+
 For a separately authorized check, the ordinary user who has access to
 that card's ALSA control node starts the observer with both
 `--observe-panel CARD` and `--panel-mute-socket PATH`. Use a new absolute

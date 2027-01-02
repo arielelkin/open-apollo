@@ -61,6 +61,15 @@ impl Session {
     }
 }
 
+/// Capture before draining the UI queue. Reconnecting, refreshing the tree
+/// or resuming from suspend must never extend the original gesture.
+#[derive(Debug)]
+pub struct PanelGesture(i64);
+
+impl PanelGesture {
+    pub fn begin() -> Self { Self(boot_ns() + RECEIPT_NS) }
+}
+
 /// A render-time binding to one observed false MON Mute and one offer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelMuteOffer {
@@ -190,8 +199,8 @@ impl Store {
     }
 
     /// Issue once, using the gesture's original BOOTTIME deadline. No optimistic edit.
-    pub fn request_panel_mute(&mut self, offer: &PanelMuteOffer) -> Result<PendingPanelMute> {
-        let until_ns = boot_ns() + RECEIPT_NS;
+    pub fn request_panel_mute(&mut self, offer: &PanelMuteOffer, gesture: PanelGesture) -> Result<PendingPanelMute> {
+        let until_ns = gesture.0;
         if self.panel_mute_offer().as_ref() != Some(offer) {
             return Err(Error::WriteRefused);
         }

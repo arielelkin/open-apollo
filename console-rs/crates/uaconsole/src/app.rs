@@ -440,7 +440,7 @@ impl App {
             &mut self.panel_meters,
             &mut self.panel_keyboard,
         );
-        if self.source.uses_panel() {
+        if self.source.uses_panel() || matches!(self.source, ModelSource::Local { .. }) {
             self.pending_targets.rebuilt(&self.frame.hits, &next.hits);
         }
         self.frame = next;
@@ -584,18 +584,24 @@ impl App {
         }
         g.window.pre_present_notify();
         g.surface.present(frame);
-        self.pending_targets.presented();
+        let mut targets_visible = true;
         // Each separate window: its part of the frame, its rect's origin at the window's corner.
         for w in &mut self.popups.wins {
             let Some(k) = self.frame.layers.iter().position(|l| l.id == w.id) else { continue };
             let Some(part) = self.parts.get(k + 1) else { continue };
-            let Some(pf) = w.surface.acquire(&g.surface) else { continue };
+            let Some(pf) = w.surface.acquire(&g.surface) else {
+                // A separate Monitor Controller can still be showing the
+                // old action even though the main mixer has been presented.
+                targets_visible &= !part.hits.iter().any(|h| crate::panel::PendingTargets::guarded(&h.id));
+                continue;
+            };
             let pv = pf.texture.create_view(&gfx::wgpu::TextureViewDescriptor::default());
             let off = (-w.rect.x * tf.scale, -w.rect.y * tf.scale);
             g.renderer.render_at(&g.surface.device, &g.surface.queue, &part.list, &pv, w.surface.size(), tf.scale, off, LETTERBOX);
             w.window.pre_present_notify();
             g.surface.present(pf);
         }
+        if targets_visible { self.pending_targets.presented(); }
         self.times.rendered(Instant::now(), t.elapsed());
     }
 
@@ -1069,7 +1075,7 @@ impl App {
     /// Persists zoom, view mode, compact, the mixer's view state and the engine when they changed.
     fn save_settings(&mut self) {
         self.save_at = None;
-        if self.source.uses_panel() {
+        if !self.source.persists_settings() {
             return;
         }
         let mut next = self.current_settings();
@@ -1242,7 +1248,8 @@ impl App {
         );
         self.scale_factor = window.scale_factor();
         let size = window.inner_size();
-        if matches!(self.source, ModelSource::Engine { panel_device: Some(_), .. })
+        if matches!(self.source, ModelSource::Engine { panel_device: Some(_), .. }
+            | ModelSource::Local { panel: true, .. })
             && self.view.mode == ViewMode::Fit
             && crate::panel::observer(&*self.model).is_some_and(|m| !m.surface_live())
         {
@@ -1470,7 +1477,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // Changed view state is written once it has been still for SAVE_DELAY.
         let now = Instant::now();
-        if self.source.uses_panel() || self.current_settings().mixer == self.settings.mixer {
+        if !self.source.persists_settings() || self.current_settings().mixer == self.settings.mixer {
             self.save_at = None;
         } else if self.save_at.is_some_and(|t| now >= t) {
             self.save_settings();

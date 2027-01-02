@@ -592,7 +592,7 @@ impl EngineMixer {
     /// With a local read-only connection, a lit mute is status, not an
     /// invitation to unmute. Preserve the label during a turn's short echo.
     pub fn panel_mute_status_only(&self, available: bool) -> bool {
-        if self.output_backend() {
+        if self.local_panel.is_some() || self.output_backend() {
             return !available;
         }
         self.tagged_runtime().is_some() && self.store.property(CONTROLS)

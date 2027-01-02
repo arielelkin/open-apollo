@@ -179,6 +179,7 @@ impl EngineMixer {
     }
 
     pub fn surface_control(&self, kind: PanelControl) -> Option<ControlId> {
+        if self.local_panel.is_some() { return self.local_control(kind); }
         if self.panel_surface.source == Source::Observer { return self.panel_control(kind); }
         let binding = self.stock_binding(kind)?;
         if let Some(turn) = &self.surface_edits.turn && turn.expected == binding.hit {

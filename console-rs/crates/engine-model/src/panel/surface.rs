@@ -40,7 +40,7 @@ impl EngineMixer {
     /// called before the first tree arrives. Never changes the connection,
     /// mixer topology, chosen owner, writer gates or observer restrictions.
     pub fn select_panel_device(&mut self, device: usize) {
-        if self.panel_only || self.panel_locked() { return; }
+        if self.panel_only || (self.panel_locked() && !(device == 0 && self.local_panel.is_some())) { return; }
         if self.panel_device != Some(device) { self.reset_surface_edits(); }
         self.panel_device = Some(device);
         self.refresh_panel_surface();

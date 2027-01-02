@@ -127,8 +127,9 @@ pub fn phantom_at(hits: &[rack::Hit], x: f32, y: f32) -> Option<&rack::ControlId
 pub(super) struct PendingTargets(bool);
 
 impl PendingTargets {
-    fn guarded(id: &rack::ControlId) -> bool {
+    pub(super) fn guarded(id: &rack::ControlId) -> bool {
         inserts::change_key(id).is_some()
+            || id.strip.starts_with("surface/0/peer/")
             || matches!(PanelControl::from_surface_id(id), Some(PanelControl::Phantom(_)))
     }
 
@@ -447,7 +448,8 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         desktop::header(ui, s, control);
         desktop::system_audio(ui, s, width);
     } else if !mixer.panel_only() {
-        let mode = if !mixer.surface_live() { "Snapshot" }
+        let mode = if let Some(status) = mixer.local_panel_status() { status }
+            else if !mixer.surface_live() { "Snapshot" }
             else if !mixer.store().writer().writes_enabled { "Read only" }
             else { "" };
         label(ui, Rect::new(width - 276.0, 22.0, 246.0, 34.0), mode, 13.0, DIM, Align::Right);
@@ -513,6 +515,24 @@ mod tests {
         assert!(!pending.needs_draw() && !pending.blocks(&rec[0].id));
         pending.rebuilt(&rec, &[hit("REC with another chain")]);
         assert!(pending.needs_draw());
+    }
+
+    #[test]
+    fn a_replacement_monitor_hit_needs_its_own_presentation() {
+        let hit = |name: &'static str| rack::Hit {
+            id: ControlId { strip: name.into(), control: Control::MonitorMute },
+            rect: Rect::new(0., 0., 36., 36.), kind: rack::HitKind::Toggle,
+        };
+        let old = [hit("surface/0/peer/first")];
+        let new = [hit("surface/0/peer/second")];
+        let mut pending = PendingTargets::default();
+        pending.rebuilt(&old, &new);
+        assert!(pending.blocks(&new[0].id));
+        assert!(!pending.blocks(&hit("monitor").id));
+        pending.rebuilt(&new, &new);
+        assert!(pending.blocks(&new[0].id));
+        pending.presented();
+        assert!(!pending.blocks(&new[0].id));
     }
 
     #[test]

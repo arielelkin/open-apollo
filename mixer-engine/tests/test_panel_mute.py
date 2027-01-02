@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 import pytest
 
@@ -28,21 +29,25 @@ _REAL_USER = pytest.mark.skipif(sys.platform != "linux" or not os.getuid(),
                                 reason="requires ordinary Linux peer credentials")
 
 
-def advance(observer, text=_BASE):
+def advance(observer, text=_BASE, *, real_time=False):
     n = observer.source.generation + 1
-    panel_readback.time.now = n * 100_000_000
-    observer.source.path.write_text(text.replace("41", str(n)))
+    if real_time:
+        sample_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    else:
+        sample_ns = panel_readback.time.now = n * 100_000_000
+    observer.source.path.write_text(text.replace("generation 41", f"generation {n}")
+                                    .replace("sample_ns 4100000000", f"sample_ns {sample_ns}"))
     assert observer.refresh_panel()
 
 
 @asynccontextmanager
-async def session(observer, write, *, engine=False):
+async def session(observer, write, *, engine=False, real_time=False):
     with tempfile.TemporaryDirectory(dir="/tmp") as name:
         path = Path(name).resolve() / "monitor"
         async with PanelMute(observer, path, write, engine=engine) as ctl:
             await observer._listen_engine()
             try:
-                advance(observer)
+                advance(observer, real_time=real_time)
                 assert ctl.offer
                 yield ctl
             finally:
@@ -66,7 +71,10 @@ async def exchange(ctl, data=None):
 
 @pytest.fixture(autouse=True)
 def boottime(monkeypatch, source):
-    monkeypatch.setattr(panel_mute, "_now", lambda: panel_readback.time.now)
+    def now():
+        return panel_readback.time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+    monkeypatch.setattr(panel_mute, "_now", now)
 
 
 @pytest.mark.parametrize("field, value", [
@@ -284,24 +292,66 @@ def test_unknown_is_terminal_but_observer_keeps_running(observer, problem):
 
 
 @_REAL_USER
-@pytest.mark.parametrize("client", ["cli", "console"])
-def test_client_confirms_real_published_readback(observer, client):
+@pytest.mark.parametrize("client", ["cli", "console", "engine-cli", "engine-panel", "engine-console"])
+def test_client_confirms_real_published_readback(observer, monkeypatch, client):
     if client == "console" and not os.getenv("OA_TEST_PANEL_COMPAT"):
         pytest.skip("set OA_TEST_PANEL_COMPAT to a Console built with panel-compat")
+    engine = client.startswith("engine-")
+    if engine and client != "engine-cli" and not os.getenv("OA_TEST_PANEL_LOCAL"):
+        pytest.skip("set OA_TEST_PANEL_LOCAL to a Console with local engine socket support")
+    repo = Path(__file__).resolve().parents[2]
+    tool = repo / "tools/oa-daemon-client.py"
+    mute = observer.profile.mon + "/Mute/value"
     commands = []
+    requests = []
+    if engine:
+        # A subprocess timestamps its guarded request with the OS clock.
+        monkeypatch.setattr(panel_readback, "time", time)
+        dispatch = observer._dispatch_cmd
+
+        def capture(peer, cmd):
+            if cmd.verb == "set" and cmd.path.removesuffix("/value") == mute.removesuffix("/value"):
+                requests.append(cmd.value)
+            return dispatch(peer, cmd)
+
+        monkeypatch.setattr(observer, "_dispatch_cmd", capture)
 
     def write(generation, expiry):
         commands.append(generation)
         return True
 
     async def run():
-        async with session(observer, write) as ctl:
+        async with session(observer, write, engine=engine, real_time=engine) as ctl:
             gen = observer.source.generation
             port = observer.server.sockets[0].getsockname()[1]
+            env = None
             if client == "cli":
-                tool = Path(__file__).resolve().parents[2] / "tools/oa-daemon-client.py"
                 cmd = [sys.executable, "-B", str(tool), "--host", "127.0.0.1", "--port", str(port),
                        "panel", "--mute-on", str(ctl.path), "--json"]
+            elif client == "engine-cli":
+                cmd = [sys.executable, "-B", str(tool), "--engine-socket", ctl.path,
+                       "panel", "--mute", "--json"]
+            elif engine:
+                layout = client.removeprefix("engine-")
+                script = ctl.path.with_suffix(".drive")
+                # Click the same spot after the revision-bound hit disappears.
+                if layout == "panel":
+                    before, after = "text MON MUTE", "text MON MUTED"
+                    x, y = 750, 321
+                    label = ""
+                else:
+                    before, after = "monitor false true -INF", "monitor true true -INF"
+                    x, y = 1892, 882
+                    label = "text MUTE\n"
+                script.write_text(f"await {before}\nawait text MON mute only\n"
+                                  "await hits panel:Mute 1\nclick panel:Mute\n"
+                                  f"await {after}\nawait hits panel:Mute 0\n"
+                                  f"click @{x},{y}\nwait 100\n{after}\n{label}")
+                assets = repo / "console-rs/tools/drive/fixtures/panel"
+                env = dict(os.environ, XDG_CONFIG_HOME=str(ctl.path.parent / "config"),
+                           CONSOLE_RESOURCES=str(assets))
+                cmd = [os.environ["OA_TEST_PANEL_LOCAL"], "--engine-socket", ctl.path,
+                       "--writes", "--layout", layout, "--drive", script]
             else:
                 # The mute-only owner may show neither a gain nor an unmute hit.
                 script = ctl.path.with_suffix(".drive")
@@ -312,12 +362,19 @@ def test_client_confirms_real_published_readback(observer, client):
                        f"127.0.0.1:{port}", "--monitor-socket", ctl.path, "--drive", script]
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
             result = asyncio.create_task(proc.communicate())
+
             async def drive():
+                muted = False
                 while not result.done():
                     await asyncio.sleep(.02)
-                    advance(observer, _MUTED if commands else _BASE)
+                    if engine:
+                        muted |= ctl.pending is not None
+                        sample = _MUTED.replace("since 40", "since 0") if muted else _BASE
+                    else:
+                        sample = _MUTED if commands else _BASE
+                    advance(observer, sample, real_time=engine)
                 return await result
 
             try:
@@ -329,8 +386,20 @@ def test_client_confirms_real_published_readback(observer, client):
             assert proc.returncode == 0, (out[-400:], err[-400:])
             if client == "cli":
                 assert json.loads(out) == dict(device="0", result="confirmed",
-                                              snapshot={observer.profile.mon + "/Mute/value": True})
-            assert not ctl.offer and commands == [gen]
+                                              snapshot={mute: True})
+            elif client == "engine-cli":
+                assert json.loads(out) == dict(device="0", result="confirmed", snapshot={})
+            elif engine:
+                # The repeated click must land within the original button.
+                hit, = set(line for line in out.decode().splitlines() if line.startswith("hit panel:Mute ["))
+                left, top, width, height = map(int, hit.removeprefix("hit panel:Mute [").rstrip("]").split(","))
+                assert left <= x < left + width and top <= y < top + height, hit
+                if layout == "console":
+                    assert f"resources: {assets}".encode() in err
+            if engine:
+                assert len(requests) == 1 and requests[0] is True
+                assert observer.state.get_value(mute) is True
+            assert not ctl.invalid and not ctl.offer and commands == [gen]
     asyncio.run(run())
 
 

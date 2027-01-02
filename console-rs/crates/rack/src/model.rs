@@ -614,6 +614,9 @@ pub trait MixerModel {
     fn records_pre_effects(&self, s: &StripInfo) -> bool;
     fn meters(&self, s: &StripInfo) -> MeterFrame;
     fn monitor(&self) -> MonitorState;
+    /// Bind an output action to the observed device, or leave it display-only.
+    /// Ordinary engine and preview controls keep their existing IDs.
+    fn output_control(&self, id: ControlId) -> Option<ControlId> { Some(id) }
     fn monitor_meters(&self) -> MeterFrame;
     /// Meter of the send at property node `node` (`…/sends/N`, as the Sends window addresses it).
     fn send_meter(&self, _node: &str) -> MeterFrame {

@@ -36,6 +36,7 @@ mod surfaces;
 mod midi;
 mod correction;
 mod panel;
+mod local_panel;
 pub use panel::{PanelControl, PanelOutput, PanelSurface, SurfaceInsert, SurfacePlugin};
 mod input_fx;
 pub use input_fx::{InputEditor, InputEffect, InputFx, InputFxState, InputPositions, InputSlot};
@@ -92,6 +93,7 @@ pub struct EngineMixer {
     panel_device: Option<usize>,
     surface_edits: panel::SurfaceEdits,
     panel_only: bool,
+    local_panel: Option<local_panel::Controls>,
     monitor_client: Option<panel_monitor::Client>,
     desktop: Option<Desktop>,
     taps: Vec<ControlId>,
@@ -123,7 +125,8 @@ impl EngineMixer {
     pub fn new(mut store: Store) -> EngineMixer {
         // An existing store may already contain an observer. Lock it even
         // before the first pump, including a malformed marker.
-        let panel = if store.tree().panel_restricted(0) {
+        let local_panel = local_panel::Controls::from_store(&store);
+        let panel = if local_panel.is_some() || store.tree().panel_restricted(0) {
             store.set_engine_writes(false);
             PanelMode::Offline
         } else {
@@ -137,6 +140,7 @@ impl EngineMixer {
             live_meters: true,
             panel,
             panel_only: false,
+            local_panel,
             monitor_client: None,
             desktop: None,
             taps: Vec::new(),
@@ -224,6 +228,9 @@ impl EngineMixer {
         store.connect(endpoint, options);
         store.set_writes_enabled(writes);
         let mut mixer = EngineMixer::new(store);
+        if mixer.local_panel.is_some() {
+            return mixer;
+        }
         if local {
             mixer.local_sessions_dir = default_sessions_dir();
         }
@@ -261,7 +268,7 @@ impl EngineMixer {
             } else {
                 PanelMode::Offline
             };
-        } else if self.panel_only {
+        } else if self.panel_only || self.local_panel.is_some() {
             self.panel = PanelMode::Offline;
         } else if previous != PanelMode::Normal {
             self.panel = PanelMode::EngineChanged;
@@ -279,9 +286,10 @@ impl EngineMixer {
             }
             // The Store and the socket have independently configurable gates.
             self.store.set_engine_writes(false);
+            let peer = self.local_panel.as_mut().is_some_and(|p| p.poll(self.store.tree_revision()));
             let desktop = self.desktop.as_mut().is_some_and(Desktop::poll);
             let monitor = self.poll_monitor();
-            return engine || helper || monitor || desktop || cancelled || previous != self.panel;
+            return engine || helper || monitor || desktop || peer || cancelled || previous != self.panel;
         }
         let midi = self.poll_midi();
         let correction = self.poll_correction();
@@ -541,11 +549,12 @@ impl MixerModel for EngineMixer {
             if self.panel_offline() {
                 return "Read-only panel · Offline".into();
             }
+            let mode = self.local_panel_status().unwrap_or("Read-only panel");
             if let Some(path) = self.panel_headphone_level(1) {
                 let label = self.panel_number(path).map_or_else(|| "—".into(), tapers::format_headphone_db);
-                return format!("Read-only panel · HP {label} · Mix unavailable");
+                return format!("{mode} · HP {label} · Mix unavailable");
             }
-            return "Read-only panel · Mix unavailable".into();
+            return format!("{mode} · Mix unavailable");
         }
         // Console's name for the `/Session` value (`- New Session -` when never saved).
         let name = match self.str_at("/Session") {
@@ -909,6 +918,16 @@ impl MixerModel for EngineMixer {
         self.surface_monitor_options()
     }
 
+    fn output_control(&self, id: ControlId) -> Option<ControlId> {
+        if self.local_panel.is_some() {
+            return match id.control {
+                Control::MonitorMute => self.local_control(PanelControl::Mute),
+                _ => None,
+            };
+        }
+        (!self.panel_locked()).then_some(id)
+    }
+
     fn cue_outputs(&self) -> Vec<CueOutput> {
         self.surface_cues()
     }
@@ -1002,6 +1021,10 @@ impl MixerModel for EngineMixer {
     }
 
     fn apply(&mut self, action: &Action) {
+        if self.local_panel.is_some() {
+            self.apply_local(action);
+            return;
+        }
         if action.id().strip.starts_with("surface/") {
             self.apply_surface_control(action);
             return;

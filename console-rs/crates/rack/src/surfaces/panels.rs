@@ -295,7 +295,8 @@ fn monitor_controller(ui: &mut Ui, model: &dyn MixerModel, view: &ViewState, bou
     let lvl = mode.iter().find(|f| f.label == "LEVEL").map(|f| f.value_text()).unwrap_or_else(|| m.readout.clone());
     ui.text(&lvl, Ui::plain_style("Helvetica", 10.0, true, Rgba::WHITE.with_alpha(0.75)), Rect::new(knob.x + 99.0, knob.y + 76.0, 65.0, 12.0), Align::Center);
     ui.toggle("Switch", Some("MONO"), m.mono, true, Rect::new(knob.x + 186.0, knob.y + 32.0, 36.0, 36.0), Some(ControlId { strip: "monitor".into(), control: Control::MonitorMono }), None);
-    ui.toggle("Switch-Red", Some("MUTE"), m.mute, true, Rect::new(knob.x + 223.0, knob.y + 32.0, 36.0, 36.0), Some(ControlId { strip: "monitor".into(), control: Control::MonitorMute }), None);
+    let mute = model.output_control(ControlId { strip: "monitor".into(), control: Control::MonitorMute });
+    ui.toggle("Switch-Red", Some("MUTE"), m.mute, mute.is_some(), Rect::new(knob.x + 223.0, knob.y + 32.0, 36.0, 36.0), mute, None);
     // BASS MANAGEMENT / SPEAKER UTILITIES (`Tab-Section-Left` / `-Right`).
     let tab = view.settings.panel_tab.min(1);
     for (k, label) in ["BASS MANAGEMENT", "SPEAKER UTILITIES"].into_iter().enumerate() {

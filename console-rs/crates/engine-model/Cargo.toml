@@ -10,6 +10,7 @@ repository.workspace = true
 # Transport for the local session owner. Ordinary engines and read-only
 # observers require neither a Unix socket nor a desktop status stream.
 panel-compat = ["dep:rustix"]
+local-socket = ["ua-engine/local-socket"]
 
 [dependencies]
 log = "0.4"
