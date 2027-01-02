@@ -35,6 +35,8 @@ fn preamp(name: &str) -> Control {
 fn strips_match_the_console_layout() {
     let m = offline();
     let preview = PreviewMixer::default();
+    assert!(m.headphone_level().is_none());
+    assert!(preview.headphone_level().is_none());
     let titles = |v: Vec<StripInfo>| {
         v.iter()
             .map(|s| {

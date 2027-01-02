@@ -116,10 +116,11 @@ directory described above. The owner locks the ALSA output control. This
 lock does not reserve the PCM streams.
 
 Use either Console command from the mute section. Both bind physical
-MON, mute, DIM and MONO to measurements from the same owner. The built-in
-panel also has an independent HP1 knob. Artwork positions are for display.
-Both views adjust MON from the exact measured encoder position. A drag
-can preview a target while confirmation is pending. Actual device state
+MON, HP1, mute, DIM and MONO to measurements from the same owner. The
+built-in panel and the Console monitor column each have an independent
+HP1 knob. Both views start MON and HP1 gestures at the exact measured
+encoder step. The knob artwork follows the display taper. A drag can
+preview a target while confirmation is pending. Actual device state
 comes from the readback. The observer remains read-only over TCP.
 
 To request one absolute change to HP1, use

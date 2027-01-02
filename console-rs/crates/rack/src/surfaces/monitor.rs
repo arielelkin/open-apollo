@@ -182,9 +182,21 @@ pub fn draw_monitor_column(ui: &mut Ui, model: &dyn MixerModel, view: &ViewState
     let st = MonitorStack::new(r.h, opts.alt_count, opts.controller, correction && opts.hp_correction.is_some(), correction && opts.speaker_correction.is_some());
     ui.at(r.x, r.y, |ui| {
         ui.fill(Rect::new(0.0, 0.0, STRIP_W, r.h), SECTION_BG);
-        monitor_meters(ui, model.monitor_meters(), st.silk - 4.0);
+        // Take space only from the flexible meters, including their hit.
+        let mut meter_bottom = st.silk - 4.0;
+        let hp = model.headphone_level();
+        if let Some(hp) = &hp {
+            meter_bottom -= 88.0;
+            ui.at(0.0, meter_bottom + 4.0, |ui| {
+                ui.background("Silk-Screen", Rect::new(4.0, 0.0, STRIP_W - 8.0, 84.0));
+                ui.font_text("CR-Label", "HP 1", Rect::new(4.0, 2.0, 88.0, 14.0), Align::Center);
+                ui.bound_knob("Main-Level-Small", hp.level, Rect::new(28.0, 16.0, 40.0, 46.0), hp.binding.as_ref());
+                ui.font_text("Small-Label-Font", &hp.readout, Rect::new(4.0, 62.0, 88.0, 18.0), Align::Center);
+            });
+        }
+        monitor_meters(ui, model.monitor_meters(), meter_bottom, hp.is_some());
         // The meters open the Monitor Meters window (`Rack_MonitorMetersWindow`, capture s44).
-        ui.hit(Rect::new(0.0, 40.0, STRIP_W, (st.silk - 44.0).max(0.0)), mid(Control::ShowPanel(Panel::MeterWindow)), HitKind::Tap);
+        ui.hit(Rect::new(0.0, 40.0, STRIP_W, (meter_bottom - 40.0).max(0.0)), mid(Control::ShowPanel(Panel::MeterWindow)), HitKind::Tap);
         ui.background("Silk-Screen", Rect::new(4.0, st.silk, STRIP_W - 8.0, st.gain - 4.0 - st.silk));
 
         ui.font_text("CR-Label", "SHOW", Rect::new(4.0, st.show_label, 88.0, 16.0), Align::Center);
@@ -241,7 +253,7 @@ fn separator(ui: &mut Ui, label_y: f32) {
 }
 
 /// `Rack_MonitorMeters` stereo layout (0x1809d9980) in a `bottom`-tall box at the column top.
-fn monitor_meters(ui: &mut Ui, meters: MeterFrame, bottom: f32) {
+fn monitor_meters(ui: &mut Ui, meters: MeterFrame, bottom: f32, with_hp: bool) {
     let meter_w = ui.skin("meters", "Monitor-Meter").and_then(|s| s.size()).map(|s| s.0).unwrap_or(17.0);
     let logo_h = ui.skin("backgrounds", "UA-Logo").and_then(|s| s.size()).map(|s| s.1).unwrap_or(38.0);
     let g = MonitorMetersGeometry::new(bottom, meter_w, logo_h);
@@ -273,10 +285,18 @@ fn monitor_meters(ui: &mut Ui, meters: MeterFrame, bottom: f32) {
     let (lx, rx) = (g.left.x, g.right.max_x());
     let (cx, cw) = (g.left.max_x(), g.right.x - g.left.max_x());
     let cmid = cx + (cw / 2.0).round();
+    // The HP row can leave only 24 pt of scale at minimum height.
+    // Keep the endpoints and leave a point between 9 pt number boxes.
+    let sparse = with_hp && rows.windows(2).any(|pair| pair[1] - pair[0] < 10.0);
+    let mut previous = f32::NEG_INFINITY;
     for (i, &y) in rows.iter().enumerate() {
+        if sparse && i + 1 < rows.len() && (y - previous < 10.0 || rows[rows.len() - 1] - y < 10.0) {
+            continue;
+        }
+        previous = y;
         ui.fill(Rect::new(lx - 3.0, y, 3.0, 1.0), tick);
         ui.fill(Rect::new(rx, y, 3.0, 1.0), tick);
-        if i > 0 {
+        if i > 0 && !sparse {
             let ym = ((rows[i - 1] + y) / 2.0 + 0.5).floor();
             ui.fill(Rect::new(lx - 1.0, ym, 1.0, 1.0), tick);
             ui.fill(Rect::new(rx, ym, 1.0, 1.0), tick);
@@ -397,11 +417,30 @@ mod tests {
         );
         let lines = |m: MeterFrame| {
             let mut ui = Ui::new(&a);
-            monitor_meters(&mut ui, m, 521.0);
+            monitor_meters(&mut ui, m, 521.0, false);
             ui.list.items.iter().filter(|d| matches!(d, Draw::Clip(Some(r)) if r.h == 1.0)).count()
         };
         assert_eq!(lines(MeterFrame { left: 0.1, right: 0.1, ..Default::default() }), 0);
         assert_eq!(lines(MeterFrame { left: 0.1, right: 0.1, peak_left: 0.5, peak_right: 0.7, ..Default::default() }), 2);
+    }
+
+    #[test]
+    fn hp_meter_scale_keeps_endpoints_and_separates_labels() {
+        let assets = crate::test_support::assets(r#"{"file_format":"appearance"}"#);
+        for height in [538.0, 600.0, 1050.0] {
+            let r = super::monitor_rect(0.0, height);
+            let stack = MonitorStack::new(r.h, 0, false, false, false);
+            let mut ui = Ui::new(&assets);
+            monitor_meters(&mut ui, MeterFrame::default(), stack.silk - 4.0 - 88.0, true);
+            let labels: Vec<_> = ui.list.items.iter().filter_map(|draw| match draw {
+                Draw::Text { text, rect, .. } => Some((text.parse::<u8>().ok()?, rect)),
+                _ => None,
+            }).collect();
+            assert_eq!(labels.first().unwrap().0, 0);
+            assert_eq!(labels.last().unwrap().0, 60);
+            assert!(labels.windows(2).all(|p| p[0].1.max_y() < p[1].1.y));
+            assert_eq!(labels.len() == crate::scales::METER_MARKS.len(), height == 1050.0);
+        }
     }
 
     #[test]

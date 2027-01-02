@@ -325,7 +325,7 @@ def test_client_confirms_real_published_readback(observer, monkeypatch, client):
                     x, y = 1892, 882
                     label = "text MUTE\n"
                 script.write_text(f"await {before}\nawait text MON mute only\n"
-                                  "await hits panel:Mute 1\nclick panel:Mute\n"
+                                  "await hits panel:Mute 1\nhits panel:Headphones(1) 0\nclick panel:Mute\n"
                                   f"await {after}\nawait hits panel:Mute 0\n"
                                   f"click @{x},{y}\nwait 100\n{after}\n{label}")
                 assets = repo / "console-rs/tools/drive/fixtures/panel"

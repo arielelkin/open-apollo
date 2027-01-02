@@ -25,6 +25,7 @@ def test_direct_monitoring_with_live_fake_observer(observer, tmp_path, console):
     pytest.param(None, id="cli-engine"),
     pytest.param("panel", id="console-engine"),
     pytest.param("artwork", id="artwork-engine"),
+    pytest.param("headphones", id="headphones-both-layouts"),
     pytest.param("override", id="manual-engine"),
     pytest.param("gains", id="gains-both-layouts"),
     pytest.param("relays", id="relays-both-layouts"),
@@ -76,7 +77,7 @@ def round_trip(observer, tmp_path, console, *, direct=False):
             return dispatch(client, cmd)
 
         observer._dispatch_cmd = record
-    if console == "artwork":
+    if console in ("artwork", "headphones"):
         values.update(monitor_level_raw=32, monitor_level_tapered=monitor_hw_to_tapered(32))
     if console == "override":
         values.update(monitor_level_raw=4, monitor_level_tapered=monitor_hw_to_tapered(4))
@@ -122,6 +123,10 @@ def round_trip(observer, tmp_path, console, *, direct=False):
             # ALSA return already implies the device has seen the target.
             sampled.clear()
             await sampled.wait()
+            if console == "headphones" and operation == 5 and target == 42:
+                # Leave the grant withdrawn long enough for the other
+                # window to observe the pending edit before readback.
+                await asyncio.sleep(.3)
             if operation in (3, 4):
                 mask = ROUTES.index(values["direct_monitor"])
                 bit = 1 << (operation - 3)
@@ -211,6 +216,9 @@ def round_trip(observer, tmp_path, console, *, direct=False):
                         "device": "0", "result": "confirmed", "snapshot": {prop + "/value": value},
                     }
                 if not console:
+                    return
+                if console == "headphones":
+                    await exercise_headphones(run_client, binary, path, env)
                     return
                 layout = "console" if console == "artwork" else "panel"
                 if console == "link":
@@ -435,6 +443,9 @@ await text MON MUTE
         assert values["direct_monitor"] == "off"
     elif console == "defaults":
         assert not changes
+    elif console == "headphones":
+        assert changes == [(5, 47), (5, 48), (5, 47), (5, 46), (5, 42)]
+        assert values["monitor_level_raw"] == 32
     elif console == "artwork":
         assert changes == [(5, 47), (1, 30), (7, 0), (2, 1)]
     elif console == "gains":
@@ -467,6 +478,56 @@ await text MON MUTE
         assert changes == [change for _, _, _, _, change in actions]
     assert all(generation > 0 and deadline > 0 for _, _, generation, deadline in writes)
     assert not path.exists()
+
+
+async def exercise_headphones(run_client, binary, path, env):
+    async def drive(layout, sequence, *flags):
+        script = path.with_name(f"hp-{layout}.drive")
+        script.write_text(sequence)
+        await run_client(binary, "--engine-socket", path, "--layout", layout,
+                         *flags, "--drive", script, env=env)
+
+    await drive("console", """await monitor false true -80.0 dB
+await text -72.5 dB
+hits panel:Headphones(1) 0
+""")
+    # At 1920x1050 the HP knob centre is (1872, 689). Keep the drag
+    # held across the panel's wheel edit. Further motion must be ignored.
+    await asyncio.gather(
+        drive("console", """await hits panel:Headphones(1) 1
+text HP 1 -72.5 dB
+press panel:Headphones(1)
+move @1872,687
+controls pending
+hits panel:Headphones(1) 1
+move @1872,689
+release
+controls pending
+hits panel:Headphones(1) 0
+await controls ready
+text HP 1 -72.5 dB
+press panel:Headphones(1)
+move @1872,691
+controls pending
+hits panel:Headphones(1) 1
+await hits panel:Headphones(1) 0
+text HP 1 -73.0 dB
+await text HP 1 -75.0 dB
+await controls ready
+move @1872,711
+release
+await controls ready
+text HP 1 -75.0 dB
+monitor false true -80.0 dB
+""", "--writes"),
+        drive("panel", """await text -73.0 dB
+await hits panel:Headphones(1) 1
+wheel panel:Headphones(1) -1
+await controls ready
+await text -75.0 dB
+monitor false true -80.0 dB
+""", "--writes"),
+    )
 
 
 async def exercise_direct(run_client, binary, path, env):

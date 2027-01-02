@@ -607,6 +607,14 @@ pub enum KnobBinding {
     Encoder { id: ControlId, position: f64, steps: u16 },
 }
 
+/// A separately offered HP 1 level. Keep the measured readout in place
+/// while the owner temporarily withdraws hits during an edit.
+pub struct HeadphoneLevel {
+    pub level: f64,
+    pub readout: String,
+    pub binding: Option<KnobBinding>,
+}
+
 pub trait MixerModel {
     fn session_name(&self) -> String;
     /// The open session and the SESSION menu's lists. Default: the name (and `*`) from
@@ -677,6 +685,7 @@ pub trait MixerModel {
     /// Ordinary engine and preview controls keep their existing IDs.
     fn switch_binding(&self, id: ControlId) -> SwitchBinding { id.into() }
     fn knob_binding(&self, id: ControlId) -> Option<KnobBinding> { Some(KnobBinding::Continuous(id)) }
+    fn headphone_level(&self) -> Option<HeadphoneLevel> { None }
     fn monitor_meters(&self) -> MeterFrame;
     /// Meter of the send at property node `node` (`…/sends/N`, as the Sends window addresses it).
     fn send_meter(&self, _node: &str) -> MeterFrame {

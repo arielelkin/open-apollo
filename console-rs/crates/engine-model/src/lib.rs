@@ -976,6 +976,21 @@ impl MixerModel for EngineMixer {
         self.surface_input_mix(input.index)
     }
 
+    fn headphone_level(&self) -> Option<rack::model::HeadphoneLevel> {
+        let peer = self.local_panel.as_ref()?;
+        let kind = PanelControl::Headphones(1);
+        let db = self.panel_number(self.panel_headphone_level(1)?)?;
+        let binding = self.bound_encoder(kind);
+        if binding.is_none() && !peer.output_profile(&self.store) {
+            return None;
+        }
+        Some(rack::model::HeadphoneLevel {
+            level: kind.ring_position(db),
+            readout: tapers::format_headphone_db(db),
+            binding,
+        })
+    }
+
     fn knob_binding(&self, id: ControlId) -> Option<rack::model::KnobBinding> {
         if self.local_panel.is_some() {
             let kind = match &id.control {

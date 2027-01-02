@@ -106,6 +106,20 @@ impl Controls {
         self.turn.as_ref().filter(|t| t.kind == kind && !t.released).map(|t| t.sent)
     }
 
+    /// The owner empties the grant for every viewer while it checks a
+    /// write. Only use the persistent output profile for layout, never hits.
+    pub(super) fn output_profile(&self, _store: &Store) -> bool {
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        return _store.connection().is_some_and(|c| c.options().allow_panel_outputs)
+            && _store.property("/devices/0/PanelControls").is_some_and(|p| {
+                p.extra.get("panel_backend").and_then(|v| v.as_str()) == Some("engine-v1")
+                    && p.extra.get("panel_control").and_then(|v| v.as_bool()) == Some(true)
+                    && !p.extra.contains_key("panel_mute_only")
+            });
+        #[cfg(not(all(feature = "local-socket", target_os = "linux")))]
+        false
+    }
+
     pub(super) fn was_enabled(&self, _kind: PanelControl) -> bool {
         #[cfg(all(feature = "local-socket", target_os = "linux"))]
         return self.pending.as_ref().is_some_and(|p| role(_kind).is_some_and(|r| p.request.offer().included(r)));
