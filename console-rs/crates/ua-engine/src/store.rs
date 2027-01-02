@@ -29,7 +29,7 @@ use crate::writer::{LocalModel, Writer};
 
 mod insert_changes;
 #[cfg(all(feature = "local-socket", target_os = "linux"))]
-pub(crate) mod panel_mute;
+pub(crate) mod panel;
 mod plugin_edits;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -315,7 +315,7 @@ pub struct Store {
     handle: Option<EngineHandle>,
     generation: u64,
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
-    panel_session: panel_mute::Session,
+    panel_session: panel::Session,
     plugin_edits: HashMap<String, plugin_edits::Edit>,
     insert_changes: HashMap<String, insert_changes::Change>,
     insert_errors: HashMap<String, String>,
@@ -406,7 +406,7 @@ impl Store {
             handle: None,
             generation: 0,
             #[cfg(all(feature = "local-socket", target_os = "linux"))]
-            panel_session: panel_mute::Session::default(),
+            panel_session: panel::Session::default(),
             plugin_edits: HashMap::new(),
             insert_changes: HashMap::new(),
             insert_errors: HashMap::new(),
@@ -778,7 +778,7 @@ impl Store {
                 let now = Instant::now();
                 for (p, v) in values {
                     #[cfg(all(feature = "local-socket", target_os = "linux"))]
-                    if panel_mute::binding_path(&p) {
+                    if panel::binding_path(&p) {
                         self.panel_session.updates += 1;
                     }
                     self.apply_push(&p, v, now);
@@ -857,10 +857,16 @@ impl Store {
     }
 
     fn poll_rereads(&mut self) {
+        let private = self.local_transport();
         let mut done = Vec::new();
         self.value_inflight.retain(|(prop, rev, reply)| match reply.try_take() {
             None => true,
             Some(Ok(msg)) => {
+                // A matching request number alone cannot bind a physical
+                // control to a measured value from a different output.
+                if private && msg.path != path::value_path(prop) {
+                    return false;
+                }
                 done.push((prop.clone(), *rev, msg.value().unwrap_or(Value::Null)));
                 false
             }
@@ -874,6 +880,12 @@ impl Store {
             // request is newer than the reply.
             if v != Value::Null && self.path_revision(&prop) == rev {
                 self.model.holds.remove(&prop);
+                // A private readback is an observation too. Retire a replaced
+                // grant and account for physical movement before publishing it.
+                #[cfg(all(feature = "local-socket", target_os = "linux"))]
+                if self.local_transport() {
+                    self.panel_session.observe(&prop, self.model.tree.value(&prop), &v);
+                }
                 self.model.set_value(&prop, v);
             }
         }
@@ -901,9 +913,7 @@ impl Store {
 
     fn apply_push(&mut self, path: &str, value: Value, now: Instant) {
         #[cfg(all(feature = "local-socket", target_os = "linux"))]
-        if path::property_path(path) == "/devices/0/PanelControls" && self.model.tree.value(path) != Some(&value) {
-            self.panel_session.retire(self.model.tree.value(path));
-        }
+        self.panel_session.observe(path::property_path(path), self.model.tree.value(path), &value);
         let pp = path::property_path(path);
         if let Some(h) = self.model.holds.get_mut(pp)
             && h.until > now
@@ -963,7 +973,10 @@ impl Store {
         self.info = info;
         let m = &mut self.model;
         #[cfg(all(feature = "local-socket", target_os = "linux"))]
-        self.panel_session.retire(m.tree.value("/devices/0/PanelControls"));
+        {
+            self.panel_session.retire(m.tree.value("/devices/0/PanelControls"));
+            self.panel_session.index_actions(&tree);
+        }
         m.tree = tree;
         m.revision += 1;
         m.log.clear();
@@ -1130,9 +1143,10 @@ impl Store {
         });
         for (node, sent, result) in done {
             let checking = self.checking_insert(&node, sent);
+            let exact = checking || self.local_transport();
             let applied = match result {
-                Ok(msg) if !checking || msg.path == node => {
-                    if let Some(data) = msg.data && (!checking || data.is_object()) {
+                Ok(msg) if !exact || msg.path == node => {
+                    if let Some(data) = msg.data && (!exact || data.is_object()) {
                         if !self.apply_subtree(&node, sent, &data) {
                             // A newer push already scheduled a fresh GET.
                             // Keep the command pending through that read.
@@ -1275,6 +1289,13 @@ impl Store {
         }
         changed.extend(before.keys().filter(|p| !self.model.tree.has_property(p)).cloned());
         for p in changed {
+            // Compare only after restoring newer pushes. A subtree refresh
+            // can also withdraw a grant by removing the property entirely.
+            #[cfg(all(feature = "local-socket", target_os = "linux"))]
+            if self.local_transport() && panel::binding_path(&p) {
+                let old = before.get(&p).and_then(|prop| prop.value.as_ref());
+                self.panel_session.observe(&p, old, self.model.tree.value(&p).unwrap_or(&Value::Null));
+            }
             self.model.record(&p);
         }
         // A GET is coherent. Publish handles last, just like live pushes.
@@ -1290,6 +1311,8 @@ impl Store {
                 self.model.record(&p);
             }
         }
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        self.panel_session.index_actions(&self.model.tree);
         self.node_revision += 1;
         self.recompute_topology();
         true

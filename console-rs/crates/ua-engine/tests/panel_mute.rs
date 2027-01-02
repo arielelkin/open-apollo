@@ -7,7 +7,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
-use ua_engine::{Command, Endpoint, Json, Options, PanelMuteReceipt, PendingPanelMute, Status, Store, Tree, Value};
+use ua_engine::{
+    Command, Endpoint, Json, Options, PanelGesture, PanelReceipt, PanelRole, PanelValue, PendingPanel, Status, Store,
+    Tree, Value,
+};
 
 const WAIT: Duration = Duration::from_secs(4);
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
@@ -27,7 +30,8 @@ fn tree() -> Json {
             "panel_readback":true,"value":-24.0}),
         json!({"path":MUTE,"type":"bool","readonly":true,"panel_readback":true,
             "panel_action":"mute-on","value":false}),
-    ]).node_json("/")
+    ])
+    .node_json("/")
 }
 
 fn command(peer: &mut Peer) -> String {
@@ -44,16 +48,28 @@ fn attach(tree: Json, enabled: bool) -> (Store, Peer) {
     (store, peer)
 }
 
-fn begin(mut store: Store, tree: Json, enabled: bool) -> (Store, Peer) {
+fn begin(store: Store, tree: Json, enabled: bool) -> (Store, Peer) {
+    connect(store, tree, enabled, false)
+}
+
+fn connect(mut store: Store, tree: Json, enabled: bool, outputs: bool) -> (Store, Peer) {
     let dir = std::env::temp_dir().join(format!("ua-{}", ua_engine::random_network_id()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let path = dir.join("engine.sock");
     let listener = UnixListener::bind(&path).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    store.connect(Endpoint::new("127.0.0.1", 0), Options {
-        local_socket: Some(path.clone()), allow_panel_mute: enabled, allow_writes: true,
-        send_identity: false, reconnect: false, ..Options::default()
-    });
+    store.connect(
+        Endpoint::new("127.0.0.1", 0),
+        Options {
+            local_socket: Some(path.clone()),
+            allow_panel_mute: enabled,
+            allow_panel_outputs: outputs,
+            allow_writes: true,
+            send_identity: false,
+            reconnect: false,
+            ..Options::default()
+        },
+    );
     drain_until(&mut store, "connection", WAIT, |s| s.status() == &Status::Loading);
     let (stream, _) = listener.accept().unwrap();
     std::fs::remove_file(path).unwrap();
@@ -64,7 +80,7 @@ fn begin(mut store: Store, tree: Json, enabled: bool) -> (Store, Peer) {
     let root = json!({"path":"/","parameters":{"func_id":1},"data":tree});
     write!(peer.get_mut(), "{root}\0").unwrap();
     drain_until(&mut store, "tree", WAIT, |s| s.status() == &Status::Live);
-    assert!(store.panel_mute_offer().is_none());
+    assert!(store.panel_offer(PanelRole::Mute).is_none());
     assert_eq!(command(&mut peer), "subscribe mode=multi");
     let batch = command(&mut peer);
     assert!(batch.starts_with("subscribe ") && batch.contains(CONTROLS) && batch.contains(MUTE));
@@ -78,22 +94,34 @@ fn tick(peer: &mut Peer, first: u64) {
     }
 }
 
-fn request(store: &mut Store, peer: &mut Peer) -> (PendingPanelMute, Json) {
-    let offer = store.panel_mute_offer().unwrap();
+fn request(store: &mut Store, peer: &mut Peer) -> (PendingPanel, Json) {
+    let offer = store.panel_offer(PanelRole::Mute).unwrap();
     assert_eq!(offer.property(), MUTE);
-    let pending = store.request_panel_mute(&offer, ua_engine::PanelGesture::begin()).unwrap();
-    assert!(store.request_panel_mute(&offer, ua_engine::PanelGesture::begin()).is_err());
+    assert!(offer.mute_only());
+    assert_eq!(offer.current(), PanelValue::Bool(false));
+    assert!(store.panel_offer(PanelRole::Level).is_none());
+    assert!(store.request_panel(&offer, PanelValue::Bool(false), PanelGesture::begin()).is_err());
+    let pending = store.request_panel(&offer, PanelValue::Bool(true), PanelGesture::begin()).unwrap();
+    assert!(store.request_panel(&offer, PanelValue::Bool(true), PanelGesture::begin()).is_err());
     let frame = command(peer);
-    let (until, id) = frame.strip_prefix(&format!("set {MUTE}/value?if_panel={NONCE}&expected=false&until_ns="))
-        .unwrap().strip_suffix(" true").unwrap().split_once("&func_id=").unwrap();
+    let (until, id) = frame
+        .strip_prefix(&format!("set {MUTE}/value?if_panel={NONCE}&expected=false&until_ns="))
+        .unwrap()
+        .strip_suffix(" true")
+        .unwrap()
+        .split_once("&func_id=")
+        .unwrap();
     let id = id.parse::<u64>().unwrap();
     assert!(id > 1);
     assert!(until.parse::<i64>().unwrap() > 0);
-    (pending, json!({"path":format!("{MUTE}/value"),"parameters":{
-        "if_panel":NONCE,"expected":"false","until_ns":until,"func_id":id},"data":true}))
+    (
+        pending,
+        json!({"path":format!("{MUTE}/value"),"parameters":{
+        "if_panel":NONCE,"expected":"false","until_ns":until,"func_id":id},"data":true}),
+    )
 }
 
-fn receipt(pending: PendingPanelMute, expected: PanelMuteReceipt) {
+fn receipt(pending: PendingPanel, expected: PanelReceipt) {
     wait_until("receipt", WAIT, || {
         let Some(result) = pending.try_take() else { return false };
         assert_eq!(result, expected);
@@ -108,38 +136,44 @@ fn same_user() -> bool {
 
 #[test]
 fn shared_meter_activity_does_not_make_another_connection_writable() {
-    if !same_user() { return; }
+    if !same_user() {
+        return;
+    }
     let (mut first, mut a) = attach(tree(), true);
     let (mut other, mut b) = begin(Store::with_meters(first.meters().clone()), tree(), true);
     tick(&mut a, 4);
     drain_until(&mut first, "first progressed", WAIT, |s| s.meters().pulse() == 5);
     assert_eq!(other.meters().pulse(), 5);
-    assert!(other.panel_mute_offer().is_none());
+    assert!(other.panel_offer(PanelRole::Mute).is_none());
     tick(&mut b, 6);
-    drain_until(&mut other, "second progressed", WAIT, |s| s.panel_mute_offer().is_some());
+    drain_until(&mut other, "second progressed", WAIT, |s| s.panel_offer(PanelRole::Mute).is_some());
 }
 
 #[test]
 fn pumping_the_same_live_session_cannot_extend_the_click() {
-    if !same_user() { return; }
+    if !same_user() {
+        return;
+    }
     let (mut store, mut peer) = attach(tree(), true);
-    let offer = store.panel_mute_offer().unwrap();
-    let click = ua_engine::PanelGesture::begin();
+    let offer = store.panel_offer(PanelRole::Mute).unwrap();
+    let click = PanelGesture::begin();
     std::thread::sleep(Duration::from_millis(510));
     tick(&mut peer, 4);
     drain_until(&mut store, "new pulse", WAIT, |s| s.meters().pulse() == 5);
-    assert_eq!(store.panel_mute_offer().as_ref(), Some(&offer));
-    assert!(store.request_panel_mute(&offer, click).is_err());
+    assert_eq!(store.panel_offer(PanelRole::Mute).as_ref(), Some(&offer));
+    assert!(store.request_panel(&offer, PanelValue::Bool(true), click).is_err());
     // Reading the first valid frame also proves that the stale one was
     // never queued, even with no change in the mute state.
     let (pending, frame) = request(&mut store, &mut peer);
     write!(peer.get_mut(), "{frame}\0").unwrap();
-    receipt(pending, PanelMuteReceipt::Confirmed);
+    receipt(pending, PanelReceipt::Confirmed);
 }
 
 #[test]
 fn one_session_no_raw_writes_or_optimism_and_late_receipts_are_inert() {
-    if !same_user() { return; }
+    if !same_user() {
+        return;
+    }
     let (mut store, mut peer) = attach(tree(), true);
     store.set_engine_writes(true);
     assert!(!store.writer().writes_enabled);
@@ -154,7 +188,7 @@ fn one_session_no_raw_writes_or_optimism_and_late_receipts_are_inert() {
     let wire = ack.to_string();
     peer.get_mut().write_all(&wire.as_bytes()[..7]).unwrap();
     write!(peer.get_mut(), "{}\0", &wire[7..]).unwrap();
-    receipt(pending, PanelMuteReceipt::Confirmed);
+    receipt(pending, PanelReceipt::Confirmed);
     let read = store.connection().unwrap().request(MUTE, false);
     // A refused local request can also consume a function ID.
     let read_id = ack["parameters"]["func_id"].as_u64().unwrap() + 1;
@@ -173,25 +207,49 @@ fn one_session_no_raw_writes_or_optimism_and_late_receipts_are_inert() {
 
 #[test]
 fn exact_receipts_and_failed_transport() {
-    if !same_user() { return; }
-    use PanelMuteReceipt::*;
-    for (case, expected) in [("declined", Declined), ("unknown", Unknown), ("wrong path", Unknown),
-        ("extra", Unknown), ("id", Unknown), ("nonce", Unknown), ("null", Unknown), ("lost", Unknown),
-        ("duplicate", Unknown), ("duplicate id", Unknown)]
-    {
+    if !same_user() {
+        return;
+    }
+    use PanelReceipt::*;
+    for (case, expected) in [
+        ("declined", Declined),
+        ("unknown", Unknown),
+        ("wrong path", Unknown),
+        ("extra", Unknown),
+        ("id", Unknown),
+        ("nonce", Unknown),
+        ("null", Unknown),
+        ("lost", Unknown),
+        ("duplicate", Unknown),
+        ("duplicate id", Unknown),
+        ("successor", Unknown),
+        ("changed", Unknown),
+    ] {
         let (mut store, mut peer) = attach(tree(), true);
         let (pending, mut reply) = request(&mut store, &mut peer);
         match case {
             "declined" | "unknown" | "nonce" => {
                 reply.as_object_mut().unwrap().remove("data");
-                reply["error"] = json!(if case == "unknown" { "openapollo.panel_unknown" } else { "openapollo.panel_declined" });
-                if case == "nonce" { reply["parameters"]["if_panel"] = json!("wrong"); }
+                reply["error"] =
+                    json!(if case == "unknown" { "openapollo.panel_unknown" } else { "openapollo.panel_declined" });
+                if case == "nonce" {
+                    reply["parameters"]["if_panel"] = json!("wrong");
+                }
             }
             "wrong path" => reply["path"] = json!(MUTE),
+            "successor" => reply["parameters"]["next_panel"] = json!(NEXT),
+            "changed" => {
+                reply.as_object_mut().unwrap().remove("data");
+                reply["error"] = json!("openapollo.panel_changed");
+            }
             "extra" => reply["parameters"]["other"] = json!("extra"),
             "id" => reply["parameters"]["func_id"] = json!("2"),
             "null" => reply["data"] = Json::Null,
-            "lost" => { drop(peer); receipt(pending, expected); continue; }
+            "lost" => {
+                drop(peer);
+                receipt(pending, expected);
+                continue;
+            }
             "duplicate" | "duplicate id" => {
                 let wire = if case == "duplicate" {
                     reply.to_string().replace("\"data\":", "\"data\":false,\"data\":")
@@ -215,12 +273,14 @@ fn exact_receipts_and_failed_transport() {
 
 #[test]
 fn typed_role_explicit_consent_and_observed_revision_are_required() {
-    if !same_user() { return; }
-    assert!(attach(tree(), false).0.panel_mute_offer().is_none());
+    if !same_user() {
+        return;
+    }
+    assert!(attach(tree(), false).0.panel_offer(PanelRole::Mute).is_none());
     let mut ambiguous = tree();
     ambiguous["children"]["devices"]["children"]["0"]["children"]["outputs"]["children"]["9"] =
         json!({"properties":{"IOType":{"type":"string","readonly":true,"value":"Monitor"}}});
-    assert!(attach(ambiguous, true).0.panel_mute_offer().is_none());
+    assert!(attach(ambiguous, true).0.panel_offer(PanelRole::Mute).is_none());
     for (path, value) in [
         ("/properties/PanelControls/panel_mute_only", json!(1)),
         ("/properties/PanelControls/value", json!(format!("{NONCE} mute "))),
@@ -231,26 +291,393 @@ fn typed_role_explicit_consent_and_observed_revision_are_required() {
     ] {
         let mut bad = tree();
         *bad.pointer_mut(&format!("/children/devices/children/0{path}")).unwrap() = value;
-        assert!(attach(bad, true).0.panel_mute_offer().is_none(), "{path}");
+        assert!(attach(bad, true).0.panel_offer(PanelRole::Mute).is_none(), "{path}");
     }
     let (mut store, mut peer) = attach(tree(), true);
-    let stale = store.panel_mute_offer().unwrap();
+    let stale = store.panel_offer(PanelRole::Mute).unwrap();
     // Two clients can see precisely the same offer. An interaction that began
     // on one connection must never be resubmitted through the other one.
     let (mut other, _other_peer) = attach(tree(), true);
-    assert!(other.panel_mute_offer().is_some());
-    assert!(other.request_panel_mute(&stale, ua_engine::PanelGesture::begin()).is_err());
+    assert!(other.panel_offer(PanelRole::Mute).is_some());
+    assert!(other.request_panel(&stale, PanelValue::Bool(true), PanelGesture::begin()).is_err());
     store.apply([(CONTROLS.into(), format!("{NONCE} mute").into())]);
-    assert_eq!(store.panel_mute_offer().as_ref(), Some(&stale));
+    assert_eq!(store.panel_offer(PanelRole::Mute).as_ref(), Some(&stale));
     let changes = json!({"path":"multi","data":[
         {"path":format!("{MUTE}/value"),"data":true},{"path":format!("{MUTE}/value"),"data":false},
         {"path":"/MeterPulse/value","data":4}
     ]});
     write!(peer.get_mut(), "{changes}\0").unwrap();
     wait_until("queued changes", WAIT, || store.meters().pulse() == 4);
-    assert!(store.request_panel_mute(&stale, ua_engine::PanelGesture::begin()).is_err());
-    drain_until(&mut store, "resumed", WAIT, |s| s.panel_mute_offer().is_some());
-    assert!(store.request_panel_mute(&stale, ua_engine::PanelGesture::begin()).is_err());
+    assert!(store.request_panel(&stale, PanelValue::Bool(true), PanelGesture::begin()).is_err());
+    drain_until(&mut store, "resumed", WAIT, |s| s.panel_offer(PanelRole::Mute).is_some());
+    assert!(store.request_panel(&stale, PanelValue::Bool(true), PanelGesture::begin()).is_err());
     store.apply([(CONTROLS.into(), "".into()), (CONTROLS.into(), format!("{NONCE} mute").into())]);
-    assert!(store.panel_mute_offer().is_none());
+    assert!(store.panel_offer(PanelRole::Mute).is_none());
+}
+
+const NEXT: &str = "11111111111111111111111111111111";
+const PROFILE: &str = "outputs level mute hp dim mono";
+const LEVEL: &str = "/devices/0/outputs/17/CRMonitorLevel";
+const HP: &str = "/devices/0/outputs/9/CRMonitorLevel";
+const DIM: &str = "/devices/0/outputs/17/DimOn";
+const MONO: &str = "/devices/0/outputs/17/MixToMono";
+
+fn outputs() -> Json {
+    let mut root = tree();
+    let device = &mut root["children"]["devices"]["children"]["0"];
+    let controls = &mut device["properties"]["PanelControls"];
+    controls.as_object_mut().unwrap().remove("panel_mute_only");
+    controls["value"] = json!(format!("{NONCE} {PROFILE}"));
+    let rows = &mut device["children"]["outputs"]["children"];
+    rows["9"] = json!({"properties":{
+        "IOType":{"type":"string","readonly":true,"value":"Headphone"},
+        "CRMonitorLevel":{"type":"float","readonly":true,"panel_readback":true,"panel_action":"hp","value":-20.5}
+    }});
+    let mon = &mut rows["17"]["properties"];
+    mon["Mute"]["panel_action"] = json!("mute");
+    mon["Mute"]["value"] = json!(true);
+    mon["CRMonitorLevel"]["panel_action"] = json!("level");
+    mon["DimOn"] = json!({"type":"bool","readonly":true,"panel_readback":true,"panel_action":"dim","value":false});
+    mon["MixToMono"] = json!({"type":"bool","readonly":true,"panel_readback":true,"panel_action":"mono","value":true});
+    root
+}
+
+fn full(tree: Json) -> (Store, Peer) {
+    let (mut store, mut peer) = connect(Store::new(), tree, false, true);
+    tick(&mut peer, 2);
+    drain_until(&mut store, "private pulse", WAIT, |s| s.panel_pulse() == Some(3));
+    (store, peer)
+}
+
+#[test]
+fn complete_profile_and_separate_consent_are_required() {
+    if !same_user() {
+        return;
+    }
+    assert!(attach(outputs(), true).0.panel_offer(PanelRole::Level).is_none());
+    assert!(full(tree()).0.panel_offer(PanelRole::Mute).is_none());
+    let prefix = "/children/devices/children/0";
+    for (path, value) in [
+        ("/properties/PanelControls/panel_mute_only", json!(false)),
+        ("/properties/PanelControls/value", json!(format!("{NONCE} outputs level mute dim hp mono"))),
+        ("/properties/PanelControls/value", json!(format!("{} {PROFILE}", NONCE.to_uppercase()))),
+        ("/properties/PanelControls/panel_backend", json!("other")),
+        ("/children/outputs/children/9/properties/IOType/value", json!("Monitor")),
+        ("/children/outputs/children/9/properties/CRMonitorLevel/value", json!(0.5)),
+        ("/children/outputs/children/9/properties/CRMonitorLevel/value", json!(-96.5)),
+        ("/children/outputs/children/9/properties/CRMonitorLevel/value", json!(-12.25)),
+        ("/children/outputs/children/9/properties/CRMonitorLevel/type", json!("int")),
+        ("/children/outputs/children/9/properties/CRMonitorLevel/panel_action", json!("level")),
+        ("/children/outputs/children/17/properties/MixToMono/panel_readback", json!(false)),
+        ("/children/outputs/children/17/properties/DimOn/value", json!(0)),
+        ("/children/outputs/children/17/properties/Mute/panel_action", json!("mute-on")),
+        ("/children/outputs/children/17/properties/CRMonitorLevel/readonly", json!(false)),
+        ("/properties/DeviceOnline/value", json!(false)),
+    ] {
+        let mut bad = outputs();
+        let (base, field) = path.rsplit_once('/').unwrap();
+        bad.pointer_mut(&format!("{prefix}{base}")).unwrap()[field] = value;
+        assert!(full(bad).0.panel_offer(PanelRole::Level).is_none(), "{path}");
+    }
+    for prop in [
+        json!({"IOType":{"type":"string","readonly":true,"value":"Headphone"}}),
+        json!({"CRMonitorLevelTapered":{"type":"float","panel_action":"level","value":0.5}}),
+    ] {
+        let mut bad = outputs();
+        bad.pointer_mut(&format!("{prefix}/children/outputs/children")).unwrap()["6"] = json!({"properties":prop});
+        assert!(full(bad).0.panel_offer(PanelRole::Mute).is_none());
+    }
+}
+
+#[test]
+fn all_roles_have_canonical_absolute_sets_and_require_observed_successors() {
+    if !same_user() {
+        return;
+    }
+    use PanelRole::*;
+    use PanelValue::*;
+    for (role, property, before, expected, target, raw, data) in [
+        (Level, LEVEL, Db(-24.0), "-24.0", Db(-23.5), "-23.5", json!(-23.5)),
+        (Mute, MUTE, Bool(true), "true", Bool(false), "false", json!(false)),
+        (Hp, HP, Db(-20.5), "-20.5", Db(0.0), "0.0", json!(0.0)),
+        (Dim, DIM, Bool(false), "false", Bool(true), "true", json!(true)),
+        (Mono, MONO, Bool(true), "true", Bool(false), "false", json!(false)),
+        (Level, LEVEL, Db(-24.0), "-24.0", Db(-96.0), "-96.0", json!(-96.0)),
+    ] {
+        let (mut store, mut peer) = full(outputs());
+        let offer = store.panel_offer(role).unwrap();
+        assert_eq!(offer.current(), before);
+        assert_eq!(offer.property(), property);
+        assert_eq!(offer.role(), role);
+        assert!(!offer.mute_only());
+        let wrong_type = if matches!(before, Bool(_)) { Db(-20.0) } else { Bool(true) };
+        for bad in [before, wrong_type, Db(f64::NAN), Db(f64::INFINITY), Db(-0.0), Db(0.5), Db(-96.5), Db(-13.1)] {
+            assert!(store.request_panel(&offer, bad, PanelGesture::begin()).is_err());
+        }
+        let gesture = PanelGesture::begin();
+        let until = gesture.until_ns();
+        let pending = store.request_panel(&offer, target, gesture).unwrap();
+        assert!(store.panel_offer(Dim).is_none());
+        assert_eq!(
+            command(&mut peer),
+            format!("set {property}/value?if_panel={NONCE}&expected={expected}&until_ns={until}&func_id=2 {raw}")
+        );
+        let ack = json!({"path":format!("{property}/value"),"parameters":{
+            "if_panel":NONCE,"expected":expected,"until_ns":until.to_string(),"func_id":2,"next_panel":NEXT},"data":data});
+        write!(peer.get_mut(), "{ack}\0").unwrap();
+        receipt(pending, PanelReceipt::Applied(NEXT.into()));
+        store.drain();
+        assert!(store.panel_offer(role).is_none());
+        assert_ne!(store.value(property), Some(&Value::from_json(&data)));
+        let changes = json!({"path":"multi","data":[
+            {"path":format!("{CONTROLS}/value"),"data":""},
+            {"path":format!("{property}/value"),"data":data},
+            {"path":format!("{CONTROLS}/value"),"data":format!("{NEXT} {PROFILE}")}
+        ]});
+        write!(peer.get_mut(), "{changes}\0").unwrap();
+        drain_until(&mut store, "successor", WAIT, |s| s.panel_offer(role).is_some());
+        let next = store.panel_offer(role).unwrap();
+        assert!(next.continues(&offer, target, NEXT));
+        assert!(!next.continues(&offer, target, NONCE));
+        assert_eq!(store.panel_pulse(), Some(3));
+        tick(&mut peer, 4);
+        drain_until(&mut store, "later pulse", WAIT, |s| s.panel_pulse() == Some(5));
+        assert_eq!(store.panel_offer(role), Some(next));
+    }
+}
+
+#[test]
+fn malformed_and_superseded_output_receipts_are_distinct() {
+    if !same_user() {
+        return;
+    }
+    use PanelReceipt::*;
+    for (case, expected) in [
+        ("missing", Unknown),
+        ("wrong role", Unknown),
+        ("wrong type", Unknown),
+        ("wrong value", Unknown),
+        ("wrong baseline", Unknown),
+        ("negative zero", Unknown),
+        ("reused", Unknown),
+        ("uppercase", Unknown),
+        ("duplicate", Unknown),
+        ("exponent", Unknown),
+        ("changed", Changed),
+        ("declined", Declined),
+        ("unknown", Unknown),
+        ("changed with successor", Unknown),
+        ("changed with data", Unknown),
+    ] {
+        let (mut store, mut peer) = full(outputs());
+        let offer = store.panel_offer(PanelRole::Level).unwrap();
+        let gesture = PanelGesture::begin();
+        let until = gesture.until_ns();
+        let pending = store.request_panel(&offer, PanelValue::Db(0.0), gesture).unwrap();
+        assert!(command(&mut peer).ends_with("&func_id=2 0.0"));
+        let mut reply = json!({"path":format!("{LEVEL}/value"),"parameters":{
+            "if_panel":NONCE,"expected":"-24.0","until_ns":until.to_string(),"func_id":2,"next_panel":NEXT},"data":0.0});
+        match case {
+            "missing" => {
+                reply["parameters"].as_object_mut().unwrap().remove("next_panel");
+            }
+            "wrong role" => reply["path"] = json!(format!("{HP}/value")),
+            "wrong type" => reply["data"] = json!(false),
+            "wrong value" => reply["data"] = json!(-0.5),
+            "wrong baseline" => reply["parameters"]["expected"] = json!("-24"),
+            "negative zero" => reply["data"] = json!(-0.0),
+            "reused" => reply["parameters"]["next_panel"] = json!(NONCE),
+            "uppercase" => reply["parameters"]["next_panel"] = json!(NONCE.to_uppercase()),
+            "duplicate" | "exponent" => {
+                let wire = if case == "duplicate" {
+                    reply.to_string().replace("\"next_panel\":", "\"next_panel\":null,\"next_panel\":")
+                } else {
+                    reply.to_string().replace("\"data\":0.0", "\"data\":0e0")
+                };
+                write!(peer.get_mut(), "{wire}\0").unwrap();
+                drop(peer);
+                receipt(pending, expected);
+                continue;
+            }
+            _ => {
+                if case != "changed with data" {
+                    reply.as_object_mut().unwrap().remove("data");
+                }
+                if case != "changed with successor" {
+                    reply["parameters"].as_object_mut().unwrap().remove("next_panel");
+                }
+                reply["error"] = json!(format!("openapollo.panel_{}", case.split_whitespace().next().unwrap()));
+            }
+        }
+        write!(peer.get_mut(), "{reply}\0").unwrap();
+        drop(peer);
+        receipt(pending, expected);
+        store.drain();
+        assert_eq!(store.value(LEVEL), Some(&Value::Number(-24.0)));
+    }
+}
+
+#[test]
+fn queued_movement_fences_submission_and_coalesced_reversals_break_continuation() {
+    if !same_user() {
+        return;
+    }
+    let (mut store, mut peer) = full(outputs());
+    let offer = store.panel_offer(PanelRole::Level).unwrap();
+    let changes = json!({"path":"multi","data":[
+        {"path":format!("{DIM}/value"),"data":true},
+        {"path":format!("{DIM}/value"),"data":false},
+        {"path":"/MeterPulse/value","data":4}
+    ]});
+    write!(peer.get_mut(), "{changes}\0").unwrap();
+    wait_until("pending changes", WAIT, || store.meters().pulse() == 4);
+    let target = PanelValue::Db(-21.0);
+    assert!(store.request_panel(&offer, target, PanelGesture::begin()).is_err());
+    drain_until(&mut store, "new observation", WAIT, |s| s.panel_offer(PanelRole::Level).is_some());
+    assert!(store.request_panel(&offer, target, PanelGesture::begin()).is_err());
+    for movement in [true, false] {
+        let (mut store, _peer) = full(outputs());
+        let offer = store.panel_offer(PanelRole::Level).unwrap();
+        if movement {
+            store.apply([(HP.into(), (-20.0).into()), (HP.into(), (-20.5).into())]);
+        } else {
+            store.apply([(CONTROLS.into(), format!("{} {PROFILE}", "c".repeat(32)).into())]);
+        }
+        store.apply([(LEVEL.into(), (-21.0).into()), (CONTROLS.into(), format!("{NEXT} {PROFILE}").into())]);
+        let next = store.panel_offer(PanelRole::Level).unwrap();
+        assert!(next.same_session(&offer));
+        assert!(!next.continues(&offer, target, NEXT));
+    }
+}
+
+#[test]
+fn signed_zero_measurements_share_one_positive_wire_baseline() {
+    if !same_user() {
+        return;
+    }
+    for (role, row, property, first, second) in [
+        (PanelRole::Level, "17", LEVEL, json!(-0.0), json!(0.0)),
+        (PanelRole::Hp, "9", HP, json!(0.0), json!(-0.0)),
+        (PanelRole::Hp, "9", HP, json!(0), json!(-0.0)),
+    ] {
+        let mut root = outputs();
+        let rows = &mut root["children"]["devices"]["children"]["0"]["children"]["outputs"]["children"];
+        rows[row]["properties"]["CRMonitorLevel"]["value"] = first;
+        let (mut store, mut peer) = full(root);
+        let offer = store.panel_offer(role).unwrap();
+        let PanelValue::Db(db) = offer.current() else { panic!() };
+        assert_eq!(db.to_bits(), 0.0_f64.to_bits());
+        let push = json!({"path":format!("{property}/value"),"data":second});
+        write!(peer.get_mut(), "{push}\0").unwrap();
+        tick(&mut peer, 4);
+        drain_until(&mut store, "zero push", WAIT, |s| s.panel_pulse() == Some(5));
+        assert_eq!(store.panel_offer(role).as_ref(), Some(&offer));
+        assert!(store.panel_offer(PanelRole::Mute).is_some());
+        let _pending = store.request_panel(&offer, PanelValue::Db(-0.5), PanelGesture::begin()).unwrap();
+        assert!(command(&mut peer).starts_with(&format!("set {property}/value?if_panel={NONCE}&expected=0.0&")));
+    }
+}
+
+#[test]
+fn a_reread_of_another_output_breaks_continuation() {
+    if !same_user() {
+        return;
+    }
+    let (mut store, mut peer) = full(outputs());
+    let offer = store.panel_offer(PanelRole::Level).unwrap();
+    let target = PanelValue::Db(-21.0);
+    let pending = store.request_panel(&offer, target, PanelGesture::begin()).unwrap();
+    assert!(!pending.interrupted(&store));
+    assert!(command(&mut peer).ends_with("&func_id=2 -21.0"));
+    let measured = json!({"path":format!("{LEVEL}/value"),"data":-21.0});
+    write!(peer.get_mut(), "{measured}\0").unwrap();
+    drain_until(&mut store, "measured level", WAIT, |s| s.value(LEVEL) == Some(&Value::Number(-21.0)));
+
+    assert!(!pending.interrupted(&store));
+    assert!(store.reread(DIM));
+    assert_eq!(command(&mut peer), format!("get {DIM}/value?func_id=3"));
+    let reply = json!({"path":format!("{DIM}/value"),"parameters":{"func_id":3},"data":true});
+    write!(peer.get_mut(), "{reply}\0").unwrap();
+    drain_until(&mut store, "reread dim", WAIT, |s| s.value(DIM) == Some(&Value::Bool(true)));
+    assert!(pending.interrupted(&store));
+    let grant = json!({"path":format!("{CONTROLS}/value"),"data":format!("{NEXT} {PROFILE}")});
+    write!(peer.get_mut(), "{grant}\0").unwrap();
+    drain_until(&mut store, "new grant", WAIT, |s| s.panel_offer(PanelRole::Level).is_some());
+    let next = store.panel_offer(PanelRole::Level).unwrap();
+    assert!(next.same_session(&offer));
+    assert!(!next.continues(&offer, target, NEXT));
+}
+
+#[test]
+fn grants_replaced_by_reread_or_recursive_refresh_cannot_return_by_push() {
+    if !same_user() {
+        return;
+    }
+    for recursive in [false, true] {
+        let (mut store, mut peer) = full(outputs());
+        assert_eq!(store.panel_offer(PanelRole::Mute).unwrap().nonce(), NONCE);
+        let new_grant = format!("{NEXT} {PROFILE}");
+        let reply = if recursive {
+            assert!(store.refresh("/devices/0"));
+            store.drain();
+            assert_eq!(command(&mut peer), "get /devices/0?func_id=2&recursive=1");
+            let mut device = store.tree().node_json("/devices/0");
+            device["properties"]["PanelControls"]["value"] = json!(new_grant);
+            json!({"path":"/devices/0","parameters":{"func_id":2},"data":device})
+        } else {
+            assert!(store.reread(CONTROLS));
+            assert_eq!(command(&mut peer), format!("get {CONTROLS}/value?func_id=2"));
+            json!({"path":format!("{CONTROLS}/value"),"parameters":{"func_id":2},"data":new_grant})
+        };
+        write!(peer.get_mut(), "{reply}\0").unwrap();
+        drain_until(&mut store, "grant replaced", WAIT, |s| {
+            s.panel_offer(PanelRole::Mute).is_some_and(|offer| offer.nonce() == NEXT)
+        });
+
+        let old_grant = format!("{NONCE} {PROFILE}");
+        let replay = json!({"path":format!("{CONTROLS}/value"),"data":old_grant});
+        write!(peer.get_mut(), "{replay}\0").unwrap();
+        tick(&mut peer, 4);
+        drain_until(&mut store, "replayed grant", WAIT, |s| s.panel_pulse() == Some(5));
+        assert_eq!(store.value(CONTROLS), Some(&Value::String(old_grant)));
+        assert!(store.panel_offer(PanelRole::Mute).is_none());
+    }
+}
+
+#[test]
+fn a_misaddressed_headphone_reply_cannot_replace_the_monitor_baseline() {
+    if !same_user() {
+        return;
+    }
+    let (mut store, mut peer) = full(outputs());
+    assert!(store.reread(LEVEL));
+    assert!(store.reread(DIM));
+    assert_eq!(command(&mut peer), format!("get {LEVEL}/value?func_id=2"));
+    assert_eq!(command(&mut peer), format!("get {DIM}/value?func_id=3"));
+    let wrong = json!({"path":format!("{HP}/value"),"parameters":{"func_id":2},"data":-20.5});
+    let correct = json!({"path":format!("{DIM}/value"),"parameters":{"func_id":3},"data":true});
+    write!(peer.get_mut(), "{wrong}\0{correct}\0").unwrap();
+    drain_until(&mut store, "reread dim", WAIT, |s| s.value(DIM) == Some(&Value::Bool(true)));
+    assert_eq!(store.value(LEVEL), Some(&Value::Number(-24.0)));
+}
+
+#[test]
+fn refresh_of_a_different_device_cannot_install_a_new_panel_grant() {
+    if !same_user() {
+        return;
+    }
+    let (mut store, mut peer) = full(outputs());
+    assert!(store.refresh("/devices/0"));
+    store.drain();
+    assert_eq!(command(&mut peer), "get /devices/0?func_id=2&recursive=1");
+    assert!(store.reread(DIM));
+    assert_eq!(command(&mut peer), format!("get {DIM}/value?func_id=3"));
+    let mut device = store.tree().node_json("/devices/0");
+    device["properties"]["PanelControls"]["value"] = json!(format!("{NEXT} {PROFILE}"));
+    let other = json!({"path":"/devices/1","parameters":{"func_id":2},"data":device});
+    let correct = json!({"path":format!("{DIM}/value"),"parameters":{"func_id":3},"data":true});
+    write!(peer.get_mut(), "{other}\0{correct}\0").unwrap();
+    drain_until(&mut store, "readback after refresh", WAIT, |s| s.value(DIM) == Some(&Value::Bool(true)));
+    store.drain();
+    assert_eq!(store.value(CONTROLS), Some(&Value::String(format!("{NONCE} {PROFILE}"))));
 }

@@ -252,18 +252,33 @@ impl EngineMixer {
         self.monitor_client.is_some() && self.runtime_property().is_some()
     }
 
+    pub fn panel_preview(&self, kind: PanelControl) -> Option<f64> {
+        if let Some(peer) = &self.local_panel { return peer.preview(kind); }
+        self.desktop_preview(kind)
+    }
+
+    pub fn panel_turning(&self, kind: PanelControl) -> bool {
+        if let Some(peer) = &self.local_panel { return peer.turning(kind); }
+        self.desktop_turning(kind)
+    }
+
     pub fn panel_change_pending(&self) -> bool {
+        if let Some(peer) = &self.local_panel { return peer.pending(); }
         self.monitor_client.as_ref().is_some_and(|c| c.pending.is_some()
             || c.turn.as_ref().is_some_and(|t| t.released))
     }
 
     pub fn panel_controls_ready(&self) -> bool {
+        if let Some(peer) = &self.local_panel {
+            return !peer.pending() && self.local_control(PanelControl::Mute).is_some();
+        }
         self.panel_live() && !self.panel_change_pending() && self.has_runtime_control()
     }
 
     /// Keep a normal control's colour while the owner withdraws the whole
     /// panel for a single edit. Only panel_control() returns an actionable id.
     pub fn panel_was_enabled(&self, kind: PanelControl) -> bool {
+        if let Some(peer) = &self.local_panel { return peer.was_enabled(kind); }
         self.monitor_client.as_ref().and_then(|c| c.recent.as_ref())
             .is_some_and(|(start, controls)| start.elapsed() < PREVIEW_WINDOW && controls.contains(&kind))
     }

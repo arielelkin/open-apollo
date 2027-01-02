@@ -843,7 +843,7 @@ impl EngineMixer {
         })
     }
 
-    pub fn panel_turning(&self, kind: PanelControl) -> bool {
+    pub(super) fn desktop_turning(&self, kind: PanelControl) -> bool {
         if let Some(turn) = self.turn_for(kind) {
             return !turn.released && turn.goal != turn.origin;
         }
@@ -854,7 +854,7 @@ impl EngineMixer {
 
     /// Paint a gesture through release until hardware moves. The preview
     /// never becomes the source for hit testing, new commands or receipts.
-    pub fn panel_preview(&self, kind: PanelControl) -> Option<f64> {
+    pub(super) fn desktop_preview(&self, kind: PanelControl) -> Option<f64> {
         let client = self.monitor_client.as_ref()?;
         let value = if let Some(turn) = self.turn_for(kind) {
             turn.goal

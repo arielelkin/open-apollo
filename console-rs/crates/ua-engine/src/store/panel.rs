@@ -1,0 +1,506 @@
+//! Guarded output edits on the authenticated engine stream. A receipt belongs
+//! to a gesture. The displayed value belongs exclusively to the observer.
+use super::{ConnectionState, Json, PendingReply, Result, Status, Store, Value};
+use crate::{Error, Message};
+use std::collections::HashSet;
+
+const MARKER: &str = "/devices/0/PanelReadOnly";
+const ONLINE: &str = "/devices/0/DeviceOnline";
+const CONTROLS: &str = "/devices/0/PanelControls";
+const OUTPUTS: &str = "/devices/0/outputs";
+const RECEIPT_NS: i64 = 2_000_000_000;
+
+pub(crate) fn boot_ns() -> i64 {
+    use rustix::time::{ClockId, clock_gettime};
+    let now = clock_gettime(ClockId::Boottime);
+    now.tv_sec * 1_000_000_000 + i64::from(now.tv_nsec)
+}
+
+pub(crate) fn fresh_dispatch(until_ns: i64) -> bool {
+    (0..500_000_000).contains(&(boot_ns() - (until_ns - RECEIPT_NS)))
+}
+
+/// Capture once at gesture delivery, before any work to resolve the target.
+/// Consuming this value at submission preserves the original BOOTTIME deadline.
+#[derive(Debug)]
+pub struct PanelGesture(i64);
+
+impl PanelGesture {
+    pub fn begin() -> Self {
+        Self(boot_ns() + RECEIPT_NS)
+    }
+
+    pub fn until_ns(&self) -> i64 {
+        self.0
+    }
+
+    pub fn expired(&self) -> bool {
+        boot_ns() >= self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PanelRole {
+    Level,
+    Mute,
+    Hp,
+    Dim,
+    Mono,
+}
+
+impl PanelRole {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Level => "level",
+            Self::Mute => "mute",
+            Self::Hp => "hp",
+            Self::Dim => "dim",
+            Self::Mono => "mono",
+        }
+    }
+
+    fn level(self) -> bool {
+        matches!(self, Self::Level | Self::Hp)
+    }
+}
+
+/// Absolute values on the peer stream. Levels are in dB, in 0.5 dB steps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PanelValue {
+    Bool(bool),
+    Db(f64),
+}
+
+impl PanelValue {
+    fn valid(self, role: PanelRole) -> bool {
+        match self {
+            Self::Bool(_) => !role.level(),
+            Self::Db(db) => {
+                role.level()
+                    && (-96.0..=0.0).contains(&db)
+                    && (db * 2.0).fract() == 0.0
+                    && !(db == 0.0 && db.is_sign_negative())
+            }
+        }
+    }
+
+    pub(crate) fn wire(self) -> String {
+        match self {
+            Self::Bool(v) => v.to_string(),
+            Self::Db(db) => format!("{db:.1}"),
+        }
+    }
+
+    // Passive measurements can spell zero either way. The tree treats
+    // both zeros as equal, so normalize here even after an unchanged push.
+    fn observed(value: &Value, role: PanelRole) -> Option<Self> {
+        if role.level() && matches!(value, Value::Number(db) if *db == 0.0) {
+            return Some(Self::Db(0.0));
+        }
+        Self::exact(value, role)
+    }
+
+    fn exact(value: &Value, role: PanelRole) -> Option<Self> {
+        let v = match value {
+            Value::Bool(v) => Self::Bool(*v),
+            Value::Number(db) => Self::Db(*db),
+            _ => return None,
+        };
+        v.valid(role).then_some(v)
+    }
+}
+
+// Count these on both sides of the network -> Store queue. A withdrawal
+// already read by the connection must fence a click even before the next drain.
+pub(crate) fn binding_path(path: &str) -> bool {
+    matches!(path, MARKER | ONLINE | CONTROLS)
+        || (path.starts_with(OUTPUTS)
+            && matches!(crate::path::split(path).1, "IOType" | "Mute" | "CRMonitorLevel" | "DimOn" | "MixToMono"))
+}
+
+fn nonce(token: &str) -> Option<u128> {
+    if token.len() != 32 || !token.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    u128::from_str_radix(token, 16).ok()
+}
+
+fn grant(value: &Value) -> Option<(&str, u128, bool)> {
+    let (token, profile) = value.as_str()?.split_once(' ')?;
+    let mute_only = match profile {
+        "mute" => true,
+        "outputs level mute hp dim mono" => false,
+        _ => return None,
+    };
+    Some((token, nonce(token)?, mute_only))
+}
+
+#[derive(Default)]
+pub(super) struct Session {
+    serial: u64,
+    pub(super) updates: u64,
+    actions: usize,
+    movement: u64,
+    grants: u64,
+    // Keep retired tokens across reconnects. Eviction would make an old
+    // grant reusable, so retain the compact 16-byte identity, not its text.
+    retired: HashSet<u128>,
+}
+
+impl Session {
+    pub(super) fn new_connection(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // A live grant can be visible on multiple connections, each of
+        // which can start at generation 1 with identical tree revisions.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.updates = 0;
+    }
+
+    // Metadata only changes on a tree install or subtree refresh. Count
+    // action tags here instead of walking the entire tree for every widget.
+    pub(super) fn index_actions(&mut self, tree: &crate::Tree) {
+        self.actions = if tree.is_panel(0) {
+            tree.properties().filter(|(_, p)| p.extra.contains_key("panel_action")).count()
+        } else {
+            0
+        };
+    }
+
+    pub(super) fn retire(&mut self, value: Option<&Value>) {
+        if let Some((_, id, _)) = value.and_then(grant) {
+            self.retired.insert(id);
+        }
+    }
+
+    // Count changes even when multiple pushes in one drain return to the
+    // original value. An empty grant during a command is a normal withdrawal.
+    pub(super) fn observe(&mut self, path: &str, old: Option<&Value>, value: &Value) {
+        if old == Some(value) {
+            return;
+        }
+        if path == CONTROLS {
+            self.retire(old);
+            if value.as_str() != Some("") {
+                self.grants += 1;
+            }
+        } else if binding_path(path) {
+            self.movement += 1;
+        }
+    }
+}
+
+/// A render-time binding to one marked property, baseline and single-use grant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelOffer {
+    serial: u64,
+    property: String,
+    nonce: String,
+    generation: u64,
+    tree_revision: u64,
+    topology_revision: u64,
+    node_revision: u64,
+    revision: u64,
+    movement: u64,
+    grants: u64,
+    role: PanelRole,
+    current: PanelValue,
+    mute_only: bool,
+}
+
+// The private constructor only accepts finite, validated levels.
+impl Eq for PanelOffer {}
+
+impl PanelOffer {
+    pub fn connection_id(&self) -> u64 {
+        self.serial
+    }
+    pub fn property(&self) -> &str {
+        &self.property
+    }
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn tree_revision(&self) -> u64 {
+        self.tree_revision
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn role(&self) -> PanelRole {
+        self.role
+    }
+    pub fn current(&self) -> PanelValue {
+        self.current
+    }
+    pub fn mute_only(&self) -> bool {
+        self.mute_only
+    }
+
+    pub fn same_session(&self, before: &Self) -> bool {
+        self.serial == before.serial
+            && self.generation == before.generation
+            && self.tree_revision == before.tree_revision
+            && self.topology_revision == before.topology_revision
+            && self.node_revision == before.node_revision
+            && self.mute_only == before.mute_only
+    }
+
+    /// Check the observed successor against an applied receipt. The caller
+    /// must still await a later advancing peer pulse within the same deadline.
+    pub fn continues(&self, before: &Self, target: PanelValue, successor: &str) -> bool {
+        self.same_session(before)
+            && !self.mute_only
+            && self.role == before.role
+            && self.property == before.property
+            && self.current == target
+            && self.current != before.current
+            && self.nonce == successor
+            && self.nonce != before.nonce
+            && self.movement == before.movement + 1
+            && self.grants == before.grants + 1
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PanelReceipt {
+    /// Affirmative mute only, without a successor.
+    Confirmed,
+    /// Verified output edit with the owner's proposed successor nonce.
+    Applied(String),
+    /// Verified, then superseded by physical movement.
+    Changed,
+    /// Rejected before dispatch, or declined by the owner without publication.
+    Declined,
+    Unknown,
+}
+
+/// The owner polls this alongside normal Store updates. Never retry an
+/// ambiguous request, including a timeout, disconnect or malformed receipt.
+#[derive(Debug)]
+pub struct PendingPanel {
+    reply: PendingReply,
+    offer: PanelOffer,
+    target: PanelValue,
+    gesture: PanelGesture,
+}
+
+impl PendingPanel {
+    pub fn offer(&self) -> &PanelOffer {
+        &self.offer
+    }
+
+    pub fn target(&self) -> PanelValue {
+        self.target
+    }
+
+    pub fn expired(&self) -> bool {
+        self.gesture.expired()
+    }
+
+    /// The edit may finish after a physical override. Stop previewing or
+    /// queueing a gesture immediately, but still collect its actual receipt.
+    pub fn interrupted(&self, store: &Store) -> bool {
+        let session = &store.panel_session;
+        let before = &self.offer;
+        if session.serial != before.serial
+            || store.tree_revision != before.tree_revision
+            || store.node_revision != before.node_revision
+            || store.topology_revision != before.topology_revision
+            || session.grants > before.grants + 1
+        {
+            return true;
+        }
+        let measured = store.value(&before.property).and_then(|v| PanelValue::observed(v, before.role));
+        match session.movement.checked_sub(before.movement) {
+            Some(0) => measured != Some(before.current),
+            Some(1) => measured != Some(self.target),
+            _ => true,
+        }
+    }
+
+    pub fn try_take(&self) -> Option<PanelReceipt> {
+        let reply = self.reply.try_take();
+        if self.expired() {
+            return Some(PanelReceipt::Unknown);
+        }
+        Some(match reply? {
+            Ok(msg) => self.receipt(msg),
+            Err(Error::WriteRefused) => PanelReceipt::Declined,
+            Err(_) => PanelReceipt::Unknown,
+        })
+    }
+
+    fn receipt(&self, msg: Message) -> PanelReceipt {
+        use PanelReceipt::*;
+        // The connection correlated func_id. Require its exact integer wire
+        // type too, since ordinary GET replies also accept strings and floats.
+        let Some(p) = msg.parameters else { return Unknown };
+        if msg.path != format!("{}/value", self.offer.property)
+            || p.get("func_id").and_then(Json::as_u64).unwrap_or(0) == 0
+            || p.get("if_panel").and_then(Json::as_str) != Some(self.offer.nonce())
+            || p.get("expected").and_then(Json::as_str) != Some(self.offer.current.wire().as_str())
+            || p.get("until_ns").and_then(Json::as_str) != Some(self.gesture.0.to_string().as_str())
+        {
+            return Unknown;
+        }
+        match (msg.error.as_deref(), msg.data) {
+            (None, Some(data)) if PanelValue::exact(&Value::from_json(&data), self.offer.role) == Some(self.target) => {
+                if self.offer.mute_only && p.len() == 4 {
+                    return Confirmed;
+                }
+                if !self.offer.mute_only
+                    && p.len() == 5
+                    && let Some(next) = p.get("next_panel").and_then(Json::as_str)
+                    && next != self.offer.nonce()
+                    && nonce(next).is_some()
+                {
+                    return Applied(next.to_owned());
+                }
+                Unknown
+            }
+            (Some("openapollo.panel_declined"), None) if p.len() == 4 => Declined,
+            (Some("openapollo.panel_changed"), None) if !self.offer.mute_only && p.len() == 4 => Changed,
+            _ => Unknown,
+        }
+    }
+}
+
+impl Store {
+    /// Last advancing pulse on this verified connection. The display's meter
+    /// store may be shared with another connection and cannot serve this role.
+    pub fn panel_pulse(&self) -> Option<i64> {
+        let handle = self.connection()?;
+        if self.status != Status::Live
+            || handle.status() != ConnectionState::Ready
+            || handle.generation() != self.generation
+        {
+            return None;
+        }
+        handle.panel_pulse(self.panel_session.updates)
+    }
+
+    /// Resolve a complete marked profile against the observed physical roles.
+    /// No role, baseline or target is inferred from a model name or index.
+    pub fn panel_offer(&self, role: PanelRole) -> Option<PanelOffer> {
+        use PanelRole::*;
+        self.panel_pulse()?;
+        let tree = self.tree();
+        if tree.children("/devices") != ["0"] {
+            return None;
+        }
+        let typed =
+            |path: &str, ty: &str| self.property(path).filter(|p| p.meta.readonly && p.meta.ty.as_deref() == Some(ty));
+        let controls = typed(CONTROLS, "string")?;
+        let (token, id, mute_only) = grant(controls.value.as_ref()?)?;
+        if self.panel_session.retired.contains(&id)
+            || !self.connection()?.allows_panel(mute_only)
+            || typed(MARKER, "bool")?.value != Some(Value::Bool(true))
+            || typed(ONLINE, "bool")?.value != Some(Value::Bool(true))
+            || controls.extra.get("panel_backend")?.as_str()? != "engine-v1"
+            || !controls.extra.get("panel_control")?.as_bool()?
+            || controls.extra.get("panel_mute_only") != mute_only.then_some(&Json::Bool(true))
+            || (mute_only && role != Mute)
+        {
+            return None;
+        }
+        let topology = self.topology_for_device(0)?;
+        let mon = topology.monitor.as_ref()?;
+        if mon.base != format!("{OUTPUTS}/{}", mon.index) {
+            return None;
+        }
+        let mut fields = vec![(Mute, mon.mute())];
+        let mut hp_base = None;
+        if !mute_only {
+            let [hp] = topology.headphones.as_slice() else { return None };
+            if hp.base != format!("{OUTPUTS}/{}", hp.index) {
+                return None;
+            }
+            hp_base = Some(&hp.base);
+            fields.extend([
+                (Level, mon.level_db()),
+                (Hp, format!("{}/CRMonitorLevel", hp.base)),
+                (Dim, mon.dim()),
+                (Mono, mon.mono()),
+            ]);
+        }
+        let mut revision = [CONTROLS, MARKER, ONLINE].map(|p| self.path_revision(p)).into_iter().max()?;
+        for key in tree.children(OUTPUTS) {
+            let base = format!("{OUTPUTS}/{key}");
+            let path = format!("{base}/IOType");
+            let io = self.value(&path).and_then(Value::as_str);
+            if (io == Some("Monitor")) != (base == mon.base)
+                || (!mute_only && (io == Some("Headphone")) != (Some(&base) == hp_base))
+            {
+                return None;
+            }
+            if base == mon.base || Some(&base) == hp_base {
+                typed(&path, "string")?;
+            }
+            revision = revision.max(self.path_revision(&path));
+        }
+        // Every allowed action must appear exactly once, at its own role.
+        if self.panel_session.actions != fields.len() {
+            return None;
+        }
+        let mut selected = None;
+        for (field, path) in fields {
+            let prop = typed(&path, if field.level() { "float" } else { "bool" })?;
+            let action = if mute_only { "mute-on" } else { field.key() };
+            if !tree.panel_reports(&path) || prop.extra.get("panel_action")?.as_str()? != action {
+                return None;
+            }
+            let current = PanelValue::observed(prop.value.as_ref()?, field)?;
+            if mute_only && current != PanelValue::Bool(false) {
+                return None;
+            }
+            revision = revision.max(self.path_revision(&path));
+            if role == field {
+                selected = Some((path, current));
+            }
+        }
+        let (property, current) = selected?;
+        Some(PanelOffer {
+            serial: self.panel_session.serial,
+            movement: self.panel_session.movement,
+            grants: self.panel_session.grants,
+            revision,
+            property,
+            nonce: token.to_owned(),
+            generation: self.generation,
+            tree_revision: self.tree_revision,
+            topology_revision: self.topology_revision,
+            node_revision: self.node_revision,
+            role,
+            current,
+            mute_only,
+        })
+    }
+
+    /// Issue once at the measured baseline. No optimistic edit or automatic retry.
+    pub fn request_panel(
+        &mut self,
+        offer: &PanelOffer,
+        target: PanelValue,
+        gesture: PanelGesture,
+    ) -> Result<PendingPanel> {
+        if !target.valid(offer.role)
+            || target == offer.current
+            || (offer.mute_only && target != PanelValue::Bool(true))
+            || self.panel_offer(offer.role).as_ref() != Some(offer)
+        {
+            return Err(Error::WriteRefused);
+        }
+        let reply = self.connection().ok_or(Error::NotConnected)?.request_panel(
+            offer,
+            target,
+            gesture.0,
+            self.panel_session.updates,
+        )?;
+        self.panel_session.retire(self.model.tree.value(CONTROLS));
+        Ok(PendingPanel { reply, offer: offer.clone(), target, gesture })
+    }
+}

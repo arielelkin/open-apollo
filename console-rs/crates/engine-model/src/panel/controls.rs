@@ -41,11 +41,17 @@ struct Binding {
 }
 
 impl PanelControl {
+    pub fn is_peer_hit(id: &ControlId) -> bool {
+        id.strip.strip_prefix("surface/").and_then(|part| part.split_once('/'))
+            .is_some_and(|(_, source)| source.starts_with("peer/"))
+    }
+
     /// Keyboard identity is independent of the current authorization.
     pub fn from_surface_id(id: &ControlId) -> Option<Self> {
         let Some(suffix) = id.strip.strip_prefix("surface/") else { return Self::from_id(id) };
         let index = suffix.split_once('/')?.0.parse().ok()?;
         Some(match &id.control {
+            Control::MonitorLevel if index != 0 && Self::is_peer_hit(id) => Headphones(index),
             Control::MonitorLevel => Level,
             Control::MonitorMute => Mute,
             Control::MonitorDim => Dim,
@@ -68,7 +74,7 @@ impl PanelControl {
             return Self::replaced_turn(previous, next);
         }
         previous != next && Self::from_surface_id(previous)
-            .is_some_and(|kind| matches!(kind, Level | Gain(_)) && Self::from_surface_id(next) == Some(kind))
+            .is_some_and(|kind| matches!(kind, Level | Headphones(_) | Gain(_)) && Self::from_surface_id(next) == Some(kind))
     }
 }
 
@@ -161,6 +167,9 @@ impl EngineMixer {
     /// Use the same coordinates for hit testing, wheel ticks and updates.
     /// No hit should be emitted when the control has no current binding.
     pub fn surface_encoder(&self, kind: PanelControl, db: f64) -> (f64, u16) {
+        if let Some(peer) = &self.local_panel {
+            return kind.encoder(peer.encoder_db(kind).unwrap_or(db));
+        }
         if self.panel_surface.source == Source::Observer { return self.panel_encoder(kind, db); }
         self.stock_encoder(kind).map_or((0.0, 0), |e| kind.encoder(e.db))
     }
@@ -445,6 +454,7 @@ impl EngineMixer {
     }
 
     pub(crate) fn end_surface_turn(&mut self) -> bool {
+        if let Some(peer) = &mut self.local_panel { return peer.cancel(); }
         self.close_surface_turn(false)
     }
 

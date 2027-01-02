@@ -27,7 +27,7 @@ use crate::message::Message;
 use crate::meters::MeterStore;
 use crate::path;
 #[cfg(all(feature = "local-socket", target_os = "linux"))]
-use crate::store::panel_mute::{self, PanelMuteOffer};
+use crate::store::panel::{self, PanelOffer, PanelValue};
 use crate::tree::{SnapshotInfo, Tree};
 use crate::value::Value;
 
@@ -104,6 +104,9 @@ pub struct Options {
     /// The local transport never permits ordinary writes.
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
     pub allow_panel_mute: bool,
+    /// Opt in separately to a complete five-action output profile on that transport.
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    pub allow_panel_outputs: bool,
     /// Sent as `{"path":"client_id","data":…}` (Console sends `console`).
     pub client_id: String,
     /// 32 hex digits identifying this client machine, sent as `{"path":"networkID",…}`.
@@ -140,6 +143,8 @@ impl Default for Options {
             local_socket: None,
             #[cfg(all(feature = "local-socket", target_os = "linux"))]
             allow_panel_mute: false,
+            #[cfg(all(feature = "local-socket", target_os = "linux"))]
+            allow_panel_outputs: false,
             client_id: "uaconsole".into(),
             network_id: random_network_id(),
             network_id_key: "networkID".into(),
@@ -167,11 +172,17 @@ impl Options {
     }
 
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
-    fn panel_ready(&self, shared: &Shared, updates: u64) -> bool {
-        self.local_transport() && self.allow_panel_mute && !shared.closed.load(Relaxed)
-            && shared.panel_updates.load(Relaxed) == updates
-            && shared.panel_progress.lock().unwrap_or_else(|e| e.into_inner()).advanced
-                .is_some_and(|at| (0..1_000_000_000).contains(&(panel_mute::boot_ns() - at)))
+    fn allows_panel(&self, mute_only: bool) -> bool {
+        self.local_transport() && if mute_only { self.allow_panel_mute } else { self.allow_panel_outputs }
+    }
+
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    fn panel_pulse(&self, shared: &Shared, updates: u64) -> Option<i64> {
+        if !self.local_transport() || shared.closed.load(Relaxed) || shared.panel_updates.load(Relaxed) != updates {
+            return None;
+        }
+        let progress = shared.panel_progress.lock().unwrap_or_else(|e| e.into_inner());
+        (0..1_000_000_000).contains(&(panel::boot_ns() - progress.advanced?)).then_some(progress.tick?)
     }
 
     fn permits_command(&self, command: &Command, shared: &Shared) -> bool {
@@ -361,17 +372,19 @@ enum GuardedSet {
     Parameter { load_id: String, value: f64 },
     Insert { chain: String, title: String },
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
-    PanelMute { nonce: String, until_ns: i64, updates: u64 },
+    Panel {
+        nonce: String, mute_only: bool, expected: PanelValue, target: PanelValue, until_ns: i64, updates: u64,
+    },
 }
 
 impl GuardedSet {
     fn check(&self, options: &Options, shared: &Shared) -> Result<Duration> {
         #[cfg(all(feature = "local-socket", target_os = "linux"))]
-        if let Self::PanelMute { updates, until_ns, .. } = self {
-            if !options.panel_ready(shared, *updates) {
+        if let Self::Panel { updates, until_ns, mute_only, .. } = self {
+            if !options.allows_panel(*mute_only) || options.panel_pulse(shared, *updates).is_none() {
                 return Err(Error::WriteRefused);
             }
-            if !panel_mute::fresh_dispatch(*until_ns) {
+            if !panel::fresh_dispatch(*until_ns) {
                 return Err(Error::Timeout);
             }
             return Ok(Duration::from_secs(2));
@@ -648,16 +661,22 @@ impl EngineHandle {
     }
 
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
-    pub(crate) fn panel_ready(&self, updates: u64) -> bool {
-        self.options.panel_ready(&self.shared, updates)
+    pub(crate) fn panel_pulse(&self, updates: u64) -> Option<i64> {
+        self.options.panel_pulse(&self.shared, updates)
     }
 
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
-    pub(crate) fn request_panel_mute(
-        &self, offer: &PanelMuteOffer, until_ns: i64, updates: u64,
+    pub(crate) fn allows_panel(&self, mute_only: bool) -> bool {
+        self.options.allows_panel(mute_only)
+    }
+
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    pub(crate) fn request_panel(
+        &self, offer: &PanelOffer, target: PanelValue, until_ns: i64, updates: u64,
     ) -> Result<PendingReply> {
-        self.request_guarded_set(offer.generation(), offer.property(), GuardedSet::PanelMute {
-            nonce: offer.nonce().to_owned(), until_ns, updates,
+        self.request_guarded_set(offer.generation(), offer.property(), GuardedSet::Panel {
+            nonce: offer.nonce().to_owned(), mute_only: offer.mute_only(),
+            expected: offer.current(), target, until_ns, updates,
         })
     }
 
@@ -1208,15 +1227,19 @@ impl Task {
                 } else {
                     let id = self.next_func_id();
                     let (guard, value) = match edit {
-                        GuardedSet::Parameter { load_id, value } => (format!("if_plugin={load_id}"), Value::Number(value)),
-                        GuardedSet::Insert { chain, title } => (format!("if_chain={chain}"), Value::String(title)),
+                        GuardedSet::Parameter { load_id, value } => (
+                            format!("if_plugin={load_id}"), Value::Number(value).wire_text(false),
+                        ),
+                        GuardedSet::Insert { chain, title } => (
+                            format!("if_chain={chain}"), Value::String(title).wire_text(false),
+                        ),
                         #[cfg(all(feature = "local-socket", target_os = "linux"))]
-                        GuardedSet::PanelMute { nonce, until_ns, .. } => (
-                            format!("if_panel={nonce}&expected=false&until_ns={until_ns}"), Value::Bool(true),
+                        GuardedSet::Panel { nonce, expected, target, until_ns, .. } => (
+                            format!("if_panel={nonce}&expected={}&until_ns={until_ns}", expected.wire()), target.wire(),
                         ),
                     };
                     let path = format!("{property}/value?{guard}&func_id={id}");
-                    let cmd = Command::set_raw(path, value.wire_text(false));
+                    let cmd = Command::set_raw(path, value);
                     out.extend(NulFramer::encode(&cmd.text()));
                     self.shared.counters.commands_out.fetch_add(1, Relaxed);
                     pending.insert(id, Pending {
@@ -1353,7 +1376,7 @@ impl Task {
                         && m.path == "/MeterPulse/value"
                     {
                         self.shared.panel_progress.lock().unwrap_or_else(|e| e.into_inner())
-                            .observe(&v, panel_mute::boot_ns);
+                            .observe(&v, panel::boot_ns);
                     }
                     if self.meters.ingest(&m.path, &v) {
                         if let Some(l) = load {
@@ -1363,7 +1386,7 @@ impl Task {
                     }
                     let property = path::property_path(&m.path);
                     #[cfg(all(feature = "local-socket", target_os = "linux"))]
-                    if self.options.local_transport() && panel_mute::binding_path(property) {
+                    if self.options.local_transport() && panel::binding_path(property) {
                         self.shared.panel_updates.fetch_add(1, Relaxed);
                     }
                     values.push((property.to_owned(), v));
@@ -1405,7 +1428,7 @@ impl Task {
                     let _ = tx.send(Err(Error::Timeout));
                     return;
                 }
-                // Preserve the complete envelope for PendingPanelMute to
+                // Preserve the complete envelope for PendingPanel to
                 // validate before interpreting any claimed non-publication.
                 if request.fallback_path.is_none() && self.options.local_transport() {
                     let _ = tx.send(Ok(msg));
@@ -1424,7 +1447,9 @@ impl Task {
                 let Some(l) = load.as_mut() else { return };
                 l.outstanding = l.outstanding.saturating_sub(1);
                 match (&msg.error, &msg.data) {
-                    (None, Some(data)) => l.accept_node("/", data),
+                    (None, Some(data)) if !self.options.local_transport() || (msg.path == "/" && data.is_object()) => {
+                        l.accept_node("/", data)
+                    }
                     (err, _) => {
                         // An engine that cannot serve its tree is not usable yet (still starting?).
                         l.failed = Some(format!("get /: {}", err.as_deref().unwrap_or("no data")));
@@ -1438,6 +1463,7 @@ impl Task {
                 l.outstanding = l.outstanding.saturating_sub(1);
                 if let Some(data) = &msg.data
                     && msg.error.is_none()
+                    && (!self.options.local_transport() || (msg.path == path && data.is_object()))
                 {
                     l.accept_node(&path, data);
                 }
@@ -1643,26 +1669,29 @@ mod tests {
         for n in [1.0, 2.0] {
             handle.meters.ingest("/MeterPulse", &Value::Number(n));
         }
-        assert!(!handle.panel_ready(0));
+        assert_eq!(handle.panel_pulse(0), None);
         for n in [1, 2] {
             let tick = serde_json::json!({"path":"/MeterPulse/value","data":n});
             write!(peer.get_mut(), "{tick}\0").unwrap();
         }
         write!(peer.get_mut(), "{push}\0").unwrap();
         assert!(matches!(next(), Update::Values(_)));
-        assert!(handle.panel_ready(0));
+        assert_eq!(handle.panel_pulse(0), Some(2));
         let queued = |generation, updates, until_ns| {
             let (reply, rx) = mpsc::channel();
             handle.tx.send(Request::GuardedSet {
                 generation,
                 property: "/devices/0/outputs/4/Mute".into(),
-                edit: GuardedSet::PanelMute { nonce: LOAD.into(), updates, until_ns },
+                edit: GuardedSet::Panel {
+                    nonce: LOAD.into(), updates, until_ns, mute_only: true,
+                    expected: PanelValue::Bool(false), target: PanelValue::Bool(true),
+                },
                 deadline: Instant::now() + WAIT,
                 reply,
             }).unwrap();
             rx.recv_timeout(WAIT).unwrap()
         };
-        let now = panel_mute::boot_ns();
+        let now = panel::boot_ns();
         assert!(matches!(queued(0, 0, now + 2_000_000_000), Err(Error::Disconnected)));
         assert!(matches!(queued(1, 1, now + 2_000_000_000), Err(Error::WriteRefused)));
         assert!(matches!(queued(1, 0, now + 1_500_000_000), Err(Error::Timeout)));

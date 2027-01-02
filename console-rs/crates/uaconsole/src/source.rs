@@ -15,7 +15,7 @@ pub enum ModelSource {
     Mock(PathBuf, Option<usize>),
     /// A live UA Mixer Engine (open-apollo daemon or UA's). Read-only unless `writes`.
     Engine { addr: EngineAddr, writes: bool, panel_device: Option<usize> },
-    /// Private engine connection. Only the offered monitor mute may be authorized.
+    /// Private engine connection. Only explicitly offered controls may be authorized.
     Local { path: PathBuf, writes: bool, panel: bool },
     /// Require the loopback daemon's panel readback, without a helper.
     Panel(EngineAddr, Option<PathBuf>, bool),

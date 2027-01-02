@@ -51,7 +51,9 @@ Console artwork and no layout was requested. The panel shows device 0 unless
 --device-index selects another engine device. A --mock snapshot is view-only.
 
 --engine-socket selects a private local engine by absolute path (Linux, local-socket feature).
-Use device 0. --writes permits the offered monitor mute action only.
+Use device 0. --writes permits only the operations offered by the local engine.
+The full output profile allows MON and HP1 levels up to 0 dB, mute and unmute,
+DIM on or off, and MONO. A mute-only profile can only mute MON.
 
 Without --engine/--engine-socket/--mock the window connects to the local engine (127.0.0.1:4710); --preview
 forces preview data. Engine writes (set/post) stay off unless --writes is given.";

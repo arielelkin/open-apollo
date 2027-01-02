@@ -1,44 +1,117 @@
-//! The local engine speaks the same tree protocol as the ordinary mixer.
-//! Only explicit, observed actions may cross this connection. The generic
-//! writer and optimistic controls stay closed in either layout.
+//! Bound output gestures on the private mixer connection. The display and
+//! the generic writer never supply hardware state. Keep at most one edit
+//! in flight and retain only the last position of the same continuous turn.
 
+#[cfg(all(feature = "local-socket", target_os = "linux"))]
+use super::Control;
 use super::{Action, ControlId, EngineMixer, PanelControl, Store};
+#[cfg(all(feature = "local-socket", target_os = "linux"))]
+use ua_engine::{PanelGesture, PanelOffer, PanelReceipt, PanelRole, PanelValue, PendingPanel, tapers::monitor};
 
 pub(super) struct Controls {
-    #[cfg(all(feature = "local-socket", target_os = "linux"))]
-    pending: Option<ua_engine::PendingPanelMute>,
-    notice: Option<&'static str>,
     tree: u64,
+    notice: Option<&'static str>,
+    turn: Option<Turn>,
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    pending: Option<Pending>,
+}
+
+struct Turn {
+    hit: ControlId,
+    kind: PanelControl,
+    origin: f64,
+    sent: f64,
+    goal: f64,
+    released: bool,
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    bound: PanelOffer,
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    latest: Option<PanelGesture>,
 }
 
 impl Controls {
     pub(super) fn from_store(_store: &Store) -> Option<Self> {
         #[cfg(all(feature = "local-socket", target_os = "linux"))]
         if _store.connection()?.options().local_socket.is_some() {
-            return Some(Self { pending: None, notice: None, tree: _store.tree_revision() });
+            return Some(Self { pending: None, turn: None, notice: None, tree: _store.tree_revision() });
         }
         None
     }
 
-    pub(super) fn poll(&mut self, tree: u64) -> bool {
-        if self.tree != tree {
-            self.tree = tree;
+    pub(super) fn poll(&mut self, store: &mut Store, live: bool) -> bool {
+        if self.tree != store.tree_revision() {
+            self.tree = store.tree_revision();
             self.notice = None;
+            self.turn = None;
             #[cfg(all(feature = "local-socket", target_os = "linux"))]
-            { self.pending = None; }
+            {
+                self.pending = None;
+            }
+            return true;
+        }
+        if !live {
+            self.turn = None;
+        }
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        if let Some(p) = &mut self.pending {
+            let interrupted = p.request.interrupted(store) && self.turn.take().is_some();
+            let Some(result) = p.poll(store) else { return interrupted };
+            self.pending = None;
+            self.notice = match result {
+                Outcome::Continue(next) => {
+                    self.notice = None;
+                    if let Some(turn) = &mut self.turn {
+                        turn.bound = next;
+                    }
+                    self.advance(store);
+                    return true;
+                }
+                Outcome::Changed => Some("Output changed again"),
+                Outcome::Declined => Some("Edit declined"),
+                Outcome::Unknown => Some("Edit unconfirmed"),
+                Outcome::Done => None,
+            };
+            self.turn = None;
             return true;
         }
         #[cfg(all(feature = "local-socket", target_os = "linux"))]
-        if let Some(result) = self.pending.as_ref().and_then(|p| p.try_take()) {
-            use ua_engine::PanelMuteReceipt::*;
-            self.pending = None;
-            self.notice = match result {
-                Confirmed => None,
-                Declined => Some("Mute declined"),
-                Unknown => Some("Mute unconfirmed"),
-            };
-            return true;
+        if self.turn.is_some() {
+            return self.advance(store);
         }
+        false
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        return self.pending.is_some();
+        #[cfg(not(all(feature = "local-socket", target_os = "linux")))]
+        false
+    }
+
+    pub(super) fn cancel(&mut self) -> bool {
+        self.turn.take().is_some()
+    }
+
+    pub(super) fn preview(&self, kind: PanelControl) -> Option<f64> {
+        let t = self.turn.as_ref().filter(|t| t.kind == kind)?;
+        (t.goal != t.origin || t.sent != t.origin).then_some(t.goal)
+    }
+
+    pub(super) fn turning(&self, kind: PanelControl) -> bool {
+        self.turn.as_ref().is_some_and(|t| t.kind == kind && !t.released && t.goal != t.origin)
+    }
+
+    pub(super) fn encoder_db(&self, kind: PanelControl) -> Option<f64> {
+        self.turn.as_ref().filter(|t| t.kind == kind && !t.released).map(|t| t.sent)
+    }
+
+    pub(super) fn was_enabled(&self, _kind: PanelControl) -> bool {
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        return self
+            .pending
+            .as_ref()
+            .is_some_and(|p| role(_kind).is_some() && (!p.request.offer().mute_only() || _kind == PanelControl::Mute));
+        #[cfg(not(all(feature = "local-socket", target_os = "linux")))]
         false
     }
 }
@@ -49,6 +122,7 @@ impl EngineMixer {
         let options = ua_engine::Options {
             local_socket: Some(path),
             allow_panel_mute: writes,
+            allow_panel_outputs: writes,
             send_identity: false,
             ..Default::default()
         };
@@ -56,48 +130,276 @@ impl EngineMixer {
         Self::connect_with(ua_engine::Endpoint::new("127.0.0.1", 0), options, false)
     }
 
+    /// Both presentations must cancel held controls on focus or view changes.
+    pub fn uses_local_controls(&self) -> bool {
+        self.local_panel.is_some()
+    }
+
     pub fn local_panel_status(&self) -> Option<&'static str> {
         let peer = self.local_panel.as_ref()?;
-        match self.local_control(PanelControl::Mute) {
-            Some(_) => Some("MON mute only"),
-            None => peer.notice,
+        if peer.notice.is_some() {
+            return peer.notice;
         }
-    }
-
-    #[cfg(all(feature = "local-socket", target_os = "linux"))]
-    fn mute_binding(&self) -> Option<(ControlId, ua_engine::PanelMuteOffer)> {
-        let peer = self.local_panel.as_ref()?;
-        if !self.panel_live() || peer.pending.is_some() { return None; }
-        let offer = self.store.panel_mute_offer()?;
-        let strip = format!("surface/0/peer/{}/{}/{}/{}/{}/{}",
-            offer.connection_id(), offer.generation(), offer.tree_revision(),
-            offer.revision(), offer.nonce(), offer.property());
-        Some((ControlId { strip: strip.into(), control: rack::Control::MonitorMute }, offer))
-    }
-
-    pub(super) fn local_control(&self, _kind: PanelControl) -> Option<ControlId> {
         #[cfg(all(feature = "local-socket", target_os = "linux"))]
-        if _kind == PanelControl::Mute { return self.mute_binding().map(|(id, _)| id); }
+        if !peer.pending()
+            && let Some(profile) = self.store.panel_offer(PanelRole::Mute)
+        {
+            return Some(if profile.mute_only() { "MON mute only" } else { "Output controls" });
+        }
+        None
+    }
+
+    pub(super) fn bound_monitor_encoder(&self) -> Option<(ControlId, f64, u16)> {
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        {
+            let kind = PanelControl::Level;
+            let controls = self.local_panel.as_ref()?;
+            if !self.panel_live() {
+                return None;
+            }
+            let (id, db) = if let Some(t) = controls.turn.as_ref().filter(|t| t.kind == kind && !t.released) {
+                (t.hit.clone(), t.sent)
+            } else {
+                if controls.pending() {
+                    return None;
+                }
+                let (id, offer) = binding(&self.store, kind)?;
+                let PanelValue::Db(db) = offer.current() else { return None };
+                (id, db)
+            };
+            let (position, steps) = kind.encoder(db);
+            Some((id, position, steps))
+        }
+        #[cfg(not(all(feature = "local-socket", target_os = "linux")))]
+        None
+    }
+
+    pub(super) fn local_control(&self, kind: PanelControl) -> Option<ControlId> {
+        let peer = self.local_panel.as_ref()?;
+        if !self.panel_live() {
+            return None;
+        }
+        if let Some(t) = peer.turn.as_ref().filter(|t| t.kind == kind && !t.released) {
+            return Some(t.hit.clone());
+        }
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        if !peer.pending() {
+            return binding(&self.store, kind).map(|(id, _)| id);
+        }
         None
     }
 
     pub(super) fn apply_local(&mut self, _action: &Action) {
         #[cfg(all(feature = "local-socket", target_os = "linux"))]
-        if let Action::Tap(id) | Action::Toggle(id) = _action
-            && id.control == rack::Control::MonitorMute
         {
-            let gesture = ua_engine::PanelGesture::begin();
-            self.pump();
-            let Some((current, offer)) = self.mute_binding() else { return };
-            if &current != id { return; }
-            if let Some(peer) = &mut self.local_panel {
-                match self.store.request_panel_mute(&offer, gesture) {
-                    Ok(request) => {
-                        peer.pending = Some(request);
-                        peer.notice = Some("Muting MON…");
+            let gesture = PanelGesture::begin();
+            let id = _action.id();
+            let Some(kind) = PanelControl::from_surface_id(id) else { return };
+            // Coalesce before pumping: a reply may authorize the next step
+            // during that pump. Never send an intermediate pointer position.
+            if let Some(peer) = &mut self.local_panel
+                && let Some(t) = &mut peer.turn
+                && !t.released
+                && t.hit == *id
+            {
+                match _action {
+                    Action::Set(_, position) if (0.0..=1.0).contains(position) => {
+                        t.goal = db_at(*position);
+                        t.latest = Some(gesture);
+                        self.pump();
+                        return;
                     }
-                    Err(_) => peer.notice = Some("Mute unavailable"),
+                    Action::GestureEnd(_) => {
+                        t.released = true;
+                        self.pump();
+                        return;
+                    }
+                    _ => (),
                 }
+            }
+            if !matches!(_action, Action::GestureBegin(_) | Action::Tap(_) | Action::Toggle(_)) {
+                return;
+            }
+            if let Some(peer) = &mut self.local_panel {
+                peer.cancel();
+            }
+            self.pump();
+            if !self.panel_live() {
+                return;
+            }
+            let Some(peer) = &mut self.local_panel else { return };
+            if peer.pending() {
+                return;
+            }
+            let Some((current, bound)) = binding(&self.store, kind) else { return };
+            if current != *id {
+                return;
+            }
+            match (_action, bound.current()) {
+                (Action::GestureBegin(_), PanelValue::Db(origin)) => {
+                    peer.turn = Some(Turn {
+                        hit: current,
+                        kind,
+                        bound,
+                        origin,
+                        sent: origin,
+                        goal: origin,
+                        released: false,
+                        latest: None,
+                    });
+                }
+                (Action::Tap(_) | Action::Toggle(_), PanelValue::Bool(on)) => {
+                    peer.issue(&mut self.store, bound, PanelValue::Bool(!on), gesture);
+                }
+                _ => (),
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "local-socket", target_os = "linux"))]
+use live::{Outcome, Pending, binding, db_at, role};
+
+#[cfg(all(feature = "local-socket", target_os = "linux"))]
+mod live {
+    use super::*;
+
+    pub(super) fn db_at(position: f64) -> f64 {
+        monitor::db_from_hw((position * f64::from(monitor::MAX_HW)).round() as u8)
+    }
+
+    pub(super) fn role(kind: PanelControl) -> Option<PanelRole> {
+        Some(match kind {
+            PanelControl::Level => PanelRole::Level,
+            PanelControl::Headphones(1) => PanelRole::Hp,
+            PanelControl::Mute => PanelRole::Mute,
+            PanelControl::Dim => PanelRole::Dim,
+            PanelControl::Mono => PanelRole::Mono,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn binding(store: &Store, kind: PanelControl) -> Option<(ControlId, PanelOffer)> {
+        let offer = store.panel_offer(role(kind)?)?;
+        let (index, control) = match offer.role() {
+            PanelRole::Level => (0, Control::MonitorLevel),
+            PanelRole::Hp => (1, Control::MonitorLevel),
+            PanelRole::Mute => (0, Control::MonitorMute),
+            PanelRole::Dim => (0, Control::MonitorDim),
+            PanelRole::Mono => (0, Control::MonitorMono),
+        };
+        let strip = format!(
+            "surface/{index}/peer/{}/{}/{}/{}/{}/{}",
+            offer.connection_id(),
+            offer.generation(),
+            offer.tree_revision(),
+            offer.revision(),
+            offer.nonce(),
+            offer.property()
+        );
+        Some((ControlId { strip: strip.into(), control }, offer))
+    }
+
+    pub(super) struct Pending {
+        pub(super) request: PendingPanel,
+        next: Option<String>,
+        sample: Option<i64>,
+    }
+
+    pub(super) enum Outcome {
+        Continue(PanelOffer),
+        Changed,
+        Declined,
+        Unknown,
+        Done,
+    }
+
+    impl Pending {
+        pub(super) fn poll(&mut self, store: &Store) -> Option<Outcome> {
+            if self.request.expired() {
+                return Some(Outcome::Unknown);
+            }
+            if self.next.is_none() {
+                match self.request.try_take()? {
+                    PanelReceipt::Confirmed => return Some(Outcome::Done),
+                    PanelReceipt::Changed => return Some(Outcome::Changed),
+                    PanelReceipt::Declined => return Some(Outcome::Declined),
+                    PanelReceipt::Unknown => return Some(Outcome::Unknown),
+                    PanelReceipt::Applied(next) => self.next = Some(next),
+                }
+            }
+
+            // A receipt proves this step, not ownership of the next one.
+            // Observe its exact successor across a fresh panel sample. A
+            // second writer or physical movement ends the gesture.
+            let before = self.request.offer();
+            let after = store.panel_offer(before.role())?;
+            if !after.continues(before, self.request.target(), self.next.as_ref()?) {
+                return Some(Outcome::Changed);
+            }
+            let pulse = store.panel_pulse()?;
+            let first = *self.sample.get_or_insert(pulse);
+            match pulse.cmp(&first) {
+                std::cmp::Ordering::Less => Some(Outcome::Unknown),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(Outcome::Continue(after)),
+            }
+        }
+    }
+
+    impl Controls {
+        pub(super) fn issue(
+            &mut self,
+            store: &mut Store,
+            before: PanelOffer,
+            target: PanelValue,
+            gesture: PanelGesture,
+        ) {
+            match store.request_panel(&before, target, gesture) {
+                Ok(request) => {
+                    self.pending = Some(Pending { request, next: None, sample: None });
+                    self.notice = Some("Checking output");
+                }
+                Err(_) => {
+                    self.turn = None;
+                    self.notice = Some("Edit unavailable");
+                }
+            }
+        }
+
+        pub(super) fn advance(&mut self, store: &mut Store) -> bool {
+            let Some(turn) = self.turn.as_mut() else { return false };
+            if store.panel_offer(turn.bound.role()).as_ref() != Some(&turn.bound) {
+                return self.cancel();
+            }
+            if turn.goal == turn.sent {
+                turn.latest = None;
+                return turn.released && self.cancel();
+            }
+            let Some(gesture) = turn.latest.take() else { return false };
+            turn.sent = turn.goal;
+            let target = PanelValue::Db(turn.goal);
+            let before = turn.bound.clone();
+            self.issue(store, before, target, gesture);
+            true
+        }
+    }
+}
+
+#[cfg(all(test, feature = "local-socket", target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_layouts_start_at_the_measured_code_and_decrease_without_a_taper_round_trip() {
+        for kind in [PanelControl::Level, PanelControl::Headphones(1)] {
+            for code in 0..=monitor::MAX_HW {
+                let db = monitor::db_from_hw(code);
+                let (position, steps) = kind.encoder(db);
+                let decrement = 1.0 / f64::from(steps);
+                assert_eq!(db_at(position), db);
+                assert_eq!(db_at((position - decrement).max(0.0)), monitor::db_from_hw(code.saturating_sub(1)));
+                assert_eq!(db_at((position - decrement) + decrement), db);
             }
         }
     }

@@ -15,9 +15,9 @@ pub struct Message {
 
 // Json maps retain only the last occurrence of a key. On the rare panel
 // reply, let serde check the original keys at both levels before accepting
-// it. PendingPanelMute checks the values against the actual gesture.
+// it. PendingPanel checks the values against the actual gesture.
 #[cfg(all(feature = "local-socket", target_os = "linux"))]
-fn unique_receipt_fields(frame: &[u8]) -> bool {
+fn exact_receipt_fields(frame: &[u8], data: Option<&Json>) -> bool {
     use serde::{Deserialize, de::IgnoredAny};
 
     #[derive(Deserialize)]
@@ -27,18 +27,28 @@ fn unique_receipt_fields(frame: &[u8]) -> bool {
         if_panel: IgnoredAny,
         expected: IgnoredAny,
         until_ns: IgnoredAny,
+        next_panel: Option<IgnoredAny>,
     }
 
     #[derive(Deserialize)]
     #[allow(dead_code)]
-    struct Receipt {
+    struct Receipt<'a> {
         path: IgnoredAny,
         parameters: Parameters,
-        data: Option<IgnoredAny>,
+        #[serde(borrow)]
+        data: Option<&'a serde_json::value::RawValue>,
         error: Option<IgnoredAny>,
     }
 
-    serde_json::from_slice::<Receipt>(frame).is_ok()
+    let Ok(receipt) = serde_json::from_slice::<Receipt>(frame) else { return false };
+    // JSON normally discards decimal precision, exponent spelling and
+    // rounding. A level receipt must echo the canonical one-decimal target.
+    if let Some(Json::Number(n)) = data {
+        return n.as_f64().is_some_and(|db| {
+            receipt.data.is_some_and(|raw| raw.get() == crate::PanelValue::Db(db).wire())
+        });
+    }
+    true
 }
 
 impl Message {
@@ -110,7 +120,7 @@ impl Message {
         }
         let msg = Message::from_json(serde_json::from_slice(frame).ok()?)?;
         #[cfg(all(feature = "local-socket", target_os = "linux"))]
-        if msg.is_panel_reply() && !unique_receipt_fields(frame) {
+        if msg.is_panel_reply() && !exact_receipt_fields(frame, msg.data.as_ref()) {
             return None;
         }
         Some(msg)
@@ -151,8 +161,8 @@ impl Message {
     }
 
     pub(crate) fn is_panel_reply(&self) -> bool {
-        self.parameters.as_ref().is_some_and(|p| p.contains_key("if_panel") || p.contains_key("until_ns"))
-            || matches!(self.error.as_deref(), Some("openapollo.panel_declined" | "openapollo.panel_unknown"))
+        self.parameters.as_ref().is_some_and(|p| p.contains_key("if_panel") || p.contains_key("until_ns") || p.contains_key("next_panel"))
+            || matches!(self.error.as_deref(), Some("openapollo.panel_declined" | "openapollo.panel_unknown" | "openapollo.panel_changed"))
     }
 
     pub(crate) fn is_guarded_reply(&self) -> bool {

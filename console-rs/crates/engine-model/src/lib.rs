@@ -286,7 +286,8 @@ impl EngineMixer {
             }
             // The Store and the socket have independently configurable gates.
             self.store.set_engine_writes(false);
-            let peer = self.local_panel.as_mut().is_some_and(|p| p.poll(self.store.tree_revision()));
+            let live = self.panel_live();
+            let peer = self.local_panel.as_mut().is_some_and(|p| p.poll(&mut self.store, live));
             let desktop = self.desktop.as_mut().is_some_and(Desktop::poll);
             let monitor = self.poll_monitor();
             return engine || helper || monitor || desktop || peer || cancelled || previous != self.panel;
@@ -918,12 +919,19 @@ impl MixerModel for EngineMixer {
         self.surface_monitor_options()
     }
 
+    fn monitor_encoder(&self) -> Option<(ControlId, f64, u16)> {
+        self.bound_monitor_encoder()
+    }
+
     fn output_control(&self, id: ControlId) -> Option<ControlId> {
         if self.local_panel.is_some() {
-            return match id.control {
-                Control::MonitorMute => self.local_control(PanelControl::Mute),
-                _ => None,
+            let kind = match id.control {
+                Control::MonitorMute => PanelControl::Mute,
+                Control::MonitorDim => PanelControl::Dim,
+                Control::MonitorMono => PanelControl::Mono,
+                _ => return None,
             };
+            return self.local_control(kind);
         }
         (!self.panel_locked()).then_some(id)
     }

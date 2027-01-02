@@ -49,7 +49,7 @@ pub fn observer(model: &dyn MixerModel) -> Option<&EngineMixer> {
 /// Drop all unsent positions. This never undoes a submitted movement.
 pub fn cancel_drag(model: &mut dyn MixerModel, interaction: &mut rack::Interaction) -> bool {
     let panel = model.as_any_mut().and_then(|m| m.downcast_mut::<EngineMixer>());
-    let Some(panel) = panel.filter(|m| m.uses_panel()) else { return false };
+    let Some(panel) = panel.filter(|m| m.uses_panel() || m.uses_local_controls()) else { return false };
     let dragging = interaction.is_dragging();
     if dragging { interaction.pointer_up(); }
     panel.cancel_surface_drag() || dragging
@@ -129,7 +129,7 @@ pub(super) struct PendingTargets(bool);
 impl PendingTargets {
     pub(super) fn guarded(id: &rack::ControlId) -> bool {
         inserts::change_key(id).is_some()
-            || id.strip.starts_with("surface/0/peer/")
+            || PanelControl::is_peer_hit(id)
             || matches!(PanelControl::from_surface_id(id), Some(PanelControl::Phantom(_)))
     }
 
@@ -140,6 +140,14 @@ impl PendingTargets {
 
     pub fn needs_draw(&self) -> bool { self.0 }
     pub fn blocks(&self, id: &rack::ControlId) -> bool { self.0 && Self::guarded(id) }
+    pub fn blocks_action(&self, action: &rack::Action) -> bool {
+        // A redraw can change other bindings before the mouse is released.
+        // Set and End never start a peer gesture. The model accepts them
+        // only for the turn it already captured, with exactly the same ID.
+        self.blocks(action.id()) && !(PanelControl::is_peer_hit(action.id())
+            && matches!(action, rack::Action::Set(..) | rack::Action::GestureEnd(_)))
+    }
+
     pub fn presented(&mut self) { self.0 = false; }
 }
 
@@ -515,6 +523,28 @@ mod tests {
         assert!(!pending.needs_draw() && !pending.blocks(&rec[0].id));
         pending.rebuilt(&rec, &[hit("REC with another chain")]);
         assert!(pending.needs_draw());
+    }
+
+    #[test]
+    fn a_redraw_can_block_new_gestures_but_must_deliver_the_captured_tail() {
+        use rack::Action;
+        for strip in ["surface/0/peer/mon", "surface/1/peer/hp"] {
+            let id = ControlId { strip: strip.into(), control: Control::MonitorLevel };
+            let hit = rack::Hit {
+                id: id.clone(), rect: Rect::new(0., 0., 36., 36.),
+                kind: rack::HitKind::Encoder { value: 0.1, steps: 192, span: 300.0 },
+            };
+            let mut pending = PendingTargets::default();
+            pending.rebuilt(&[], &[hit]);
+            assert!(pending.blocks_action(&Action::GestureBegin(id.clone())));
+            assert!(pending.blocks_action(&Action::Tap(id.clone())));
+            assert!(pending.blocks_action(&Action::Toggle(id.clone())));
+            assert!(!pending.blocks_action(&Action::Set(id.clone(), 0.4)));
+            assert!(!pending.blocks_action(&Action::Set(id.clone(), 0.05)));
+            assert!(!pending.blocks_action(&Action::GestureEnd(id.clone())));
+            pending.presented();
+            assert!(!pending.blocks_action(&Action::GestureBegin(id)));
+        }
     }
 
     #[test]

@@ -225,11 +225,12 @@ pub fn draw_monitor_column(ui: &mut Ui, model: &dyn MixerModel, view: &ViewState
                 button(ui, "Switch-Large", "ALT 1", opts.alt_selection == 1, Rect::new(8.0, y, 80.0, 40.0), Control::MonitorAlt(1), HitKind::Tap);
             }
         }
-        ui.toggle("Switch-Tight-Kerning", Some("MONO"), m.mono, true, Rect::new(8.0, st.mono_mute, 40.0, 40.0), Some(mid(Control::MonitorMono)), None);
+        let mono = model.output_control(mid(Control::MonitorMono));
+        ui.toggle("Switch-Tight-Kerning", Some("MONO"), m.mono, mono.is_some(), Rect::new(8.0, st.mono_mute, 40.0, 40.0), mono, None);
         let mute = model.output_control(mid(Control::MonitorMute));
         ui.toggle("Switch-Red-Tight-Kerning", Some("MUTE"), m.mute, mute.is_some(), Rect::new(48.0, st.mono_mute, 40.0, 40.0), mute, None);
 
-        gain_and_session(ui, &m, &opts, st.gain);
+        gain_and_session(ui, model, &m, &opts, st.gain);
     });
 }
 
@@ -317,9 +318,18 @@ fn correction_button(ui: &mut Ui, headphones: bool, power: bool, label: &str, y:
     ui.text(label, style, Rect::new(r.x + 4.0, r.y + 31.0, r.w - 8.0, 17.0), Align::Center);
 }
 
+pub(super) fn monitor_knob(ui: &mut Ui, model: &dyn MixerModel, key: &str, display: f64, rect: Rect) {
+    if let Some((id, value, steps)) = model.monitor_encoder() {
+        ui.knob(key, display, rect, None, None);
+        ui.hit(rect, id, HitKind::Encoder { value, steps, span: 300.0 });
+    } else {
+        ui.knob(key, display, rect, model.output_control(mid(Control::MonitorLevel)), None);
+    }
+}
+
 /// `gain_and_session` (0, G, 96, 96): `Monitor-Gain-Session` art, the `layouts/gain_and_session`
 /// label / knob / value, and the `knob_focus` dot at (w − 16, G + 6, 6, 6).
-fn gain_and_session(ui: &mut Ui, m: &crate::model::MonitorState, opts: &crate::model::MonitorOptions, g: f32) {
+fn gain_and_session(ui: &mut Ui, model: &dyn MixerModel, m: &crate::model::MonitorState, opts: &crate::model::MonitorOptions, g: f32) {
     // Natural-size art centred in the column, snapped to device pixels (88.5 pt → x 3.5).
     if let Some(path) = ui.skin("backgrounds", "Monitor-Gain-Session").and_then(|s| s.image("image")) {
         let path = path.to_string();
@@ -346,7 +356,7 @@ fn gain_and_session(ui: &mut Ui, m: &crate::model::MonitorState, opts: &crate::m
                 // puts the 77 × 87 frame at (10, 6).
                 let (kw, kh) = ui.skin("knobs", knob).and_then(|s| s.size()).unwrap_or((77.0, 87.0));
                 let k = Rect::new(f.x + ((f.w - kw) / 2.0).ceil(), f.y + ((f.h - kh) / 2.0).ceil(), kw, kh);
-                ui.knob(knob, m.level, k, Some(mid(Control::MonitorLevel)), None);
+                monitor_knob(ui, model, knob, m.level, k);
             }
             if let Some(&f) = frames.get("gain_value") {
                 ui.font_text("Small-Label-Font", &m.readout, f, Align::Center);

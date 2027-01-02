@@ -164,7 +164,7 @@ struct PulseTiming {
 /// Shared display timing and private session admission use the same tick
 /// rules, but never share a source of ticks or a clock.
 pub(crate) struct PanelProgress<T> {
-    tick: Option<i64>,
+    pub(crate) tick: Option<i64>,
     pub(crate) advanced: Option<T>,
 }
 

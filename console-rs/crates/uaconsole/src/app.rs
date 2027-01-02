@@ -615,7 +615,7 @@ impl App {
             self.panel_keyboard.follow_gesture(&actions);
         }
         for a in actions {
-            if self.pending_targets.blocks(a.id()) { continue; }
+            if self.pending_targets.blocks_action(&a) { continue; }
             if self.overlays.route_panel(&mut *self.model, &mut self.mixer, &a) { continue; }
             for effect in self.mixer.route(a, &*self.model) {
                 match effect {
@@ -906,7 +906,14 @@ impl App {
         self.apply(actions);
     }
 
-    fn wheel(&mut self, delta: MouseScrollDelta) {
+    fn wheel(&mut self, delta: MouseScrollDelta, phase: winit::event::TouchPhase) {
+        if phase == winit::event::TouchPhase::Cancelled {
+            if self.encoder_wheel.active() {
+                self.cancel_panel_drag();
+                return;
+            }
+            if matches!(self.source, ModelSource::Local { .. }) { return; }
+        }
         let (lines, px) = match delta {
             MouseScrollDelta::LineDelta(x, y) => {
                 ((x as f64, y as f64), (x * PAN_PER_LINE, y * PAN_PER_LINE))
@@ -1303,6 +1310,12 @@ impl App {
 
     /// Events for one of Console's separate windows (`popups`).
     fn popup_event(&mut self, event_loop: &ActiveEventLoop, i: usize, event: WindowEvent) {
+        if matches!(self.source, ModelSource::Local { .. }) &&
+            matches!(event, WindowEvent::CloseRequested | WindowEvent::Occluded(true)
+                | WindowEvent::Resized(_) | WindowEvent::Focused(false) | WindowEvent::Destroyed)
+        {
+            self.cancel_panel_drag();
+        }
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 self.active = Some(i);
@@ -1321,9 +1334,9 @@ impl App {
                     _ => {}
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, phase, .. } => {
                 self.active = Some(i);
-                self.wheel(delta);
+                self.wheel(delta, phase);
             }
             WindowEvent::Focused(f) => {
                 let Some(w) = self.popups.wins.get_mut(i) else { return };
@@ -1677,6 +1690,11 @@ impl App {
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
+                if matches!(self.source, ModelSource::Local { panel: false, .. })
+                    && event.logical_key == Key::Named(NamedKey::Escape)
+                {
+                    self.cancel_panel_drag();
+                }
                 if self.source.uses_panel() {
                     if event.logical_key == Key::Named(NamedKey::Escape) {
                         if event.repeat { return; }
@@ -1762,9 +1780,7 @@ impl App {
                 (MouseButton::Middle, ElementState::Released) => self.panning = false,
                 _ => {}
             },
-            WindowEvent::MouseWheel { phase: winit::event::TouchPhase::Cancelled, .. }
-                if self.encoder_wheel.active() => self.cancel_panel_drag(),
-            WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
+            WindowEvent::MouseWheel { delta, phase, .. } => self.wheel(delta, phase),
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             // Separate windows are placed relative to the mixer: follow it.
             WindowEvent::Moved(p) if self.separate => {
