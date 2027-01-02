@@ -3,7 +3,10 @@
 Apollo, no UA data): python3 tools/test-plugin-qualify.py"""
 import importlib.util
 import json
+import os
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -108,6 +111,152 @@ class FakeDaemon(threading.Thread):
                 send({"path": path, "data": value, "parameters": params})
 
 
+def check_startup(common):
+    cap = SimpleNamespace(defaults={1: 2}, startup_events=[("write", 1, (2,))],
+                          defaults_values=(3,), startup_formatted=("test",))
+    startup = dict(shadow={"0x1": 2}, events=[["write", 1, [2]]], integer_values=[3], formatted=["test"])
+    assert q.compare_startup(startup, cap) == ("pass", "startup reproduced")
+    for key in startup:
+        assert q.compare_startup({**startup, key: None}, cap) == ("fail", "startup %s differs" % key)
+
+    # Exercise the real composer with a small mono recipe and a staged stereo recipe.
+    # Only the emulator is a stand-in. All strip files and startup values are synthetic.
+    root = Path(common.out).parent / "cold"
+    maps, strips = root / "maps", root / "strips"
+    maps.mkdir(parents=True)
+    strips.mkdir()
+    for name in ("0eb", "0da", "0a5", "0c2", "12b"):
+        (strips / (name + ".bill")).write_bytes(name.encode())
+    (root / "generic_capture.py").write_text("""
+import os
+class GenericCapture:
+    sdk_sha256 = "sdk"
+    defaults_values = (3, 4, 5)
+    startup_formatted = ("a", "b", "c")
+    def __init__(self, profile, auto_start):
+        print("private diagnostic", flush=True)
+        if os.environ["OA_UAD_SDK"] == "stopped":
+            os._exit(3)
+        if os.environ["OA_UAD_SDK"] == "broken":
+            raise ValueError("private diagnostic")
+        assert not auto_start
+        self.count = 1100 if profile["stereo_channel_request"] else 1
+        self.described = False
+    def describe(self):
+        self.described = True
+    def start(self):
+        assert self.described
+        self.defaults = {i + 5: i for i in range(self.count)}
+        self.startup_events = [("write", 5, tuple(range(self.count)))]
+""")
+    key = dict(dll_sha256="dll", uad_sdk_sha256="sdk")
+    index = dict(uad_sdk="ok", module_store=str(root / "modules"), bundles=[])
+    for layout, channels, count in (("mono", 1, 1), ("stereo", 2, 1100)):
+        entry = dict(name=NAME, layout=layout, file=layout + ".json", key=key)
+        index["bundles"].append(entry)
+        dll = dict(sha256="dll")
+        descriptor = dict(plugin=NAME, plugin_sha256="dll", render_id=123, rows=[[1, 2048, 0xffffffff, 0]],
+                          io=[channels, channels], configured_input_channels=channels,
+                          latency_samples=0, resources=[], scratch=[0, 0, 0])
+        startup = dict(shadow={hex(5 + i): i for i in range(count)}, events=[["write", 5, list(range(count))]],
+                       integer_values=[3, 4, 5], formatted=["a", "b", "c"])
+        controls = [dict(path=f"/parameters/{i}/Name", type="string", value=str(i)) for i in range(3)]
+        bundle = dict(name=NAME, status="pass", layout=layout, carrier_channels=channels,
+                      dll=dll, descriptor=descriptor,
+                      profile=dict(name=NAME, dll=dll, stereo_channel_request=layout == "stereo"),
+                      parameter_metadata=dict(controls=controls), parameter_maxima=[5] * 3,
+                      control_sweep=[dict(samples=[]) for _ in controls], startup=startup)
+        (maps / entry["file"]).write_text(json.dumps(bundle))
+
+    out = root / "checks"
+
+    def run(expected, *flags, specs=common.specs):
+        (maps / "index.json").write_text(json.dumps(index))
+        proc = subprocess.run([sys.executable, "-S", q.__file__, "--maps", str(maps), "--specs", specs,
+                               "--out", str(out), "offline", "--strip-dir", str(strips), *flags],
+                              env=dict(os.environ, PYTHONPATH=str(root)), capture_output=True, timeout=30)
+        assert b"private diagnostic" not in proc.stdout + proc.stderr
+        assert b"Traceback" not in proc.stderr, proc.stderr
+        assert proc.returncode == expected, (proc.stdout, proc.stderr)
+        assert all("private diagnostic" not in f.read_text() for f in out.rglob("*.json"))
+        return proc
+
+    if os.geteuid() == 0:
+        assert b"unprivileged" in run(2, "--verify-startup").stderr
+        return
+    mono = out / "startup/test-comp-mono.json"
+    run(0, "--verify-startup")
+    assert json.loads(mono.read_text())["result"] == "pass"
+    stereo = out / "startup/test-comp-stereo.json"
+    assert json.loads(stereo.read_text())["result"] == "pass"
+
+    # Replace the previous pass and keep checking later layouts even if a map disappears.
+    first, second = maps / "mono.json", maps / "stereo.json"
+    original = first.read_text()
+    first.unlink()
+    for broken in (None, "{", "{}", '{"control_sweep": "invalid"}'):
+        if broken is not None:
+            first.write_text(broken)
+        stereo.unlink()
+        proc = run(1, "--verify-startup")
+        assert str(maps).encode() not in proc.stdout + proc.stderr
+        assert json.loads(mono.read_text())["result"] == "error"
+        assert json.loads(stereo.read_text())["result"] == "pass"
+        assert json.loads((out / "test-comp.json").read_text())["layouts"]["mono"]["map"]["result"] == "fail"
+
+    data = json.loads(original)
+    del data["carrier_channels"]
+    first.write_text(json.dumps(data))
+    original_stereo = second.read_text()
+    data = json.loads(original_stereo)
+    data["carrier_channels"] = 1
+    second.write_text(json.dumps(data))
+    run(1, "--verify-startup")
+    assert all("channel count differs" in report.read_text() for report in (mono, stereo))
+    first.write_text(original)
+    data["carrier_channels"] = 2
+    data["descriptor"]["configured_input_channels"] = 1
+    second.write_text(json.dumps(data))
+    run(1, "--verify-startup")
+    assert "channel count differs" in stereo.read_text()
+    second.write_text(original_stereo)
+    run(1, "--verify-startup", specs=str(root / "absent-specs"))
+    index["bundles"].pop()
+    key["dll_sha256"] = "other"
+    run(1, "--verify-startup")
+    assert "identity differs" in mono.read_text()
+    key.update(dll_sha256="dll", uad_sdk_sha256="other")
+    run(1, "--verify-startup")
+    assert "SDK differs" in mono.read_text()
+    index["uad_sdk"] = "broken"
+    run(1, "--verify-startup")
+    assert json.loads(mono.read_text())["result"] == "error"
+    assert "emulator setup (ValueError)" in mono.read_text()
+    index["uad_sdk"] = "stopped"
+    run(1, "--verify-startup")
+    assert "startup worker stopped" in mono.read_text()
+    index["uad_sdk"] = "ok"
+    key["uad_sdk_sha256"] = "sdk"
+    data = json.loads((maps / "mono.json").read_text())
+    data["startup"]["formatted"][0] = "changed"
+    (maps / "mono.json").write_text(json.dumps(data))
+    run(1, "--verify-startup")
+    run(0)
+    assert "startup formatted differs" in mono.read_text()
+    assert json.loads(mono.read_text())["result"] == "fail"
+    assert json.loads((out / "test-comp.json").read_text())["layouts"]["mono"]["map"]["result"] == "pass"
+    data["startup"]["shadow"] = {}
+    (maps / "mono.json").write_text(json.dumps(data))
+    run(1, "--verify-startup")
+    assert "carrier construction (ValueError)" in mono.read_text()
+    (root / "generic_capture.py").write_text('raise ImportError("private diagnostic")')
+    run(1, "--verify-startup")
+    assert "dependencies (ImportError)" in mono.read_text()
+    run(0)
+    missing = run(1, "--verify-startup", "--only", "Missing")
+    assert b"No bundle for one or more requested plug-ins" in missing.stderr
+
+
 def main():
     # panel: hidden parameter and unbound element
     assert q.panel_check(SPEC, 3) == ("pass", "3/3")
@@ -125,11 +274,12 @@ def main():
             "failures": {"UAD Broken": {"reasons": {"stereo": "execution blocked"}}}}))
         (specs / "PluginSpec_test_comp.json").write_text(json.dumps(SPEC))
 
-        fake = FakeDaemon()
-        fake.start()
         common = SimpleNamespace(out=str(out), maps=str(maps), specs=str(specs),
                                  uad=None, by="tester", how=q.HOW)
-        q.offline(SimpleNamespace(**vars(common), only=None), q.Recorder(common))
+        check_startup(common)
+        q.offline(SimpleNamespace(**vars(common), only=None, verify_startup=False), q.Recorder(common))
+        fake = FakeDaemon()
+        fake.start()
         args = SimpleNamespace(**vars(common), device="Apollo x4", only=None, layout=None, skip_done=False,
                                signal=False, host="127.0.0.1", port=fake.port)
         q.live(args, q.Recorder(args))

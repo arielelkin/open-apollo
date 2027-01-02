@@ -45,6 +45,30 @@ Nothing here loads a DLL into a process or talks to a device or the network: eve
 runs inside Unicorn, against the user's own `UAD2SDK.dll`. The output is made from UA's code and
 stays on that machine; `tools/check-clean-repo.py` refuses it in the repository.
 
+## Recheck startup offline
+
+From the repository root, use the mapper environment as an unprivileged user with
+your own trusted maps, DLLs, SDK and DSP modules. For example, run
+
+```sh
+python3 tools/plugin-qualify.py --out "$HOME/plugin-checks" offline --verify-startup --only "UAD Pultec EQP-1A"
+```
+
+Omit `--only` to check every indexed bundle. Use `--strip-dir DIR` after `offline` for
+a different Console strip directory. Each layout gets a fresh worker. It builds a
+single insert with default delays, including any staged initialization. This structural
+check excludes live delay compensation and byte comparisons of composed command pages.
+
+The worker starts the daemon’s emulator with the indexed SDK and compares four fields
+against the mapper capture — startup words, ordered events, integer values and formatted
+text. The mapper can run extra family-specific descriptor setup, such as Softube channel
+writes, so a mismatch can reflect a difference in host setup. The check runs without
+an Apollo and says nothing about audio or hardware behavior.
+
+The usual map and panel checks still run. Separate per-layout results go under
+`--out` in `startup/`. With verification enabled, a missing requested bundle, failed
+check or worker error gives a nonzero exit status.
+
 ## How it works
 
 | Stage | Code | What it does |
