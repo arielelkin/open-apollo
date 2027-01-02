@@ -96,6 +96,7 @@ struct ua_audio {
 };
 static struct ua_plugin_host { int mutex; unsigned int n_instances; } host;
 struct ua_device {
+	enum ua_mkii_clock mkii_clock;
 	struct ua_audio audio;
 	int lock, ioctl_sem;
 	bool shutdown, removed, mkii_duplex, mkii_pcm_failed, mkii_prepared;
@@ -1738,6 +1739,19 @@ static void test_active_edits(void)
 
 static void test_send(void)
 {
+	setup_send(NORMAL);
+	u.mkii_clock = UA_MKII_CLOCK_VERIFIED;
+	next_page();
+	check_row("sends revision 1 eligible 0\ndirect monitor off\n");
+	assert(command(3, 1) < 0 && !writes && !posts);
+	setup_panel(NORMAL, true, true, PARKED, LINE_PAIR, MATCHED);
+	u.mkii_clock = UA_MKII_CLOCK_VERIFIED;
+	next_page();
+	check_row("gains mask 3 raw 28 28\nrelays mask 0\nlink eligible 0\n");
+	assert(edit(16, 0) < 0 && edit(20, 1) < 0 && !writes);
+	assert(edit(8, 24) == 1 && writes == 14);
+	assert(edit(1, 120) == 1 && writes == 6);
+
 	setup_send(NORMAL);
 	added = NULL;
 	assert(!ua_mkii_mute_init(&u) && added && !strcmp(added->name, "Twin MkII Mixer"));

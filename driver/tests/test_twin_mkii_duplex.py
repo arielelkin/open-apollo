@@ -298,7 +298,8 @@ def test_mkii_manual_strip_lifecycle():
         'static bool ua_mkii_payload_ready(',
         'static ssize_t mkii_strips_start_store(',
         'static ssize_t mkii_strips_stop_store(')]
-    csrc.build_and_run(PREFIX + r'''
+    clock = csrc.extract(csrc.source('ua_apollo.h'), 'enum ua_mkii_clock {') + ';\n'
+    csrc.build_and_run(PREFIX + clock + r'''
 #include <errno.h>
 #include <sys/types.h>
 #define UA_REG_FPGA_REV 0x2218
@@ -334,6 +335,7 @@ struct host {
 };
 struct ua_device {
 	struct host *host;
+	enum ua_mkii_clock mkii_clock;
 	int lock, shutdown, mkii_pcm_open;
 	bool ready, dsps_connected, mkii_pcm_used, mkii_duplex, mkii_pcm_failed;
 	u32 fpga_rev;
@@ -444,6 +446,11 @@ int main(void)
 	mutex_unlock(&u.lock);
 
 	assert(mkii_strips_stop_store(&dev, NULL, "stop\n", 5) == -EINVAL);
+	u.mkii_clock = UA_MKII_CLOCK_PENDING;
+	assert(STOP() == -EIO && !stops);
+	u.mkii_clock = UA_MKII_CLOCK_FAILED;
+	assert(STOP() == -EIO && !stops);
+	u.mkii_clock = UA_MKII_CLOCK_NEW;
 	/* A stale panel must not prevent a verified stop. */
 	blocked = true;
 	u.mkii_pcm_failed = true;
@@ -493,7 +500,8 @@ def test_mkii_capture_gate():
                                          '#define UA_RB_HP1_VOLUME(', '#define UA_RB_HP_FOCUS_VALID(',
                                          '#define UA_RB_SEL_INPUT(', '#define UA_RB_TALKBACK(',
                                          '#define UA_RB_ALTMON_SEL(')))
-    csrc.build_and_run(PREFIX + r"""
+    clock = csrc.extract(hdr, 'enum ua_mkii_clock {') + ';\n'
+    csrc.build_and_run(PREFIX + clock + r"""
 #include <stddef.h>
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v,x) ((v) = (x))
@@ -530,11 +538,13 @@ struct ua_audio {
 };
 struct ua_device { struct ua_audio audio; u32 mixer_rb_data[40];
                    uint64_t mkii_panel_sample_ns;
+                   enum ua_mkii_clock mkii_clock;
                    bool mkii_duplex;
                    bool mixer_rb_seen, aceface_done, mkii_pcm_failed; };
 """ + macros + '\n'.join(csrc.extract(audio, sig) for sig in (
         'bool ua_mkii_clock_sample(', 'static void ua_clock_lock_update(',
         'static bool ua_mkii_ax_matches(', 'static bool ua_mkii_map_matches(',
+        'static bool ua_mkii_cached_layout(', 'static bool ua_mkii_inputs_ready(',
         'bool ua_mkii_cached_ready(', 'bool ua_mkii_admission_ready(',
         'static bool ua_mkii_check_transport(', 'bool ua_mkii_transport_ready(',
         'bool ua_mkii_running_transport(', 'static bool ua_mkii_pcm_ready(')) + r"""
@@ -562,6 +572,8 @@ int main(void)
 #define REJECT(field,value) do { struct ua_device bad = u; bad.field = value; \
     assert(!ua_mkii_pcm_ready(&bad)); } while (0)
     REJECT(mkii_pcm_failed, true);
+    REJECT(mkii_clock, UA_MKII_CLOCK_PENDING);
+    REJECT(mkii_clock, UA_MKII_CLOCK_FAILED);
     REJECT(audio.dsp_service_running, false);
     REJECT(audio.clock_locked, false);
     REJECT(audio.clock_lock_valid, false);

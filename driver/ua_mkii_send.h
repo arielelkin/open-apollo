@@ -10,7 +10,7 @@ static bool ua_mkii_send_panel(struct ua_device *ua)
 	return s->since && !s->failed && s->generation == ua->mixer_rb_generation &&
 		ua->audio.rb_synced_valid && old[0] == rb[0] && old[2] == rb[2] &&
 		old[3] == rb[3] && old[6] == rb[6] && ua->host && !ua->host->n_instances &&
-		ua_mkii_native_clock(&ua->audio) && s->gain_mask == 3 &&
+		ua_mkii_native_clock(ua) && s->gain_mask == 3 &&
 		ua_mkii_gain_mask(ua) == 3 && ua_mkii_page_ready(ua);
 }
 

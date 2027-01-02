@@ -378,11 +378,45 @@ insmod ./driver/ua_apollo.ko mkii_duplex_bdf="${BDF:?}" input_strips=1 dsp_statu
 
 Module insertion can succeed without binding. Verify `$dev/driver` resolves to `/sys/bus/pci/drivers/ua_apollo`, both strip attributes exist and `/sys/module/ua_apollo/parameters/` matches the profile (booleans Y/N). Confirm memory and bus mastering enabled with no PCI errors. Take N from the single `$dev/sound/cardN`. Set `N` to that number and `card=/proc/asound/card${N:?}`. Check the following files under that card. Recheck the applicable fields after each transition.
 
-- `clock` must show source 0x0c, locked 48000 Hz index 2, firmware 0x00000201 and `rate acks to the DSPs (rate_ack_real=1): 1, last 48000 Hz`. This records one successful send to the rings. Check consumption in `dsp_state` below. Stop on 44.1 kHz or warm ownership. There is no clock conversion step.
+- On a native 48 kHz start, `clock` must show source 0x0c, locked 48000 Hz index 2, firmware 0x00000201, one rate acknowledgment at 48000 Hz and `mkii_clock new confirmed 1 pcm_failed 0`. The count records a send. Check consumption in `dsp_state` below. Stop on warm ownership. Leave the clock alone on this path.
 - `io_map` must show 16 capture and 10 playback channels, respectively 34 and 46 DMA slots. In `mixer_state` require valid advancing readback, both inputs line 1, phantom 0, hiz1 0, link 0 and the parked outputs above.
 - `plugin_host` must show active, both DSPs owned with cold words 0x00001c03 and 0x00000003, five catalog entries, no quarantine, held, awaiting or leaked transactions, bad replies or timeouts. Initially no uploads or allocations.
 - `dsp_state` must show two connected DSPs, no errors and initially idle SDK strips with mask 0x3, virtual 0 and zero passes. For each live command and response ring require sw write, WRITE_PTR, DOORBELL and POSITION equal and below 1024 once settled. Reject unreadable registers or faults.
 - Require both `pcm0c/sub0/status` and `pcm0p/sub0/status` closed, `period_irq` transport 0, both owners idle, irq_dead 0 and no fallbacks. Initially transport_gen and the stop count are both 0. Check module refcnt 0 and no open control, PCM or raw nodes.
+
+### Optional cold start at 44.1 kHz
+
+The shared driver has **software coverage only** for this transition. Keep
+the initial native 48 kHz hardware check separate. The transport still
+supports only 48 kHz. Nothing in probe, PCM open or Console requests a
+conversion.
+
+On a separately approved cold run, a DUO can arrive locked to its internal
+clock at 44.1 kHz while the host is set to 48 kHz. Require all other idle
+checks above before considering a change. The firmware sample must be
+`0x101` with exactly one acknowledgment at 44100 Hz consumed on both rings.
+The host must have no strip pass, open PCM, previous transport, plug-in or
+pending mixer operation. Keep both inputs on LINE with phantom off, MON
+muted at minimum and HP at minimum. Keep the outputs disconnected.
+
+Only the administrator can submit the five bytes `48000` without a newline
+to the matched device's `mkii_clock_48k` attribute. This is a separate
+one-shot operation before strip provisioning. Keep the device connected
+and wait for the request to finish. Cancellation cannot recall a command.
+
+Require a five-byte result. Read the diagnostics again after the request
+returns. Require `mkii_clock verified confirmed 1 pcm_failed 0`, two rate
+acknowledgments with the last at 48000 Hz, firmware `0x201`, both rings
+drained and every other admission check above. The driver also waits for
+fresh panel and descriptor evidence and holds the stopped transport for
+1.5 seconds after the second acknowledgment. Ring progress proves delivery
+to the device only. MIC/LINE, MIC PAD, LINK and direct-send edits remain
+limited to native starts.
+
+On a refusal, interrupted request or uncertain completion, keep the card
+isolated and preserve its diagnostics. Never retry or infer success from
+a later lock. A never-started session has no strip teardown receipt.
+Do not issue strip commands to recover it.
 
 ## Start and use ALSA
 

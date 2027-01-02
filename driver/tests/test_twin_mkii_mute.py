@@ -41,7 +41,7 @@ def test_mkii_mute_on():
             lost.index('spin_unlock_irqrestore(&audio->timer_lock') <
             lost.index('spin_lock_irqsave(&audio->lock') <
             lost.index('snd_pcm_stop_xrun('))
-    defs = ('UA_RB_', 'UA_REG_MIXER_', 'UA_MIXER_RB_WORDS', 'UA_MIXER_BATCH_COUNT',
+    defs = ('UA_RB_', 'UA_MKII_TRANSITIONS', 'UA_REG_MIXER_', 'UA_MIXER_RB_WORDS', 'UA_MIXER_BATCH_COUNT',
             'UA_MIXER_SETTING_STRIDE', 'UA_AX_CTRL_START', 'UA_REG_AX_CONTROL', 'UA_REG_AX_STATUS',
             'UA_PREAMP_PARAM_', 'UA_PREAMP_GAIN_', 'UA_MAX_PREAMP_CH')
     defines = '\n'.join(line for line in header.replace('\\\n', '').splitlines()
@@ -52,6 +52,7 @@ def test_mkii_mute_on():
     definitions = '\n'.join((
         csrc.between(header, '#define UA_MON_PARAM_OUT_PAD_A', '#define UA_BUS_ANALOG_IN'),
         csrc.between(header, 'struct ua_preamp_state {', '/* Monitor section state cache'),
+        csrc.extract(header, 'enum ua_mkii_clock {') + ';',
         csrc.extract(header, 'enum ua_mkii_offer {') + ';',
         csrc.extract(header, 'struct ua_mkii_setting {') + ';',
         csrc.extract(header, 'struct ua_mkii_output {') + ';',
@@ -66,7 +67,7 @@ def test_mkii_mute_on():
                          'static enum hrtimer_restart ua_mkii_lease_expire(')
     commands = csrc.source('ua_mkii_mute.h').replace('#include "ua_mkii_send.h"',
                                                      csrc.source('ua_mkii_send.h'))
-    admission = csrc.extract(audio, 'bool ua_mkii_cached_ready(')
+    admission = csrc.extract(audio, 'static bool ua_mkii_cached_layout(')
     inputs = csrc.between(admission, 'if (rb[0] == U32_MAX', 'return true;')
     csrc.build_and_run(defines + '\n' + csrc.source('tests/twin_mkii_mute.c').replace(
         '/* definitions */', definitions).replace('/* input guards */', inputs).replace('/* functions */', '\n'.join((

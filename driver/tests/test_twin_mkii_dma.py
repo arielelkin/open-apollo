@@ -268,7 +268,8 @@ def test_mkii_mapped_pcm_transport():
         'static void ua_io_map_commit(', 'static void ua_io_map_update_into(',
         'static void ua_io_map_update_locked(', 'static void ua_io_map_connected(',
         'static unsigned int ua_io_map_open_channels(', 'static void ua_io_map_prepare(',
-        'static bool ua_mkii_map_matches(', 'bool ua_mkii_cached_ready(', 'bool ua_mkii_admission_ready(')]
+        'static bool ua_mkii_map_matches(', 'static bool ua_mkii_cached_layout(',
+        'static bool ua_mkii_inputs_ready(', 'bool ua_mkii_cached_ready(', 'bool ua_mkii_admission_ready(')]
     funcs += transport_callbacks(audio)
     funcs += [csrc.extract(audio, sig) for sig in (
         'bool ua_mkii_running_transport(', 'static void ua_audio_poll_transport(',
@@ -295,12 +296,14 @@ def test_mkii_mapped_pcm_transport():
     timer = timer.replace('PCM_FIELDS', fields).replace('int lock;', '''
         int lock;
         bool mixer_rb_seen, aceface_done;
+        enum ua_mkii_clock mkii_clock;
         u64 mkii_panel_sample_ns;
         u32 mixer_rb_data[40];
         bool mkii_prepared, fw_v2;
         u32 irq_mask_hi, irq_mask_lo, fpga_rev;
     ''')
     prefix = '\n'.join((PREFIX, definitions(), defines, models, csrc.source('ua_models_gen.h')))
+    prefix += csrc.extract(header, 'enum ua_mkii_clock {') + ';\n'
     csrc.build_and_run(prefix + r'''
 #include <stdlib.h>
 #define PCM_FIXTURE 1

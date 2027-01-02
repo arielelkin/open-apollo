@@ -112,12 +112,14 @@ static bool ua_mkii_mute_fence(struct ua_device *ua, u64 expires, bool publish)
 	return ok;
 }
 
-#define UA_MKII_TRANSITIONS (BIT(12) | BIT(13))
 #define UA_MKII_LINK_BITS (BIT(2) | BIT(8))
 
-static bool ua_mkii_native_clock(const struct ua_audio *a)
+static bool ua_mkii_native_clock(const struct ua_device *ua)
 {
-	return a->connected && a->mkii_clock_confirmed && a->sample_rate == 48000 &&
+	const struct ua_audio *a = &ua->audio;
+
+	return ua->mkii_clock == UA_MKII_CLOCK_NEW &&
+		a->connected && a->mkii_clock_confirmed && a->sample_rate == 48000 &&
 		a->rate_acked == 48000 && a->clock_source == 0x0c && a->rate_index == 2;
 }
 
@@ -132,7 +134,7 @@ static bool ua_mkii_pair_ready(const struct ua_device *ua, bool unlinking)
 	u32 flags = rb[0];
 	unsigned int ch;
 
-	if (!ua_mkii_native_clock(a) || !ua->host || ua->host->n_instances ||
+	if (!ua_mkii_native_clock(ua) || !ua->host || ua->host->n_instances ||
 	    (rb[3] & UA_MKII_TRANSITIONS) ||
 	    UA_RB_PREAMP_LINK(flags, 0) != UA_RB_PREAMP_LINK(flags, 1) ||
 	    UA_RB_PREAMP_PAD(flags, 0) != UA_RB_PREAMP_PAD(flags, 1) ||
@@ -216,9 +218,9 @@ static u32 ua_mkii_gain_mask(const struct ua_device *ua)
 	return mask;
 }
 
-/* Additional checks on a valid duplex page with both sends off. This
- * cold profile has no clock conversion or physical insert path. The
- * pulse allowance is zero for offers and through initial publication.
+/* Relay edits require native 48 kHz, both sends off and no physical
+ * insert. The pulse allowance is zero for offers and through initial
+ * publication.
  */
 static u32 ua_mkii_relay_mask(const struct ua_device *ua, u32 pulse)
 {
@@ -227,7 +229,7 @@ static u32 ua_mkii_relay_mask(const struct ua_device *ua, u32 pulse)
 	u32 mask = BIT(0) | BIT(1); /* both sources */
 	unsigned int ch;
 
-	if (!ua_mkii_native_clock(a) || (rb[0] & UA_MKII_LINK_BITS) ||
+	if (!ua_mkii_native_clock(ua) || (rb[0] & UA_MKII_LINK_BITS) ||
 	    UA_RB_MON_VOLUME(rb[2]) || !UA_RB_MON_MUTE(rb[2]) ||
 	    UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2]) ||
 	    (rb[3] & UA_MKII_TRANSITIONS & ~pulse))
@@ -327,7 +329,7 @@ void ua_mkii_mute_observe(struct ua_device *ua)
 		(word != 3 && ((old[3] ^ rb[3]) & ~pulse)) ||
 		old[6] != rb[6] || (!pulse && !pair && gain_mask != s->gain_mask);
 	s->gain_mask = gain_mask;
-	if (mkii_direct && (!continuous || gain_mask != 3 || !ua_mkii_native_clock(&ua->audio) ||
+	if (mkii_direct && (!continuous || gain_mask != 3 || !ua_mkii_native_clock(ua) ||
 			    !ua->host || ua->host->n_instances))
 		ua_mkii_send_lost(ua);
 	delta = old[word] ^ rb[word];

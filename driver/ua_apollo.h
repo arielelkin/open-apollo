@@ -840,6 +840,9 @@ static inline bool ua_public_output_mute(u32 pt)
  * UA_IOCTL_GET_HW_READBACK.
  */
 
+/* rb_data[3]: MkII preamp relay transition in progress. */
+#define UA_MKII_TRANSITIONS (BIT(12) | BIT(13))
+
 /* rb_data[0]: Preamp flags, 6-bit stride per channel */
 #define UA_RB_PREAMP_MICLINE(data0, ch)  (((data0) >> ((ch)*6 + 0)) & 1)
 #define UA_RB_PREAMP_PAD(data0, ch)      (((data0) >> ((ch)*6 + 1)) & 1)
@@ -1582,9 +1585,16 @@ struct ua_mkii_lease {
 	bool queued, failed, sealed;
 };
 
+/* Protected by ua->lock. A failed cold request retires this probe. */
+enum ua_mkii_clock {
+	UA_MKII_CLOCK_NEW, UA_MKII_CLOCK_PENDING,
+	UA_MKII_CLOCK_FAILED, UA_MKII_CLOCK_VERIFIED,
+};
+
 struct ua_device {
 	/* Opt-in cold Twin MkII DUO session. Only this endpoint is probed. */
 	bool mkii_duplex;
+	enum ua_mkii_clock mkii_clock;
 	bool mkii_pcm_used, mkii_prepared, mkii_pcm_failed;
 	u64 mkii_panel_arm_ns;    /* previous readback request under ua->lock */
 	u64 mkii_panel_sample_ns; /* earliest possible time of cached snapshot */
@@ -2018,6 +2028,8 @@ enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since, u32 *rel
 bool ua_mkii_mute_sequence(struct ua_device *ua, u32 wr, u32 rd);
 int ua_mkii_mute_init(struct ua_device *ua);
 bool ua_mkii_audio_options_ok(void);
+bool ua_mkii_clock_idle(struct ua_device *ua);
+int ua_audio_mkii_clock_48k(struct ua_device *ua, const char **phase);
 bool ua_mkii_clock_sample(struct ua_device *ua, u32 info);
 bool ua_mkii_admission_ready(struct ua_device *ua, bool parked);
 void ua_audio_fini(struct ua_device *ua);

@@ -15,6 +15,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/sched/signal.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/dma-mapping.h>
@@ -1130,7 +1131,8 @@ static void ua_io_desc_log(struct ua_device *ua, unsigned int dir,
 /*
  * Read both descriptors (ua_io_desc_store() semantics).  Logs a direction
  * when @always_log is set, when it changed, or when a read turned bad.
- * Returns true if either stored descriptor changed.  Caller holds io_lock.
+ * Returns true if either stored descriptor changed. Caller holds ua->lock
+ * then io_lock.
  */
 static bool ua_io_desc_read_locked(struct ua_device *ua, const char *why,
 				   bool always_log)
@@ -1139,6 +1141,7 @@ static bool ua_io_desc_read_locked(struct ua_device *ua, const char *why,
 	bool changed = false;
 	unsigned int dir;
 
+	lockdep_assert_held(&ua->lock);
 	lockdep_assert_held(&audio->io_lock);
 
 	if (atomic_read(&ua->shutdown))
@@ -1150,6 +1153,13 @@ static bool ua_io_desc_read_locked(struct ua_device *ua, const char *why,
 		bool diff;
 
 		ua_io_desc_fetch(ua, dir, &d);
+		/* Do not let a later good notification erase a transient
+		 * failure or a header-only change during conversion.
+		 */
+		if (ua->mkii_clock == UA_MKII_CLOCK_PENDING &&
+		    (!d.valid || !ua_io_desc_same(&d, &audio->io_desc[dir]) ||
+		     memcmp(d.hdr, audio->io_desc[dir].hdr, sizeof(d.hdr))))
+			ua->mkii_clock = UA_MKII_CLOCK_FAILED;
 		diff = ua_io_desc_store(audio, dir, &d);
 		changed |= diff;
 		if (always_log || diff || (audio->io_desc_bad[dir] && !was_bad))
@@ -2050,6 +2060,13 @@ static void ua_clock_lock_update(struct ua_device *ua, u32 rate_info)
 	struct ua_audio *audio = &ua->audio;
 	bool locked;
 
+	/* A single optional dropout at 44.1 kHz is allowed. Once at
+	 * 48 kHz, even one bad sample before the DSP ACK is terminal.
+	 */
+	if (ua->mkii_clock == UA_MKII_CLOCK_PENDING &&
+	    rate_info != audio->last_rate_info && rate_info != 0x201 &&
+	    !(audio->last_rate_info == 0x101 && rate_info == 0x100))
+		ua->mkii_clock = UA_MKII_CLOCK_FAILED;
 	ua_mkii_clock_sample(ua, rate_info);
 	if (rate_info == 0xFFFFFFFF)
 		return;
@@ -4862,10 +4879,8 @@ static bool ua_mkii_map_matches(const struct ua_chan_map *map, bool playback)
 	return true;
 }
 
-/* Shared geometry, clock and physical exclusions. Each caller must also
- * check LINK for its scope before admitting the page.
- */
-bool ua_mkii_cached_ready(struct ua_device *ua)
+/* The cold 44.1 and 48 kHz sessions require the same map and exclusions. */
+static bool ua_mkii_cached_layout(struct ua_device *ua)
 {
 	struct ua_audio *a = &ua->audio;
 	const u32 *rb = ua->mixer_rb_data;
@@ -4874,7 +4889,6 @@ bool ua_mkii_cached_ready(struct ua_device *ua)
 	lockdep_assert_held(&ua->lock);
 	if (ua->mkii_pcm_failed || !ua->mixer_rb_seen || !ua->aceface_done ||
 	    !READ_ONCE(a->dsp_service_running) ||
-	    !a->clock_lock_valid || !a->clock_locked || a->last_rate_info != 0x201 ||
 	    !a->io_ready || a->io_layout_stale || !a->io_map_active ||
 	    a->io_map_rate != 48000 || a->ax_fault_latch || a->buf_frame_size != 8192 ||
 	    a->io_desc_bad[UA_DIR_REC] || a->io_desc_bad[UA_DIR_PLAY] ||
@@ -4893,14 +4907,23 @@ bool ua_mkii_cached_ready(struct ua_device *ua)
 	return true;
 }
 
-/* Provisioning, open and prepare always require independent inputs, even
- * when joining a running peer. Only cold provisioning requires parking.
- */
-bool ua_mkii_admission_ready(struct ua_device *ua, bool parked)
+/* Each caller must also check LINK for its scope before admitting the page. */
+bool ua_mkii_cached_ready(struct ua_device *ua)
+{
+	struct ua_audio *a = &ua->audio;
+
+	lockdep_assert_held(&ua->lock);
+	return (ua->mkii_clock == UA_MKII_CLOCK_NEW ||
+		ua->mkii_clock == UA_MKII_CLOCK_VERIFIED) &&
+		a->clock_lock_valid && a->clock_locked && a->last_rate_info == 0x201 &&
+		ua_mkii_cached_layout(ua);
+}
+
+static bool ua_mkii_inputs_ready(struct ua_device *ua, bool parked)
 {
 	const u32 *rb = ua->mixer_rb_data;
 
-	if (!ua_mkii_cached_ready(ua) || UA_RB_PREAMP_LINK(rb[0], 0) || UA_RB_PREAMP_LINK(rb[0], 1))
+	if (UA_RB_PREAMP_LINK(rb[0], 0) || UA_RB_PREAMP_LINK(rb[0], 1))
 		return false;
 	/* The service cannot refresh the panel while prepare holds ua->lock. */
 	if (!parked)
@@ -4913,6 +4936,14 @@ bool ua_mkii_admission_ready(struct ua_device *ua, bool parked)
 		!UA_RB_MON_DIM(rb[2]) && !UA_RB_MON_MONO(rb[2]) &&
 		!UA_RB_HP1_VOLUME(rb[2]) && !UA_RB_TALKBACK(rb[6]) &&
 		!UA_RB_ALTMON_SEL(rb[6]);
+}
+
+/* Provisioning, open and prepare always require independent inputs, even
+ * when joining a running peer. Only cold provisioning requires parking.
+ */
+bool ua_mkii_admission_ready(struct ua_device *ua, bool parked)
+{
+	return ua_mkii_cached_ready(ua) && ua_mkii_inputs_ready(ua, parked);
 }
 
 static bool ua_mkii_check_transport(struct ua_device *ua, bool running)
@@ -6088,6 +6119,125 @@ static void ua_audio_hi_from_hi(struct ua_device *ua, unsigned int rate)
 #define UA_RATE_POLL_MS		25
 #define UA_RATE_POLL_MAX_MS	4000
 #define UA_RATE_ACK_HOLD_MS	1500
+
+static bool ua_mkii_clock_panel(struct ua_device *ua)
+{
+	const u32 *rb = ua->mixer_rb_data;
+
+	return ua_mkii_cached_layout(ua) && ua_mkii_inputs_ready(ua, true) &&
+		!(rb[3] & UA_MKII_TRANSITIONS) &&
+		UA_RB_PREAMP_MICLINE(rb[0], 0) && UA_RB_PREAMP_MICLINE(rb[0], 1);
+}
+
+/* Recheck after the PCI reads. The service cannot replace the panel
+ * under ua->lock, but its age and the teardown fence can both change.
+ */
+static bool ua_mkii_clock_current(struct ua_device *ua)
+{
+	struct ua_audio *a = &ua->audio;
+	unsigned long flags;
+	bool blocked;
+
+	spin_lock_irqsave(&a->timer_lock, flags);
+	blocked = a->mkii_mute_stopped || ua_mkii_lease_blocked_locked(ua);
+	spin_unlock_irqrestore(&a->timer_lock, flags);
+	return !blocked && !atomic_read(&ua->shutdown) && !atomic_read(&ua->pause_mask) &&
+		!READ_ONCE(ua->removed) && ua->mkii_clock == UA_MKII_CLOCK_PENDING &&
+		!signal_pending(current) && ua_mkii_clock_panel(ua);
+}
+
+/* Never accept the last valid map in place of a failed descriptor read. */
+static bool ua_mkii_clock_map(struct ua_device *ua)
+{
+	struct ua_audio *a = &ua->audio;
+	bool valid;
+
+	if (!ua_mkii_clock_current(ua))
+		return false;
+	mutex_lock(&a->io_lock);
+	valid = !ua_io_desc_read_locked(ua, "idle clock", false) &&
+		!a->io_desc_bad[UA_DIR_REC] && !a->io_desc_bad[UA_DIR_PLAY] &&
+		ua->mkii_clock == UA_MKII_CLOCK_PENDING && !atomic_read(&ua->shutdown);
+	mutex_unlock(&a->io_lock);
+	return valid;
+}
+
+/* The sysfs group pins this request across sleeps. Let the normal DSP
+ * service consume notifications and sample both lock and panel. Require
+ * a page armed after each command, not just an old page drained later.
+ * No retry, reconnect, strip construction or transport operation here.
+ */
+int ua_audio_mkii_clock_48k(struct ua_device *ua, const char **phase)
+{
+	struct ua_audio *a = &ua->audio;
+	u64 generation, since, deadline;
+	int ret;
+
+	lockdep_assert_held(&ua->lock);
+	*phase = "preflight";
+	if (!rate_ack_real || !post_start_clock || adopt_fw_rate || rate_change ||
+	    a->clock_source != UA_CLOCK_INTERNAL || a->rate_index != UA_RATE_48000 ||
+	    a->sample_rate != 48000 || !(a->fw_rate_mask & BIT(UA_RATE_48000)) ||
+	    !(a->clock_src_mask & BIT(UA_CLOCK_INTERNAL)) ||
+	    (a->clock_src_mask == 0xffff && a->fw_rate_mask == 0xff) ||
+	    !a->clock_lock_valid || !a->clock_locked || a->clock_lock_changes ||
+	    a->clock_ack_last || a->mkii_clock_confirmed || a->last_rate_info != 0x101 ||
+	    a->rate_ack_sent != 1 || a->rate_acked != 44100 ||
+	    !ua_mkii_clock_idle(ua) || !ua_mkii_clock_map(ua) ||
+	    ua_read(ua, UA_REG_NOTIF_RATE_INFO) != 0x101 || !ua_mkii_clock_current(ua))
+		return -EBUSY;
+
+	*phase = "clock acknowledgment";
+	deadline = ktime_get_boottime_ns() + UA_RATE_POLL_MAX_MS * NSEC_PER_MSEC;
+	ret = ua_audio_clock_change_locked(ua, (UA_RATE_48000 << 8) | UA_CLOCK_INTERNAL);
+	if (ret)
+		return ret;
+
+	*phase = "firmware lock and panel readback";
+	since = ktime_get_boottime_ns();
+	generation = ua->mixer_rb_generation;
+	for (;;) {
+		mutex_unlock(&ua->lock);
+		msleep(UA_RATE_POLL_MS);
+		mutex_lock(&ua->lock);
+		if (atomic_read(&ua->shutdown) || !READ_ONCE(a->dsp_service_running))
+			return -ENODEV;
+		if (signal_pending(current))
+			return -EINTR;
+		if (ua->mkii_clock != UA_MKII_CLOCK_PENDING)
+			return -EIO;
+		if (ktime_get_boottime_ns() >= deadline)
+			return -ETIMEDOUT;
+		if (a->last_rate_info == 0x201 && ua->mixer_rb_generation != generation &&
+		    ua->mkii_panel_sample_ns >= since)
+			break;
+	}
+	if (!a->clock_lock_valid || !a->clock_locked ||
+	    a->rate_ack_sent != 1 || a->rate_acked != 44100 ||
+	    !ua_mkii_clock_idle(ua) || !ua_mkii_clock_map(ua) ||
+	    ua_read(ua, UA_REG_NOTIF_RATE_INFO) != 0x201 ||
+	    !ua_mkii_clock_current(ua) || ktime_get_boottime_ns() >= deadline)
+		return -EIO;
+
+	*phase = "DSP acknowledgment";
+	ret = ua_audio_rate_ack_send(ua, 48000, "MkII idle clock");
+	if (ret)
+		return ret;
+
+	*phase = "post-ack verification";
+	since = ktime_get_boottime_ns();
+	generation = ua->mixer_rb_generation;
+	mutex_unlock(&ua->lock);
+	msleep(UA_RATE_ACK_HOLD_MS);
+	mutex_lock(&ua->lock);
+	if (signal_pending(current) || !ua_mkii_clock_idle(ua) ||
+	    !a->clock_lock_valid || !a->clock_locked || a->last_rate_info != 0x201 ||
+	    a->rate_ack_sent != 2 || a->rate_acked != 48000 ||
+	    ua->mixer_rb_generation == generation || ua->mkii_panel_sample_ns < since ||
+	    !ua_mkii_clock_map(ua) || ua_mkii_link_failure(ua) || !ua_mkii_clock_current(ua))
+		return -EIO;
+	return 0;
+}
 
 /*
  * One DSP service step while ua->lock is held through a long wait (the
@@ -9209,8 +9359,11 @@ void ua_mixer_sync_readback(struct ua_device *ua)
 	unsigned int ch, n, i;
 	char name[44];
 
-	if (ua->mkii_duplex)
+	if (ua->mkii_duplex) {
+		if (ua->mkii_clock == UA_MKII_CLOCK_PENDING && !ua_mkii_clock_panel(ua))
+			ua->mkii_clock = UA_MKII_CLOCK_FAILED;
 		ua_mkii_mute_observe(ua);
+	}
 
 	/*
 	 * Words 38/39 guard the snapshot: the Mixer Engine (CMxMixer::
@@ -10388,6 +10541,21 @@ static void ua_clock_proc_read(struct snd_info_entry *entry,
 	snd_iprintf(buf, "rate acks to the DSPs (rate_ack_real=%d): %u, last %u Hz\n",
 		    rate_ack_real, audio->rate_ack_sent, audio->rate_acked);
 	snd_iprintf(buf, "adopt_fw_rate=%d\n", adopt_fw_rate);
+	if (ua->mkii_duplex) {
+		static const char * const states[] = {
+			[UA_MKII_CLOCK_NEW] = "new",
+			[UA_MKII_CLOCK_PENDING] = "pending",
+			[UA_MKII_CLOCK_FAILED] = "failed",
+			[UA_MKII_CLOCK_VERIFIED] = "verified",
+		};
+
+		/* A late lock cannot repair a failed conversion or lost PCM. */
+		mutex_lock(&ua->lock);
+		snd_iprintf(buf, "mkii_clock %s confirmed %u pcm_failed %u\n",
+			    states[ua->mkii_clock], audio->mkii_clock_confirmed,
+			    READ_ONCE(ua->mkii_pcm_failed));
+		mutex_unlock(&ua->lock);
+	}
 
 	snd_iprintf(buf, "\nAX_CONTROL fault flags: bit 7 seen %u times, bit 8 seen %u times (latched now: 0x%x)\n",
 		    audio->ax_fault_count[0], audio->ax_fault_count[1],
