@@ -55,7 +55,7 @@ static long delay(struct ua_plugin_delay *q)
 static struct ua_plugin_delay query(void)
 {
     struct ua_plugin_delay q={0}; q.struct_size=sizeof(q);
-    assert(delay(&q)==0); return q;
+    assert(delay(&q)==0 && q.flags==0); return q;
 }
 static void long_delay(struct ua_plugin_delay *q)
 {
@@ -94,6 +94,7 @@ int main(void)
     for(unsigned int i=0;i<4;i++) assert(q.record[i]==200 && !q.monitor[i] && q.capacity[i]==256);
     assert(start(&file_a,0x00200000,1,&insert)==0);
     long_delay(&q); assert(delay(&q)==0);
+    assert(q.flags==7 && q.epoch==host.epoch && q.generation==9 && q.input_mask==15);
     assert(delay_writes==12);
     for(unsigned int i=0;i<4;i++) {
         assert(delay_words[i][11]==1000-i && delay_words[i][3]==i);
@@ -103,6 +104,7 @@ int main(void)
     q=query(); assert(q.record[0]==1000 && q.capacity[0]==2048);
     q.flags=1; q.record[0]=500;
     assert(delay(&q)==0 && q.monitor[3]==3 && q.capacity[0]==2048);
+    assert(q.flags==1 && q.epoch==host.epoch && q.generation==9 && q.input_mask==15);
     q.flags=7;
     memset(q.record,0,sizeof(q.record)); memset(q.monitor,0,sizeof(q.monitor));
     memset(q.capacity,0,sizeof(q.capacity));

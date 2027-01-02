@@ -67,6 +67,7 @@ def test_each_field_mask_places_four_samples_in_header_defined_offsets(mask):
 
 
 @pytest.mark.parametrize('kwargs', [
+    {'record': (200, 200)},
     {'record': (1, 2, 3)}, {'monitor': (0,) * 5}, {'capacity': ()},
     {'record': (False, 1, 2, 3)}, {'monitor': (-1, 0, 0, 0)},
     {'capacity': (1 << 32, 0, 0, 0)}, {'record': (1.0, 0, 0, 0)},
@@ -114,7 +115,7 @@ def test_any_ioctl_error_preserves_exception_and_invalidates_without_retry(error
     assert len(io.calls) == count
 
 
-@pytest.mark.parametrize('corrupt', [(0, 71), (2, 0), (4, 7)])
+@pytest.mark.parametrize('corrupt', [(0, 71), (1, 1), (2, 0), (4, 7)])
 def test_malformed_identity_reply_invalidates_session(corrupt):
     io = DelayIoctl(generation=1)
     io.corrupt = corrupt
@@ -125,6 +126,22 @@ def test_malformed_identity_reply_invalidates_session(corrupt):
     with pytest.raises(OSError) as caught:
         driver.strip_delays()
     assert caught.value.errno == errno.ESTALE and len(io.calls) == 1
+
+
+@pytest.mark.parametrize("generation,corrupt", [
+    (0, (2, 1)), (0, (3, 1)), (17, (3, 0)), (17, (1, 0)),
+])
+def test_update_cannot_confirm_a_different_strip_pass(generation, corrupt):
+    io = DelayIoctl(generation=generation)
+    driver = PluginDriver(19, ioctl=io)
+    current = driver.strip_delays()
+    io.corrupt = corrupt
+    with pytest.raises(OSError) as caught:
+        driver.strip_delays(current, monitor=(0,) * 4)
+    assert caught.value.errno == errno.EPROTO
+    with pytest.raises(OSError) as caught:
+        driver.strip_delays()
+    assert caught.value.errno == errno.ESTALE and len(io.calls) == 2
 
 
 def test_delay_wire_layout_matches_compiled_driver_header(tmp_path):

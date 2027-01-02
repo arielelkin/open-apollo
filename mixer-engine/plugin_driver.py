@@ -208,8 +208,11 @@ class PluginDriver:
                 self._valid = False
                 raise
             reply = STRIP_DELAYS.unpack(buf)
-            if (reply[0] != STRIP_DELAYS.size or not reply[2]
-                    or reply[4] != 15):
+            # Queries discover the pass. Updates must confirm that same
+            # pass, even when both sets of strips have identical delays.
+            if (reply[0] != STRIP_DELAYS.size or reply[1] != fields[1]
+                    or not reply[2] or reply[4] != 15
+                    or (previous is not None and reply[2:4] != (previous.epoch, previous.generation))):
                 self._valid = False
                 raise OSError(errno.EPROTO, 'invalid retained strip identity')
             return StripDelays(reply[2], reply[3], tuple(reply[5:9]),
