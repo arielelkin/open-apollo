@@ -9,6 +9,7 @@ coordinator. No handles, DSP results, or parameters are generated.
 import copy
 import logging
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -191,7 +192,8 @@ class PluginTransactions:
         self._lock = RLock()
         self._owner_thread = get_ident()
         self._busy = False
-        self._current_leases = {}  # Only successful coordinator publication establishes authority.
+        # Only successful publication establishes the (owned handle, optional load ID) pair.
+        self._current_leases = {}
 
     @contextmanager
     def owned_by_current_thread(self):
@@ -225,7 +227,7 @@ class PluginTransactions:
             p = self.publisher
             if self._busy or self.quarantined or not p.connected:
                 return None
-            lease = self._current_leases.get(slot)
+            lease, _ = self._current_leases.get(slot, (None, None))
             if (
                 type(lease) is not OwnedHandle
                 or lease.owner != p.owner
@@ -403,7 +405,10 @@ class PluginTransactions:
             )
         try:
             self._validate_identity(slot, name, prepared)
-            transaction = self.publisher.stage(slot, prepared.loaded)
+            # Driver handles can be recycled, and chain serials restart on reattach.
+            native = getattr(self.backend, "native_single_insert", False) is True
+            load_id = uuid.uuid4().hex if native else None
+            self.publisher.stage(slot, prepared.loaded, load_id=load_id)
             sealed_identity = copy.deepcopy(
                 (prepared.loaded, prepared.previous)
             )
@@ -437,7 +442,7 @@ class PluginTransactions:
             # beside the daemon's event loop, which keeps its views current meanwhile.
             # Validation already passed before activating.
             events = self.publish_on(
-                lambda: self.publisher.stage(slot, prepared.loaded).commit(
+                lambda: self.publisher.stage(slot, prepared.loaded, load_id=load_id).commit(
                     fault=self.publication_fault
                 )
             )
@@ -445,7 +450,7 @@ class PluginTransactions:
             return self._rollback(
                 prepared, f"Publication failed: {type(exc).__name__}"
             )
-        self._current_leases[slot] = copy.deepcopy(prepared.loaded.handle)
+        self._current_leases[slot] = (copy.deepcopy(prepared.loaded.handle), load_id)
         session = (
             prepared.loaded.handle.owner,
             prepared.loaded.handle.generation,
@@ -618,7 +623,7 @@ class PluginTransactions:
             )
         return TransactionResult(committed=True, events=tuple(events))
 
-    def control(self, slot, field, value):
+    def control(self, slot, field, value, *, if_plugin=None):
         """Apply only through a coordinator-owned lease and authoritative readback.
 
         Backend prepare_control MUST be side-effect-free, including failures.
@@ -638,11 +643,11 @@ class PluginTransactions:
                 )
             self._busy = True
             try:
-                return self._control(slot, field, value)
+                return self._control(slot, field, value, if_plugin)
             finally:
                 self._busy = False
 
-    def _control(self, slot, field, value):
+    def _control(self, slot, field, value, if_plugin):
         from plugin_publication import ControlReadback
         import math
         import re
@@ -676,7 +681,15 @@ class PluginTransactions:
             valid = False
         if not valid:
             return TransactionResult("openapollo.invalid_plugin_value")
-        lease = self._current_leases.get(slot)
+        lease, load_id = self._current_leases.get(slot, (None, None))
+        # Check under the transaction lock, after dequeue and before any adapter call.
+        if if_plugin is not None and (
+            field == "Power" or if_plugin != load_id
+            or any(view.get_value(slot + "/PluginLoadId") != load_id
+                   or view.get_value(slot + "/Power") is not True
+                   for view in (p.state, p.helper))
+        ):
+            return TransactionResult("openapollo.stale_plugin")
         if lease is None or (lease.owner, lease.generation) != (
             p.owner,
             p.generation,

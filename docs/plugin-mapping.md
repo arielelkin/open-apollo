@@ -96,6 +96,22 @@ python3 tools/oa-daemon-client.py --port 4710 set /devices/0/inputs/0/effects/0/
 python3 tools/oa-daemon-client.py --port 4710 watch /devices/0/inputs/0/effects/0/parameters/3/StringValue
 ```
 
+For edits bound to a particular load, read the powered slot recursively over TCP while
+`/NativePluginHosting` is true. Its read-only `PluginLoadId` is a runtime string of 32 lowercase
+hex digits, renewed on each load and cleared on unload. Older engines ignore unknown queries,
+so require a fresh ID on the same connection before sending a guarded SET. For example,
+
+```text
+set /devices/0/inputs/0/effects/0/parameters/3/NormalizedValue/value?if_plugin=<PluginLoadId>&func_id=7 0.5
+```
+
+Use one `if_plugin` per `NormalizedValue` or `StepValue` SET. The daemon checks the lease at
+execution and rejects stale guards with `openapollo.stale_plugin`. A newer queued edit from the
+same client for the same parameter and load can replace an earlier one. The earlier request
+receives `openapollo.superseded` and does not execute. Never retry unguarded.
+The `func_id` reply echoes the request. Read the slot again for confirmed, possibly quantized
+or coupled values. Ordinary SETs and saved insert restoration remain unguarded.
+
 Each change becomes a plan: the writes, the exact words to read back, the display text, the
 proposed state. The state is accepted only when the hardware readback matches, so a refused value
 shows up as an error in `journalctl --user -u ua-mixer-daemon`, never as a silently wrong knob.

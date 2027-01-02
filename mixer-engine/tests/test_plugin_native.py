@@ -1,4 +1,5 @@
 """Native adapter and real daemon dispatch over synthetic, socket-free I/O."""
+import asyncio
 import copy
 import errno
 import json
@@ -428,6 +429,96 @@ def test_queued_parameter_sets_keep_only_the_newest_value():
     assert [a.get('parameters', {}).get('func_id') for a in answers] == [9]
 
 
+def test_busy_drags_coalesce_per_client_and_load_without_blocking_another_track():
+    state, helper, _, provider, _, tx = model()
+    daemon = MixerDaemon(state, None, helper_tree=helper, plugin_transactions=tx)
+    assert tx.load(SLOT, provider.name).committed
+    load_id = state.get_value(SLOT + '/PluginLoadId')
+    knob = SLOT + '/' + FIELD
+    other = '/devices/0/inputs/0/effects/0/' + FIELD
+    writer = MemoryWriter()
+    panel, legacy = MixerClient(None, writer), MixerClient(None, MemoryWriter())
+    daemon._native_busy = True
+    for i in range(100):
+        daemon._dispatch(legacy, f'set {other} {i/100}')
+        suffix = '/value' if i % 2 else ''
+        daemon._dispatch(panel, f'set {knob}{suffix}?if_plugin={load_id}&func_id={i} {i/100}')
+    daemon._dispatch(legacy, 'set /Mute/value true')
+    assert [(cmd.path, cmd.value) for _, cmd in daemon._native_waiting] == [
+        (other, .99), (knob + '/value', .99), ('/Mute/value', True)]
+    answers = [json.loads(frame.rstrip(b'\0')) for frame in writer.frames]
+    assert [a['parameters']['func_id'] for a in answers] == list(range(99))
+    assert all(a['error'] == 'openapollo.superseded' and 'data' not in a
+               and a['parameters']['if_plugin'] == load_id for a in answers)
+
+
+def test_queued_edits_preserve_same_slot_load_boundaries_and_client_ownership():
+    state, helper, _, provider, _, tx = model()
+    daemon = MixerDaemon(state, None, helper_tree=helper, plugin_transactions=tx)
+    assert tx.load(SLOT, provider.name).committed
+    guard = state.get_value(SLOT + '/PluginLoadId')
+    knob = SLOT + '/' + FIELD
+    a, b = [MixerClient(None, MemoryWriter()) for _ in range(2)]
+    daemon._native_busy = True
+    for client, command in [
+        (a, f'{knob}?if_plugin={guard} 0.1'),
+        (b, f'{knob}?if_plugin={guard} 0.2'),
+        (a, f'{SLOT}/EffectName/value ""'),
+        (b, f'{knob}?if_plugin={guard} 0.3'),
+        (b, f'{knob} 0.4'),
+        (a, f'{SLOT}/EffectName "{provider.name}"'),
+        (b, f'{knob} 0.5'),
+    ]:
+        daemon._dispatch(client, 'set ' + command)
+    assert [cmd.value for _, cmd in daemon._native_waiting] == [
+        .1, .2, '', .3, .4, provider.name, .5]
+
+
+def test_worker_rechecks_guard_after_same_name_swap_and_preserves_queue_order():
+    from test_plugin_native_swap import fixture
+    a, _, state, driver, backend, tx = fixture()
+    daemon = MixerDaemon(state, None, helper_tree=tx.publisher.helper, plugin_transactions=tx)
+    writers = [MemoryWriter(), MemoryWriter()]
+    panel, legacy = [MixerClient(None, w) for w in writers]
+    path = SLOT + '/' + FIELD + '/value'
+    previous = state.get_value(SLOT + '/PluginLoadId')
+    backend.prepare_control = Mock(wraps=backend.prepare_control)
+
+    async def drain():
+        while daemon._native_busy:
+            await asyncio.sleep(.001)
+
+    async def race():
+        daemon._dispatch(legacy, f'set {SLOT}/EffectName/value?func_id=1 "{a.name}"')
+        assert daemon._native_busy
+        daemon._dispatch(panel, f'set {path}?if_plugin={previous}&func_id=2 0.9')
+        await asyncio.wait_for(drain(), 5)
+        assert driver.instances == {2: 50}
+        backend.prepare_control.assert_not_called()
+        current = state.get_value(SLOT + '/PluginLoadId')
+        assert current and current != previous
+        daemon._dispatch(legacy, f'set {path}?func_id=3 0.1')
+        daemon._dispatch(legacy, f'set {path}?func_id=4 0.2')
+        daemon._dispatch(panel, f'set {path}?if_plugin={current}&func_id=5 0.3')
+        daemon._dispatch(panel, f'set {path}?if_plugin={previous}&func_id=6 0.4')
+        daemon._dispatch(legacy, f'set {path}?func_id=7 0.5')
+        await asyncio.wait_for(drain(), 5)
+
+    try:
+        asyncio.run(race())
+    finally:
+        if daemon._native_executor:
+            daemon._native_executor.shutdown()
+    assert [call.args[-1] for call in backend.prepare_control.call_args_list] == [.1, .2, .3, .5]
+    responses = [json.loads(frame.rstrip(b'\0')) for w in writers for frame in w.frames]
+    assert sorted(r['parameters']['func_id'] for r in responses) == list(range(1, 8))
+    assert [(r['parameters']['func_id'], r['error']) for r in responses if 'error' in r] == [
+        (2, 'openapollo.stale_plugin'), (6, 'openapollo.stale_plugin')]
+    daemon._dispatch(legacy, 'set /UndoRedo/value?func_id=8 0')
+    assert json.loads(writers[1].frames[-1].rstrip(b'\0'))['error']
+    assert driver.instances == {2: 50}
+
+
 def test_observations_read_one_run_per_service():
     class Spans:
         def __init__(self):
@@ -462,6 +553,7 @@ def test_saved_inserts_load_again_with_their_values():
                          plugin_remote_backend=backend, plugin_hosting=True)
     state._deferred_saved.update({
         SLOT + '/EffectName/value': provider.name,
+        SLOT + '/PluginLoadId/value': '0' * 32,
         SLOT + '/parameters/0/NormalizedValue/value': 0.75,
         SLOT + '/Power/value': True,
     })
@@ -470,6 +562,8 @@ def test_saved_inserts_load_again_with_their_values():
     daemon.restore_native_inserts = True
     daemon._native_restore_inserts()
     assert state.get_value(SLOT + '/EffectName') == provider.name
+    assert state.get_value(SLOT + '/PluginLoadId') not in (None, '', '0' * 32)
+    assert SLOT + '/PluginLoadId/value' not in state._dirty | state._deferred_saved
     assert state.get_value(SLOT + '/' + FIELD) == 0.75 and driver.word == 75
     assert state._dirty[SLOT + '/parameters/0/NormalizedValue/value'] == 0.75
     calls = list(driver.calls)

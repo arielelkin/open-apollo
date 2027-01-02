@@ -12,6 +12,7 @@ from plugin_transactions import (
     PrepareControlOutcome,
     ApplyControlOutcome,
     RestoreControlOutcome,
+    RetireOutcome,
     Outcome,
 )
 from plugin_lifecycle import PluginLifecycle
@@ -96,6 +97,41 @@ class Controls(unittest.TestCase):
             ("parameters/0/StepValue", 2),
         ]:
             self.assertFalse(c.control(f.slot, field, value).committed)
+        self.assertEqual(b.calls, [])
+
+    def test_guard_belongs_to_the_coordinator_even_when_handle_repeats(self):
+        f, s, h, p, b, c = self.model(False)
+        b.native_single_insert = True
+        b.retire = lambda slot, lease: RetireOutcome(Outcome.CONFIRMED, lease, retired=True)
+        path = f.slot + "/PluginLoadId"
+        field = "parameters/0/NormalizedValue"
+        s.get_prop_dict(f.slot + "/Latency")["readonly"] = True
+        first = c.load(f.slot, "fixture")
+        previous = s.get_value(path)
+        self.assertTrue(previous and s.is_readonly(path))
+        self.assertTrue(s.is_readonly(f.slot + "/Latency"))
+        self.assertNotIn("readonly", s.get_prop_dict(f.slot + "/Power"))
+        self.assertTrue(h._resolve(f.slot)["properties"]["PluginLoadId"]["read_only"])
+        self.assertEqual(first.events[-1], (f.slot + "/EffectInstance/value", 42))
+        self.assertTrue(c.unload(f.slot).committed)
+        for view in (s, h):
+            self.assertEqual(view.get_value(path), "")
+        self.assertTrue(c.load(f.slot, "fixture").committed)
+        current = s.get_value(path)
+        self.assertTrue(current and current != previous)
+        self.assertEqual(h.get_value(path), current)
+        self.assertEqual(s.get_value(f.slot + "/EffectInstance"), 42)
+        b.calls.clear()
+        self.assertEqual(c.control(f.slot, field, .6, if_plugin=previous).error,
+                         "openapollo.stale_plugin")
+        s.get_prop_dict(f.slot + "/Power")["value"] = False
+        self.assertTrue(c.control(f.slot, field, .6, if_plugin=current).error)
+        s.get_prop_dict(f.slot + "/Power")["value"] = True
+        # Matching captured trees alone cannot establish the lease.
+        s.get_prop_dict(path)["value"] = previous
+        self.assertTrue(c.control(f.slot, field, .6, if_plugin=current).error)
+        h._resolve(f.slot)["properties"]["PluginLoadId"]["value"] = previous
+        self.assertTrue(c.control(f.slot, field, .6, if_plugin=previous).error)
         self.assertEqual(b.calls, [])
 
     def test_apply_and_publication_failure_restore_no_tree_mutation(self):

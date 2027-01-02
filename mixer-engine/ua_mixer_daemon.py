@@ -77,7 +77,7 @@ from commands import (CommandEngine, ERR_FAILED, parse_cmdparams,
                       refused_set)
 from enabled_meta import install as install_enabled_meta
 from session_dirty import SessionDirty
-from plugin_lifecycle import PluginLifecycle, PluginResult, is_plugin_slot_path
+from plugin_lifecycle import PluginLifecycle, PluginResult, is_plugin_slot_path, plugin_slot_from_path
 from plugin_remote import PluginRemote
 from native_carrier import DSP_INPUTS
 import plugin_license
@@ -3528,7 +3528,13 @@ class MixerDaemon:
             # Merge "parameters" dict if present
             params = msg.get("parameters")
             if params and isinstance(params, dict):
-                raw_params.update({k: str(v) for k, v in params.items()})
+                for key, param in params.items():
+                    # A URL guard cannot be overridden by a second, framed one.
+                    if verb == "set" and key == "if_plugin" and (
+                            key in raw_params or not isinstance(param, str)):
+                        raw_params[key] = ""
+                    else:
+                        raw_params[key] = str(param)
 
             return Command(
                 verb=verb,
@@ -3721,7 +3727,6 @@ class MixerDaemon:
             import concurrent.futures
             self._native_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="native-plugin")
-        from plugin_lifecycle import plugin_slot_from_path
         slot = plugin_slot_from_path(path)
         loading = (path.removesuffix("/value").endswith("/EffectName")
                    and isinstance(cmd.value, str) and cmd.value != "")
@@ -3750,7 +3755,8 @@ class MixerDaemon:
             transactions.publish_on = on_loop
             try:
                 with transactions.owned_by_current_thread():
-                    return self.plugin_lifecycle.handle(path, cmd.value)
+                    return self.plugin_lifecycle.handle(
+                        path, cmd.value, if_plugin=resp_params.get("if_plugin"))
             finally:
                 transactions.publish_on = inline
 
@@ -3808,11 +3814,20 @@ class MixerDaemon:
         path = cmd.path
         if path.lower() == "/sleep":
             path = "/Sleep"
+        resp_params = dict(cmd.raw_params) if cmd.raw_params else {}
+        guarded = "if_plugin" in resp_params
+        if guarded and (
+                not isinstance(resp_params["if_plugin"], str)
+                or not re_mod.fullmatch(r"[a-f0-9]{32}", resp_params["if_plugin"])
+                or not _NATIVE_PARAMETER_SET.fullmatch(path.removesuffix("/value"))
+                or not self.plugins_enabled or self._native_plugin_backend is None
+                or self.state.get_value("/NativePluginHosting") is not True):
+            self._send_local_plugin_error(client, path, "openapollo.stale_plugin", resp_params)
+            return
         if refused_set(path, cmd.value):
             self._send_error(client, path, "set")
             return
 
-        resp_params = dict(cmd.raw_params) if cmd.raw_params else {}
         # /Sleep is a per-connection meter-consumer hint (Console), never
         # mixer state: it does not dirty the session or reach the tree,
         # so it is handled before the native-mode guards refuse console state
@@ -3829,16 +3844,29 @@ class MixerDaemon:
             # nothing may change the state tree until it commits. Applied afterwards, in order.
             # A knob drag sends ~60 values a second and each native control is several DSP
             # round trips: keep only the newest queued value of a plug-in parameter, or the DSP
-            # replays the whole drag for seconds. Console tags every SET with func_id and does
-            # not wait for the answer: a superseded one is answered now, as accepted.
-            if _NATIVE_PARAMETER_SET.fullmatch(path.removesuffix('/value')):
-                waiting = []
-                for c, w in self._native_waiting:
-                    if w.path.removesuffix('/value') != path.removesuffix('/value'):
-                        waiting.append((c, w))
-                    elif "func_id" in w.raw_params:
-                        self._send_response(c, w.path, w.value, dict(w.raw_params))
-                self._native_waiting = waiting
+            # replays the whole drag for seconds. Keep different slots independent, but never
+            # merge across a load, removal, power change or different guard on this slot.
+            key = path.removesuffix('/value')
+            if _NATIVE_PARAMETER_SET.fullmatch(key):
+                slot = plugin_slot_from_path(path)
+                for i in range(len(self._native_waiting) - 1, -1, -1):
+                    c, w = self._native_waiting[i]
+                    if plugin_slot_from_path(w.path) != slot:
+                        continue
+                    prior = w.path.removesuffix('/value')
+                    params = w.raw_params or {}
+                    if (params.get("if_plugin") != resp_params.get("if_plugin")
+                            or not _NATIVE_PARAMETER_SET.fullmatch(prior)):
+                        break
+                    if prior != key or (guarded and c is not client):
+                        continue
+                    del self._native_waiting[i]
+                    if guarded:
+                        self._send_local_plugin_error(c, w.path, "openapollo.superseded", params)
+                    elif "func_id" in params:
+                        # Legacy Console expects acceptance of intermediate drag positions.
+                        self._send_response(c, w.path, w.value, params)
+                    break
             self._native_waiting.append((client, cmd))
             return
 
@@ -3883,11 +3911,12 @@ class MixerDaemon:
                 self._native_run(client, path, cmd, resp_params):
             return
 
-        plugin_result = (self.plugin_lifecycle.handle(path, cmd.value)
-                         if self.plugins_enabled else None)
-        if plugin_result is not None:
-            self._finish_plugin_set(client, path, cmd, resp_params, plugin_result)
-            return
+        if self.plugins_enabled:
+            plugin_result = self.plugin_lifecycle.handle(
+                path, cmd.value, if_plugin=resp_params.get("if_plugin"))
+            if plugin_result is not None:
+                self._finish_plugin_set(client, path, cmd, resp_params, plugin_result)
+                return
 
         # The engine refuses a client SET of a read-only value (the daemon's
         # own writers call state.set and are not subject to this)
@@ -4086,7 +4115,6 @@ class MixerDaemon:
         """Committed state is final; notification failures never roll it back."""
         if not events:
             return  # An unchanged confirmed control has no edit to persist.
-        from plugin_lifecycle import plugin_slot_from_path
         slots = {plugin_slot_from_path(path) for path, _ in events}
         if None in slots or len(slots) != 1:
             raise ValueError('Committed plugin events must belong to one effect slot')

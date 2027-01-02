@@ -201,7 +201,7 @@ class Publisher:
                 ):
                     raise PublicationError("enumerated step metadata required")
 
-    def stage(self, slot, result=None):
+    def stage(self, slot, result=None, *, load_id=None):
         if not self.connected:
             raise PublicationError("disconnected")
         slot = "/" + "/".join(part for part in slot.split("/") if part)
@@ -227,10 +227,14 @@ class Publisher:
             "Latency": ("int", result.latency if result else 0),
             "Status": ("string", ""),
         }  # Local empty placeholder; native success semantics unverified.
+        if load_id is not None or "PluginLoadId" in node.get("properties", {}):
+            changes["PluginLoadId"] = ("string", load_id or "")
         for name, (kind, value) in changes.items():
-            state.add_runtime_property(
-                slot + "/" + name, {"type": kind, "value": value}
-            )
+            path = slot + "/" + name
+            meta = {"type": kind, "value": value}
+            if name == "PluginLoadId" or state.is_readonly(path):
+                meta["readonly"] = True
+            state.add_runtime_property(path, meta)
         if result:
             for parameter in result.parameters:
                 for name, meta in parameter["properties"].items():
@@ -259,7 +263,7 @@ class Publisher:
             target.setdefault("properties", {})[name] = {
                 "type": kind,
                 "value": value,
-                "read_only": name in ("EffectInstance", "Latency", "Status"),
+                "read_only": name in ("EffectInstance", "Latency", "Status", "PluginLoadId"),
             }
         if result:
             target["children"].append(

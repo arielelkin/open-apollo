@@ -103,6 +103,72 @@ class ControlProtocolTests(unittest.TestCase):
             s._schedule_save.assert_not_called()
             self.assertIn("error", self.messages(w, binary)[-1])
 
+    def test_guarded_set_requires_a_single_live_native_load(self):
+        from test_plugin_native import model, SLOT, FIELD, Coupled
+        from ws_protocol import parse_ws_command
+        from ws_server import WsServer
+
+        s, h, driver, provider, backend, tx = model(provider_class=Coupled)
+        d = MixerDaemon(s, None, helper_tree=h, plugin_transactions=tx)
+        self.assertTrue(tx.load(SLOT, provider.name).committed)
+        w = MemoryWriter()
+        client = MixerClient(None, w)
+        load_id = s.get_value(SLOT + "/PluginLoadId")
+        path = f"{SLOT}/{FIELD}/value"
+        backend.prepare_control = Mock(wraps=backend.prepare_control)
+        before = dict(s._dirty)
+        # A framed path/data message identifies a client. Only cmd/url is a SET.
+        d._dispatch_cmd(client, d._parse_ubjson_command({
+            "path": path, "data": .6, "parameters": {"if_plugin": load_id},
+        }))
+        for target in [
+            f"{path}?if_plugin", f"{path}?if_plugin=wrong",
+            f"{path}?if_plugin={load_id}&if_plugin={load_id}",
+        ]:
+            d._dispatch(client, f"set {target}&func_id=1 0.6")
+        for target in (f"{SLOT}/Power/value", "/Sleep"):
+            d._dispatch(client, f"set {target}?if_plugin={load_id}&func_id=1 false")
+        for params in ({"if_plugin": load_id}, {"if_plugin": None}):
+            cmd = d._parse_ubjson_command({
+                "cmd": "set", "url": f"{path}?if_plugin={load_id}&func_id=1",
+                "parameters": params, "data": .6,
+            })
+            d._dispatch_cmd(client, cmd)
+        ws = WsServer(s, None)
+        self.assertIn("error", json.loads(ws._handle_set(
+            client, parse_ws_command(f"set {path}?if_plugin= 0.6"))[0]))
+        d._publish_license("/NativePluginHosting", False, "bool")
+        d._dispatch(client, f"set {path}?if_plugin={load_id}&func_id=1 0.6")
+        self.assertEqual(len(w.frames), 8)
+        for response in self.messages(w, False):
+            self.assertEqual(response["error"], "openapollo.stale_plugin")
+            self.assertEqual(response["parameters"]["func_id"], 1)
+        backend.prepare_control.assert_not_called()
+        self.assertEqual(s._dirty, before)
+
+        d._publish_license("/NativePluginHosting", True, "bool")
+        observed = []
+        s.register_callback("mirror", lambda _, value: observed.append((
+            value, h.get_value(SLOT + "/parameters/1/NormalizedValue"),
+            h.get_value(SLOT + "/PluginLoadId"))))
+        s.subscribe("mirror", path)
+        d._dispatch(client, f"set {path}?if_plugin={load_id}&func_id=2 0.701")
+        response = self.messages(w, False)[-1]
+        self.assertEqual(response["data"], .701)
+        self.assertEqual(response["parameters"], {"func_id": 2, "if_plugin": load_id})
+        self.assertEqual(s.get_value(path), .7)
+        self.assertEqual(h.get_value(SLOT + "/parameters/1/NormalizedValue"), .14)
+        self.assertEqual(s._dirty[path], .7)
+        self.assertNotIn(SLOT + "/PluginLoadId/value", s._dirty)
+        self.assertNotIn(SLOT + "/PluginLoadId", d.console.history.snapshot())
+        self.assertNotIn(b"PluginLoadId", d.console.sessions.xml_bytes())
+        self.assertNotIn(SLOT + "/PluginLoadId/value", d.commands._snapshot_values())
+        s._schedule_save = Mock()
+        d._dispatch(client, f"set {path}?if_plugin={load_id}&func_id=3 0.7")
+        self.assertEqual(self.messages(w, False)[-1]["data"], .7)
+        self.assertEqual(observed, [(.7, .14, load_id)])
+        s._schedule_save.assert_not_called()
+
     def test_confirmed_unchanged_control_does_not_dirty_or_persist(self):
         for binary in (False, True):
             f, s, h, b, c, d, w, client = self.model(binary)

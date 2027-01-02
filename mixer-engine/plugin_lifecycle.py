@@ -104,12 +104,16 @@ class PluginLifecycle:
                     "Plugin transaction publisher must own the daemon state views"
                 )
 
-    def handle(self, path, value):
+    def handle(self, path, value, *, if_plugin=None):
         """None means unrelated SET; PluginResult means intercepted, never mutate."""
         match = _SLOT.fullmatch(_canonical_path(path))
         if not match:
             return None
         slot, field = match.group("slot", "field")
+        if if_plugin is not None and (
+            self.transactions is None or not field.startswith("parameters/")
+        ):
+            return PluginResult("openapollo.stale_plugin")
         if not self.state.path_exists(slot):
             return PluginResult("openapollo.invalid_plugin_slot")
         if self.transactions is not None and self.transactions.quarantined:
@@ -204,7 +208,7 @@ class PluginLifecycle:
             "bypass",
             "set_parameter",
         ):
-            result = self.transactions.control(slot, field, value)
+            result = self.transactions.control(slot, field, value, if_plugin=if_plugin)
             if result.error:
                 log.warning(
                     "Plugin control refused slot=%s field=%s error=%s detail=%s",

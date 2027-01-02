@@ -100,7 +100,7 @@ def parse_ws_command(text: str) -> WsCommand | None:
     path = path or "/"
 
     # Parse query parameters
-    raw_params = parse_qs(query_string)
+    raw_params = parse_qs(query_string, keep_blank_values=verb == "set")
     message_id = raw_params.get("message_id", [""])[0]
     recursive = raw_params.get("recursive", ["0"])[0] == "1"
     flatvalue = raw_params.get("flatvalue", ["0"])[0] == "1"

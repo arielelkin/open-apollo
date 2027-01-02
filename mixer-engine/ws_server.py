@@ -203,6 +203,9 @@ class WsServer:
     def _handle_set(self, client: WsClient, cmd: WsCommand) -> list[str]:
         """Handle SET — update state and write to hardware."""
         path = cmd.path
+        # This transport writes the tree directly and cannot honor a native lease guard.
+        if "if_plugin" in cmd.raw_params:
+            return [encode_ws_error(path, "openapollo.stale_plugin", cmd.message_id)]
         if path.lower() == "/sleep":
             path = "/Sleep"
         if refused_set(path, cmd.value):
