@@ -1064,8 +1064,11 @@ impl Builder<'_> {
     }
 
     fn inserts(&self, base: &str) -> Vec<InsertPaths> {
-        self.tree
-            .indices(&format!("{base}/effects"))
+        // Incremental property updates can announce a later slot first.
+        // The chain runs in slot order, regardless of discovery order.
+        let mut slots = self.tree.indices(&format!("{base}/effects"));
+        slots.sort_unstable();
+        slots
             .into_iter()
             .map(|k| InsertPaths {
                 index: k,

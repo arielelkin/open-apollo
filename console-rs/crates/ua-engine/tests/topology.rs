@@ -3,6 +3,23 @@ mod common;
 use common::{device_map, live_x4, tree};
 use ua_engine::{InputKind, PluginParameter, SubscriptionPlan, Topology, Value};
 
+#[test]
+fn insert_slots_follow_signal_order_even_when_published_backwards() {
+    let mut tree = ua_engine::Tree::new();
+    tree.set_value("/devices/0/DeviceTypeID", "Apollo x4".into());
+    let input = "/devices/0/inputs/0";
+    tree.set_value(&format!("{input}/IOType"), "Mic".into());
+    for k in [3, 0, 2, 1] {
+        tree.set_value(&format!("{input}/effects/{k}/EffectName"), format!("Slot {k}").into());
+    }
+    let t = Topology::from_tree(&tree);
+    for i in 0..4 {
+        let slot = t.all_inputs[0].insert(i).unwrap();
+        assert_eq!(slot.index, i);
+        assert_eq!(slot.base, format!("{input}/effects/{i}"));
+    }
+}
+
 /// The live capture: Apollo x4 on engine 12.0.0 with renamed strips and four stereo pairs
 /// (inputs 2/3, 12/13, 14/15 and 16/17).
 #[test]
