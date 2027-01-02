@@ -14,11 +14,24 @@ class TwinMkII:
         return not state["monitor_mute"] and cls.can_control_outputs(state)
 
     @staticmethod
-    def _outputs_safe(state):
-        return (state["direct_monitor"] == "off"
-                and not state["altmon_selection"] and not state["talkback_active"]
+    def _ordinary_panel(state):
+        return (not state["altmon_selection"] and not state["talkback_active"]
                 and not state["preamp_0_hiz"]
                 and not state["preamp_0_48v"] and not state["preamp_1_48v"])
+
+    @classmethod
+    def _outputs_safe(cls, state):
+        return state["direct_monitor"] == "off" and cls._ordinary_panel(state)
+
+    @classmethod
+    def possible_send(cls, state):
+        """Check reported inputs only. The driver owns send eligibility."""
+        return (state["direct_monitor"] in ("off", "input1", "input2", "both")
+                and cls._ordinary_panel(state)
+                and all(not state[f"preamp_{i}_link"]
+                        and 0 <= state[f"preamp_{i}_gain_raw"] <= 56
+                        and (state[f"preamp_{i}_gain_raw"] or state[f"preamp_{i}_micline"])
+                        for i in range(2)))
 
     @classmethod
     def can_control_outputs(cls, state):
@@ -97,15 +110,24 @@ class TwinMkII:
         invalid = {w for w in (8, 18) if words[w] in (0xf0000000, 0xffffffff)}
         return words, invalid
 
+    def direct_readbacks(self, values):
+        route = values["direct_monitor"]
+        result = {"/devices/0/DirectMonitor": route}
+        for i, base in enumerate(self.inputs, 1):
+            send = route
+            if route != "unknown":
+                send = "on" if route in ("both", f"input{i}") else "off"
+            result[base + "/DirectMonitor"] = send
+        return result
+
     def readbacks(self, values):
         """Return only observed properties and direct conversions of them."""
         focus = values["front_panel_focus"]
         selected = f"input{values['front_panel_input'] + 1}" if focus == "unset" else focus
-        route = values["direct_monitor"]
         result = {
+            **self.direct_readbacks(values),
             "/TalkbackOn": values["talkback_active"],
             "/devices/0/AltMonSelection": values["altmon_selection"],
-            "/devices/0/DirectMonitor": route,
             "/devices/0/FrontPanelFocus": selected,
             self.mon + "/Mute": values["monitor_mute"],
             self.mon + "/DimOn": values["monitor_dim"],
@@ -123,7 +145,6 @@ class TwinMkII:
             prefix = f"preamp_{i}_"
             number = f"input{i + 1}"
             result[base + "/SelectedOnFront"] = selected == number
-            result[base + "/DirectMonitor"] = route
             result[base + "/IOType"] = "Line" if values[prefix + "micline"] else "Mic"
             # Preserve the individual link bits, including a disagreement.
             result[base + "/Stereo"] = values[prefix + "link"]

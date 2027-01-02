@@ -264,6 +264,78 @@ MATCHED = (PARKED.replace("line 0", "line 1").replace("gain 39", "gain 38")
 LINKED = MATCHED.replace("link 0", "link 1").replace("mask 3", "mask 0")
 
 
+def sends(revision=1, route="off", eligible=1):
+    rows = (PARKED.replace("gains mask 3", "gains mask 0").replace("direct monitor off", f"direct monitor {route}")
+            + "outputs since 0 manual 40\nrelays mask 0\nlink eligible 0\n")
+    return rows + f"sends revision {revision} eligible {eligible}\n"
+
+
+@pytest.mark.parametrize("old,new", [
+    ("revision 1", "revision 0"), ("revision 1", "revision 18446744073709551616"),
+    ("revision 1", "revision 01"), ("eligible 1", "eligible 2"),
+    ("monitor off", "monitor unknown"), ("monitor off", "monitor input3"),
+    ("link eligible 0\n", ""), ("relays mask 0\n", ""), ("phantom 0", "phantom 1"),
+    ("sends revision 1 eligible 1", "sends revision 2 eligible 1\nsends revision 1 eligible 1"),
+])
+def test_invalid_send_status(old, new):
+    with pytest.raises(ValueError):
+        panel.decode(sends().replace(old, new))
+
+
+def test_route_revision_does_not_refresh_the_hardware_sample(source):
+    source.path.write_text(sends())
+    assert source.poll() is None
+    source.path.write_text(sends(2, "input1"))
+    changed, lanes = source.poll()
+    assert lanes is None and changed["direct_monitor"] == "input1"
+    assert source.sample_ns == 4_100_000_000 and source.generation == 41
+    assert not source.send_eligible and source.send_revision == 2
+    assert source.poll() is None and not source.send_eligible
+    source.path.write_text(sends(2, "input1").replace("41", "42"))
+    _, lanes = source.poll()
+    assert source.send_eligible and lanes == (0x80004000, 0x04000200)
+    source.path.write_text(sends(2, "input1", 0).replace("41", "42"))
+    assert source.poll() is None and not source.send_eligible
+    source.path.write_text(sends(2, "input1").replace("41", "42"))
+    assert source.poll() is None and not source.send_eligible
+
+
+@pytest.mark.parametrize("bad", [
+    sends(2, "input2"), sends(1, "input1"), sends(3).replace("mute 1", "mute 0"),
+    sends(2).replace("41", "42"),
+    PARKED + OUTPUT_ROW,
+])
+def test_send_status_is_bound_to_physical_page_and_revision(source, bad):
+    source.path.write_text(sends(2, "input1"))
+    assert source.poll() is None
+    source.path.write_text(bad)
+    with pytest.raises(ValueError):
+        source.poll()
+
+
+def test_send_uncertainty_removes_grants_immediately_and_does_not_prove_silence(source):
+    source.path.write_text(sends(2, "input1", 0))
+    assert source.poll() is None
+    source.path.write_text(sends(2, "unknown", 0))
+    values, lanes = source.poll()
+    assert lanes is None and values["direct_monitor"] == "unknown"
+    assert not source.send_eligible and not source.outputs_since
+    source.path.write_text(sends(2))
+    with pytest.raises(ValueError):
+        source.poll()
+    source.path.write_text(sends(3).replace("41", "42"))
+    assert source.poll()[0]["direct_monitor"] == "off"
+
+
+def test_idle_send_binding_can_appear_without_a_command(source):
+    source.path.write_text(sends(1, "unknown", 0))
+    assert source.poll() is None
+    source.path.write_text(sends(1))
+    assert source.poll()[0]["direct_monitor"] == "off" and not source.send_eligible
+    with pytest.raises(ValueError):
+        panel.decode(sends(1, "unknown", 0).replace("outputs since 0", "outputs since 41"))
+
+
 @pytest.mark.parametrize("old,new", [
     (LINK_ROW, LINK_ROW * 2), ("eligible 1", "eligible 01"),
     ("input 2 line 1", "input 2 line 0"), ("pad 0", "pad 1"),

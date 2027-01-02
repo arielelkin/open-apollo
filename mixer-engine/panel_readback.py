@@ -68,7 +68,9 @@ def _snapshot(text):
     if max(mon, hp) > 192:
         raise ValueError("invalid output level")
     alt, = fields("altmon_select", "([0-3])")
-    route, = fields("direct", "monitor (off|unknown)", str)
+    sends = "sends" in rows
+    route, = fields("direct", "monitor (off|input1|input2|both|unknown)" if sends
+                    else "monitor (off|unknown)", str)
     focus, = fields("headphone_focus", "(unset|monitor|headphone)", str)
     selected, = fields("selected_input", "([0-7])")
     if focus == "unset" and selected >= 2:
@@ -108,6 +110,8 @@ def _snapshot(text):
             values[prefix + "gain_raw"] = code
     # Older preamp drivers publish gains alone. Never infer permission
     # from the displayed source, gain or monitor state.
+    if sends and not {"relays", "link"} <= rows.keys():
+        raise ValueError("send status requires the mixer profile")
     relay_mask = 0
     if "relays" in rows:
         relay_mask, = fields("relays", r"mask ([0-9]|1[0-5])")
@@ -123,11 +127,17 @@ def _snapshot(text):
         if link_eligible and (not outputs_since or not TwinMkII.possible_link(values)
                               or gain_mask != (0 if values["preamp_0_link"] else 3)):
             raise ValueError("invalid link eligibility")
+    revision, eligible = 0, False
+    if sends:
+        revision, eligible = fields("sends", r"revision ([1-9]\d{0,19}) eligible ([01])")
+        if (revision >= 1 << 64 or (route == "unknown" and outputs_since)
+                or (eligible and not TwinMkII.possible_send(values))):
+            raise ValueError("invalid send status")
     lanes = fields("meter", r"words ([0-9a-f]{8}) ([0-9a-f]{8})", lambda word: int(word, 16))
     if rows.keys() - {"low_noise", "temperature_raw", "analog_board_id"}:
         raise ValueError("unexpected mixer readback format")
     return (generation, values, lanes, sample_ns, mute_since, outputs_since, manual,
-            gain_mask, relay_mask, link_eligible)
+            gain_mask, relay_mask, link_eligible, revision, bool(eligible))
 
 
 class Panel:
@@ -149,6 +159,9 @@ class Panel:
         self.gain_mask = self._gain_page = None
         self.relay_mask = 0
         self.link_eligible = None
+        self.send_revision = 0
+        self.send_eligible = False
+        self._active_revision = 0
         self.started_ns = None
 
     def binding(self):
@@ -177,8 +190,8 @@ class Panel:
             if now - self.started_ns >= PANEL_TIMEOUT_NS:
                 raise ValueError("panel readback stalled")
             return None
-        (generation, values, lanes, sample_ns, mute_since,
-         outputs_since, manual, gain_mask, relay_mask, link_eligible) = _snapshot(text)
+        (generation, values, lanes, sample_ns, mute_since, outputs_since, manual, gain_mask,
+         relay_mask, link_eligible, revision, eligible) = _snapshot(text)
         if sample_ns is None:
             raise ValueError("panel sample_ns missing from driver, need a timed Twin MkII readback")
         if generation < self.generation:
@@ -198,10 +211,28 @@ class Panel:
             manual = self.manual_generation
         if manual < self.manual_generation:
             raise ValueError("inconsistent manual change generation")
+        # A DSP pair can complete between physical panel refreshes. The
+        # initial idle binding can appear (or go away) without a send.
+        if self.sample_ns and bool(revision) != bool(self.send_revision):
+            raise ValueError("panel control profile changed")
+        if revision < self.send_revision:
+            raise ValueError("send revision went backwards")
+        previous = self._gain_page
+        if revision and previous is not None:
+            old, new = previous["direct_monitor"], values["direct_monitor"]
+            # Lost evidence is a withdrawal, even before a lease worker
+            # has finished. It can never turn an active route into OFF.
+            idle = old == "unknown" and new == "off" and self._active_revision != revision
+            if old != new and revision == self.send_revision and new != "unknown" and not idle:
+                raise ValueError("send changed without a new revision")
+        if revision and values["direct_monitor"] in ("input1", "input2", "both"):
+            self._active_revision = revision
         if generation == self.generation:
             if sample_ns != self.sample_ns:
                 raise ValueError("panel timestamp changed without a new generation")
-            if gain_mask is not None and self._gain_page is not None and values != self._gain_page:
+            changed = previous is not None and values != previous
+            if gain_mask is not None and changed and (
+                    not revision or values != dict(previous, direct_monitor=values["direct_monitor"])):
                 raise ValueError("panel values changed without a new generation")
             if manual != self.manual_generation:
                 # The in-flight gain writer can observe a peer lose ownership
@@ -213,12 +244,18 @@ class Panel:
             # STOP can withdraw eligibility even before a new page arrives.
             if not mute_since:
                 self.mute_since = 0
-            if (outputs_since != self.outputs_since or gain_mask != self.gain_mask
+            transition = revision != self.send_revision or (revision != 0 and changed)
+            if (transition or outputs_since != self.outputs_since or gain_mask != self.gain_mask
                     or relay_mask != self.relay_mask or link_eligible != self.link_eligible):
                 self.outputs_since = 0
                 self.gain_mask = None if gain_mask is None else 0
                 self.relay_mask = 0
                 self.link_eligible = None if link_eligible is None else 0
+            self.send_revision = revision
+            self.send_eligible &= eligible and not transition
+            if transition:
+                self._gain_page = values
+                return values, None
             return None
         if sample_ns <= self.sample_ns:
             raise ValueError("panel timestamp did not advance")
@@ -230,5 +267,6 @@ class Panel:
         self.gain_mask = gain_mask
         self.relay_mask = relay_mask
         self.link_eligible = link_eligible
+        self.send_revision, self.send_eligible = revision, eligible
         self._gain_page = values if gain_mask is not None else None
         return None if first else (values, lanes)

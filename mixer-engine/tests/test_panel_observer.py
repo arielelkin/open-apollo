@@ -10,7 +10,7 @@ import pytest
 import json_frame_codec
 import ua_mixer_daemon as daemon
 from test_console_gain import MemoryWriter, decode
-from test_panel_readback import TEXT, source  # noqa: F401
+from test_panel_readback import TEXT, sends, source  # noqa: F401
 
 
 @pytest.fixture
@@ -36,6 +36,23 @@ def observer(source, tmp_path, monkeypatch):
     assert obs.refresh_panel()
     yield obs
     assert not obs.state._dirty and obs.state._save_path is None
+
+
+def test_direct_sends_share_the_mixer_without_replaying_meter_samples(source, tmp_path):
+    obs = daemon.PanelObserver(source, 0, tmp_path)
+    source.path.write_text(sends())
+    assert not obs.refresh_panel()
+    pulse = "/MeterPulse"
+    for rev, (route, left, right) in enumerate((
+            ("off", "off", "off"), ("input1", "on", "off"), ("input2", "off", "on"),
+            ("both", "on", "on"), ("unknown", "unknown", "unknown")), 1):
+        source.path.write_text(sends(rev, route, int(route != "unknown")).replace("41", "42"))
+        assert obs.refresh_panel() is (rev == 1)
+        assert obs.state.get_value(pulse) == 1
+        assert obs.state.get_value("/devices/0/DirectMonitor") == route
+        for path, state in zip(obs.profile.inputs, (left, right)):
+            prop = obs.state.get_prop_dict(path + "/DirectMonitor")
+            assert prop["value"] == state and prop["panel_readback"] and prop["readonly"]
 
 
 def test_observed_properties(observer):

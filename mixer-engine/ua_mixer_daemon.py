@@ -5135,7 +5135,12 @@ class PanelObserver(MixerDaemon):
                 self.monitor.close()
             self._publish("/devices/0/DeviceOnline", False)
             raise
-        if sample is None:
+        if sample is None or sample[1] is None:
+            # A send completion is independent of the physical panel page.
+            # Publish it without refreshing stale meters or claiming liveness.
+            if sample is not None and self._reported:
+                for path, state in self.profile.direct_readbacks(sample[0]).items():
+                    self._publish(path, state)
             if self.monitor is not None:
                 self.monitor.check_offer()
             return False

@@ -38,6 +38,12 @@ data. They also overlap possible high signal levels. Until that ambiguity
 is resolved, the observer clears both lanes and their peak holds for those
 words. A live panel doesn't establish whether audio is flowing.
 
+For drivers with separate send revisions, the device's `DirectMonitor`
+can report `off`, `input1`, `input2`, `both` or `unknown`. Each input reports
+only `on`, `off` or `unknown`. Losing a confirmed route never implies a dry
+or silent monitor path. A send change between panel samples updates those
+properties without advancing `/MeterPulse` or extending control authority.
+
 If the card changes, a sample is invalid or its age reaches one second,
 the daemon goes offline and exits. Check the original session and card
 identity before starting another observation.
