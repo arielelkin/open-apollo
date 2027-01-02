@@ -80,6 +80,8 @@ class TestFrontPanel:
         # x4, titan 2026-10-11: word 5 bit 30 while the HP2 knob is selected
         cue2 = daemon.hw_router.output_index("cue", 1)
         assert cue2 is not None
+        for cue, hp in [(14, 19), (cue2, 20)]:
+            assert tree.get(f"{OUT}/{cue}/SelectedOnFront")["headphone_output"] == hp
         rb = sync(daemon, backend, focus="headphone")
         sync(daemon, backend, last=rb, focus="headphone2")
         assert selected(tree) == ({cue2}, set())
@@ -90,6 +92,36 @@ class TestFrontPanel:
     def test_no_focus_selects_the_input(self, daemon, backend, tree):
         sync(daemon, backend, sel_input=2)
         assert selected(tree) == (set(), {2})
+
+    def test_selecting_either_preamp_on_a_linked_pair(self, daemon, backend, tree):
+        for n in (0, 1):
+            assert tree.set(f"{IN}/{n}/Stereo/value", True, hardware=False)
+        last = None
+        for n in (0, 1, 0):
+            last = sync(daemon, backend, last=last, sel_input=n)
+            assert selected(tree) == (set(), {n})
+
+    @pytest.mark.parametrize("focus,output", [
+        ("monitor", 18), ("headphone", 14), ("headphone2", 15),
+    ])
+    def test_preamp_index_change_during_output_focus(self, daemon, backend, tree, focus, output):
+        rb = sync(daemon, backend, sel_input=1)
+        # A poll can see both a different last preamp and output selection.
+        rb = sync(daemon, backend, last=rb, focus=focus, sel_input=2)
+        assert selected(tree) == ({output}, set())
+        rb = sync(daemon, backend, last=rb, focus=focus, sel_input=3)
+        assert selected(tree) == ({output}, set())
+        sync(daemon, backend, last=rb, sel_input=3)
+        assert selected(tree) == (set(), {3})
+
+    def test_ambiguous_x8p_focus_does_not_name_a_headphone(self):
+        tree = StateTree()
+        tree.load_device_map(X8P)
+        router = HardwareRouter(FakeBackend(), tree)
+        MixerDaemon(tree, router)
+        assert router.output_index("hp", 1) is not None
+        for cue in (18, 19):
+            assert "headphone_output" not in tree.get(f"{OUT}/{cue}/SelectedOnFront")
 
     def test_moving_from_input_to_monitor(self, daemon, backend, tree):
         rb = sync(daemon, backend, sel_input=1)

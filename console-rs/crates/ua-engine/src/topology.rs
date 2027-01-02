@@ -634,6 +634,10 @@ pub struct HeadphoneOutput {
 }
 
 impl HeadphoneOutput {
+    pub(crate) fn matches(io: &str, name: &str) -> bool {
+        io == "Headphone" || (io.is_empty() && name.starts_with("HP"))
+    }
+
     /// `default`, `cue1` … `cue4`, `none`.
     pub fn mix_in_source(&self) -> String {
         format!("{}/MixInSource", self.base)
@@ -853,7 +857,7 @@ impl Topology {
             // MON by the level and mute the observer actually reports.
             let is_monitor = report.as_ref().map_or(has_level, |r| r.level.is_some() && r.mute.is_some());
             let meters = || report.as_ref().map_or_else(|| bld.meters(&base, true), |r| r.meters.clone());
-            if io == "Headphone" || (io.is_empty() && name.starts_with("HP")) {
+            if HeadphoneOutput::matches(&io, &name) {
                 hps.push(HeadphoneOutput {
                     index: n,
                     number: hps.len() + 1,

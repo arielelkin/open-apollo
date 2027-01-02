@@ -252,6 +252,11 @@ impl SubscriptionPlan {
                     p.extend(meter.all().iter().filter_map(|x| value(x)));
                 }
             }
+            if let Some(hp) = topology.headphones.iter().find(|hp| hp.index == n) {
+                for meter in hp.meters.iter().filter(|m| m.level_advertised(tree)) {
+                    p.extend(meter.all().iter().filter_map(|x| value(x)));
+                }
+            }
             batches.push(Batch {
                 label: format!("output {n}"),
                 paths: p,

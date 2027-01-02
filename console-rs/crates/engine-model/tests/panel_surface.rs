@@ -34,6 +34,125 @@ fn mixer(tree: Tree) -> EngineMixer {
     EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())))
 }
 
+fn focus_alias(tree: &mut Tree, cue: &str, hp: usize) {
+    let path = format!("{cue}/SelectedOnFront");
+    let mut prop = tree.property(&path).unwrap().clone();
+    prop.extra.insert("headphone_output".into(), hp.into());
+    tree.set_property(&path, prop);
+}
+
+#[test]
+fn headphone_focus_tracks_front_panel_cues_even_when_the_mix_is_changed() {
+    for (model, first_cue, monitor) in [("x4", 14, 18), ("x8p", 18, 22)] {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let path = format!("{root}/../../../mixer-engine/device_maps/device_map_apollo_{model}.json");
+        let mut tree = Snapshot::load(path).unwrap().tree;
+        if model == "x4" {
+            for n in 0..2 {
+                focus_alias(&mut tree, &format!("/devices/0/outputs/{}", first_cue+n), monitor+1+n);
+            }
+        }
+        let mut m = mixer(tree);
+        m.select_panel_device(0);
+        // The x8p capture starts on input 7. Start each transition with
+        // exactly one flag and exercise the real output roles in each map.
+        let flags: Vec<_> = m.store().tree().properties()
+            .filter(|(path, _)| path.ends_with("/SelectedOnFront"))
+            .map(|(path, _)| path.to_owned()).collect();
+        for (output, expected) in [(first_cue, monitor + 1), (first_cue + 1, monitor + 2), (monitor, monitor)] {
+            let flag = format!("/devices/0/outputs/{output}/SelectedOnFront");
+            let base = format!("/devices/0/outputs/{expected}");
+            m.store_mut().apply(flags.iter().map(|p| (p.clone(), (p == &flag).into())));
+            if output != monitor {
+                m.store_mut().apply([(format!("{base}/MixInSource"), "default".into())]);
+            }
+            m.pump();
+            // x8p has two headphone outs but no unambiguous HP 2 flag.
+            let selected = (model == "x4" || output == monitor).then_some(base.as_str());
+            assert_eq!(m.surface_selection(), selected, "{model}: {flag}");
+        }
+        m.store_mut().apply([("/devices/0/inputs/0/Stereo".into(), true.into())]);
+        for ch in [0, 1] {
+            let base = format!("/devices/0/inputs/{ch}");
+            let flag = format!("{base}/SelectedOnFront");
+            m.store_mut().apply(flags.iter().map(|p| (p.clone(), (p == &flag).into())));
+            m.pump();
+            assert_eq!(m.surface_selection(), Some(base.as_str()));
+        }
+    }
+}
+
+#[test]
+fn cue_focus_needs_a_matching_physical_headphone_on_the_selected_device() {
+    // Output roles from the generated maps. Apollo 16 has the same cues
+    // and monitor as x8p, but no headphone outputs.
+    let mut tree = Tree::new();
+    for (device, model, cue, mon, phones) in [
+        (0, "Apollo 16", 18, 22, false),
+        (3, "Apollo Twin X USB", 2, 4, true),
+        (7, "Apollo Solo USB", 0, 1, true),
+    ] {
+        let unit = format!("/devices/{device}");
+        let out = format!("{unit}/outputs");
+        tree.set_value(&format!("{unit}/DeviceTypeID"), model.into());
+        for n in cue..mon {
+            tree.set_value(&format!("{out}/{n}/IOType"), "Cue".into());
+            tree.set_value(&format!("{out}/{n}/SelectedOnFront"), (n == cue).into());
+            focus_alias(&mut tree, &format!("{out}/{n}"), mon + 1 + (n - cue));
+        }
+        tree.set_value(&format!("{out}/{mon}/CRMonitorLevelTapered"), 0.5.into());
+        if phones {
+            tree.set_value(&format!("{out}/{}/IOType", mon + 1), "Headphone".into());
+        }
+    }
+    let mut m = mixer(tree);
+    m.select_panel_device(0);
+    assert_eq!(m.surface_selection(), None);
+    m.select_panel_device(7);
+    assert_eq!(m.surface_selection(), Some("/devices/7/outputs/2"));
+    m.select_panel_device(3);
+    assert_eq!(m.surface_selection(), Some("/devices/3/outputs/5"));
+    m.store_mut().apply([
+        ("/devices/3/outputs/2/SelectedOnFront".into(), false.into()),
+        ("/devices/3/outputs/3/SelectedOnFront".into(), true.into()),
+    ]);
+    m.pump();
+    assert_eq!(m.surface_selection(), None);
+}
+
+#[test]
+fn ambiguous_focus_never_picks_the_first_card_or_overrides_a_direct_flag() {
+    let mut tree = fixture();
+    let out = "/devices/7/outputs";
+    for n in [7, 8] {
+        tree.set_value(&format!("{out}/{n}/IOType"), "Cue".into());
+        tree.set_value(&format!("{out}/{n}/SelectedOnFront"), true.into());
+        focus_alias(&mut tree, &format!("{out}/{n}"), n + 4);
+    }
+    tree.set_value(&format!("{out}/12/IOType"), "Headphone".into());
+    let mut m = mixer(tree);
+    m.select_panel_device(7);
+    assert_eq!(m.surface_selection(), None);
+    m.store_mut().apply([
+        (format!("{out}/8/SelectedOnFront"), false.into()),
+        (format!("{out}/9/SelectedOnFront"), true.into()),
+    ]);
+    m.pump();
+    assert_eq!(m.surface_selection(), None);
+    m.store_mut().apply([
+        (format!("{out}/9/SelectedOnFront"), false.into()),
+        (format!("{out}/11/SelectedOnFront"), false.into()),
+    ]);
+    m.pump();
+    assert_eq!(m.surface_selection(), None);
+    m.store_mut().apply([(format!("{out}/11/SelectedOnFront"), true.into())]);
+    m.pump();
+    assert_eq!(m.surface_selection(), Some("/devices/7/outputs/11"));
+    m.store_mut().apply([("/devices/7/inputs/5/SelectedOnFront".into(), true.into())]);
+    m.pump();
+    assert_eq!(m.surface_selection(), None);
+}
+
 #[test]
 fn separate_preamp_rows_keep_the_actual_mixer_pair_and_meter_lanes() {
     let mut m = mixer(fixture());
@@ -174,4 +293,56 @@ fn ordinary_mixers_cannot_attach_the_transport() {
     let m = mixer(fixture()).with_monitor_socket(Some("/unused".into())).with_desktop(true);
     assert!(m.desktop().is_none());
     assert!(m.panel_monitor_status().is_none());
+}
+
+#[test]
+fn headphone_meter_pushes_track_availability_without_changing_monitor() {
+    use std::time::{Duration, Instant};
+    use ua_engine::{MeterPaths, MeterReading, MockEngine, MockOptions, Property};
+
+    let mut tree = fixture();
+    tree.set_value("/devices/7/DeviceOnline", true.into());
+    let mon = MeterPaths::new("/devices/7/outputs/9/meters/0");
+    let hp = MeterPaths::new("/devices/7/outputs/11/meters/0");
+    let missing = MeterPaths::new("/devices/7/outputs/11/meters/1");
+    tree.set_value(&mon.level(), (-24.0).into());
+    tree.set_value(&hp.level(), (-77.0).into());
+    tree.set_value(&hp.clip(), false.into());
+    let mut unsupported = Property::with_value((-77.0).into());
+    unsupported.extra.insert("meter_available".into(), false.into());
+    tree.set_property(&missing.level(), unsupported);
+    let mut snapshot = mixer(tree.clone());
+    snapshot.select_panel_device(7);
+    assert_eq!(snapshot.surface_meter_sample(&hp), Some(MeterReading::SILENT));
+
+    let server = MockEngine::start(tree, MockOptions::default()).unwrap();
+    let mut m = EngineMixer::connect(server.endpoint(), false);
+    m.select_panel_device(7);
+    let wait = |m: &mut EngineMixer, ready: &dyn Fn(&EngineMixer) -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ready(m) {
+            assert!(Instant::now() < end, "meter timeout: {:?}", m.store().status());
+            m.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&mut m, &|m| m.surface_live() && m.surface_meter(&hp).updates >= 2);
+    let monitor = m.surface_meter_sample(&mon).unwrap();
+    assert_eq!(monitor.level_db, -24.0);
+    assert!(!m.store().subscribed_paths().contains(&format!("{}/value", missing.level())));
+    m.store().meters().ingest(&missing.level(), &(-9.0).into());
+    assert_eq!(m.surface_meter_sample(&missing), None);
+
+    server.push(&hp.level(), -8.0);
+    server.push(&hp.clip(), true);
+    wait(&mut m, &|m| m.surface_meter_sample(&hp).is_some_and(|r| r.level_db == -8.0 && r.clip));
+    server.push(&hp.level(), Value::Null);
+    wait(&mut m, &|m| m.surface_meter_sample(&hp).is_none());
+    server.push(&hp.clip(), false);
+    server.push(&hp.level(), -77.0);
+    wait(&mut m, &|m| m.surface_meter_sample(&hp).is_some_and(|r| r.level_db == MeterReading::FLOOR && !r.clip));
+    server.push(&hp.level(), -18.0);
+    wait(&mut m, &|m| m.surface_meter(&hp).level_db == -18.0);
+    assert_eq!(m.surface_meter_sample(&mon), Some(monitor));
+    assert!(server.write_commands().is_empty());
 }

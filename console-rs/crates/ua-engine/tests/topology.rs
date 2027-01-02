@@ -631,3 +631,36 @@ fn panel_subscriptions_follow_observations_and_local_session_metadata() {
     }
     assert!(!both.all_paths().any(|p| p == "/devices/0/inputs/7/Mute/value"));
 }
+
+#[test]
+fn headphone_meter_subscriptions_follow_advertised_lanes_per_device() {
+    for (model, first) in [("x4", 19), ("x8p", 23)] {
+        let tree = device_map(model);
+        let t = Topology::from_tree(&tree);
+        let plan = SubscriptionPlan::new(&t, &tree);
+        for n in [first, first + 1] {
+            for lane in 0..2 {
+                for field in ["MeterLevel", "MeterPeakLevel", "MeterClip"] {
+                    let path = format!("/devices/0/outputs/{n}/meters/{lane}/{field}/value");
+                    assert_eq!(plan.all_paths().filter(|p| *p == path).count(), 1, "{model} {path}");
+                }
+            }
+        }
+    }
+
+    let mut tree = ua_engine::Tree::new();
+    for device in [2, 7] {
+        let base = format!("/devices/{device}/outputs/11");
+        tree.set_value(&format!("{base}/IOType"), "Headphone".into());
+        tree.set_value(&format!("{base}/meters/0/MeterLevel"), Value::Null);
+        tree.set_value(&format!("{base}/meters/1/MeterClip"), true.into());
+        tree.set_value(&format!("/devices/{device}/outputs/9/IOType"), "Cue".into());
+        tree.set_value(&format!("/devices/{device}/outputs/9/meters/0/MeterLevel"), 0.0.into());
+    }
+    let units = [2, 7].map(|d| Topology::new(&tree, d));
+    let plan = SubscriptionPlan::for_devices(&units, &tree);
+    assert_eq!(plan.all_paths().filter(|p| p.contains("/meters/")).collect::<Vec<_>>(), [
+        "/devices/2/outputs/11/meters/0/MeterLevel/value",
+        "/devices/7/outputs/11/meters/0/MeterLevel/value",
+    ]);
+}

@@ -198,14 +198,15 @@ impl EngineMixer {
         self.surface_meter_sample(path).unwrap_or_default()
     }
 
-    /// The observer can explicitly withdraw a reading. Stock meters keep
+    /// A live null level withdraws the reading. Stock meters keep
     /// their normal idle display when the device or metering is offline.
     pub fn surface_meter_sample(&self, path: &MeterPaths) -> Option<MeterReading> {
         if self.panel_surface.source == Source::Observer { return self.panel_meter_if_available(path); }
         if !self.live_meters || !self.surface_live() || !self.surface_path(&path.base) {
             return Some(MeterReading::SILENT);
         }
-        Some(self.store.meter(&path.base))
+        if !path.level_advertised(self.store.tree()) { return None; }
+        self.store.meters().reading_if_available(&path.base)
     }
 
     /// The cue selected on a headphone output is independent of its level.
@@ -239,9 +240,28 @@ impl EngineMixer {
     pub fn surface_selection(&self) -> Option<&str> {
         if self.panel_surface.source == Source::Observer { return self.panel_selection(); }
         let panel = self.panel_surface();
-        panel.inputs.iter().map(|s| s.base.as_str())
+        let unit = self.store.topology_for_device(self.surface_device()?)?;
+        let mut direct = panel.inputs.iter().map(|s| s.base.as_str())
             .chain(panel.outputs.iter().map(|o| o.report.base.as_str()))
-            .find(|base| self.surface_flag(&format!("{base}/SelectedOnFront")) == Some(true))
+            .filter(|base| self.surface_flag(&format!("{base}/SelectedOnFront")) == Some(true));
+        let mut focus = direct.next();
+        if direct.next().is_some() { return None; }
+
+        // The daemon may report headphone focus on a CUE flag. Resolve
+        // only aliases supplied by that device, never from a cue's mix.
+        for cue in &unit.cues {
+            let flag = cue.selected_on_front();
+            if self.surface_flag(&flag) != Some(true) { continue; }
+            let Some(alias) = self.store.property(&flag)?.extra.get("headphone_output") else { continue };
+            let index = usize::try_from(alias.as_u64()?).ok()?;
+            let hp = unit.headphones.iter().find(|hp| hp.index == index)?;
+            let base = hp.base.as_str();
+            if focus.is_some_and(|path| path != base)
+                || (focus.is_none() && self.surface_has(&format!("{base}/SelectedOnFront")))
+            { return None; }
+            focus = Some(base);
+        }
+        focus
     }
 }
 

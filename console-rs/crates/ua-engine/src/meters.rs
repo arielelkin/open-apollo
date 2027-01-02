@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use crate::path;
+use crate::topology::{HeadphoneOutput, MeterPaths};
 use crate::tree::Tree;
 use crate::value::Value;
 
@@ -192,6 +193,16 @@ const METER_PROPERTIES: [(&str, MeterProperty); 3] = [
     ("MeterClip", MeterProperty::Clip),
 ];
 
+impl MeterPaths {
+    /// A daemon may retain a silent compatibility value for a lane it cannot measure.
+    /// A null level without this marker can still recover on a later push.
+    pub fn level_advertised(&self, tree: &Tree) -> bool {
+        tree.property(&self.level()).is_some_and(|p| {
+            p.extra.get("meter_available").and_then(|v| v.as_bool()) != Some(false)
+        })
+    }
+}
+
 impl MeterStore {
     pub fn new() -> MeterStore {
         MeterStore::default()
@@ -308,9 +319,9 @@ impl MeterStore {
             slot.store_measurement(MeterReading { level_db: f32::NAN, ..MeterReading::SILENT });
         }
         // TreeLoad retained only pushes newer than their tree values. They were already counted.
-        let early = pushes.iter().map(|(path, v)| (path.as_str(), v));
-        let values = tree.properties().filter_map(|(path, p)| Some((path, p.value.as_ref()?)));
-        for (path, v) in values.chain(early) {
+        let early = pushes.iter().map(|(path, v)| (path.as_str(), v, true));
+        let values = tree.properties().filter_map(|(path, p)| Some((path, p.value.as_ref()?, false)));
+        for (path, v, pushed) in values.chain(early) {
             if let Some((key, mp)) = Self::meter_key(path)
                 && mp != MeterProperty::Pulse
             {
@@ -318,10 +329,19 @@ impl MeterStore {
                 // just device map defaults. Filter each field independently.
                 if let Some((device, _)) = path.strip_prefix("/devices/").and_then(|p| p.split_once('/'))
                     && let Ok(device) = device.parse::<usize>()
-                    && tree.panel_restricted(device)
-                    && !tree.panel_reports(path)
                 {
-                    continue;
+                    if tree.panel_restricted(device) {
+                        if !tree.panel_reports(path) { continue; }
+                    } else if !pushed && let Some((base, _)) = key.split_once("/meters/")
+                        && base.contains("/outputs/")
+                    {
+                        // Stock HP descriptors contain placeholder readings. Wait
+                        // for this tree's subscription, even on a reused meter slot.
+                        let field = |key| tree.value(&format!("{base}/{key}")).and_then(Value::as_str).unwrap_or_default();
+                        if HeadphoneOutput::matches(field("IOType"), field("Name")) {
+                            continue;
+                        }
+                    }
                 }
                 self.slot(key).apply(mp, v);
             }
@@ -457,4 +477,22 @@ fn panel_heartbeat_requires_progress_after_tree_replacement() {
     assert!(tick(3.0).is_some());
     store.ingest("/MeterPulse", &Value::Null);
     assert_eq!(store.last_panel_progress(), None);
+}
+
+#[test]
+fn headphone_map_defaults_never_replace_live_samples() {
+    let store = MeterStore::new();
+    let mut tree = Tree::new();
+    let lane = MeterPaths::new("/devices/7/outputs/11/meters/0");
+    tree.set_value("/devices/7/outputs/11/IOType", "Headphone".into());
+    tree.set_value(&lane.level(), (-77.0).into());
+    tree.set_value(&lane.clip(), true.into());
+    store.seed(&tree);
+    store.ingest(&lane.peak(), &(-18.0).into());
+    assert_eq!(store.reading_if_available(&lane.base), None);
+    store.seed_with_pushes(&tree, &HashMap::from([(lane.level(), (-15.0).into())]));
+    let sample = store.reading_if_available(&lane.base).unwrap();
+    assert_eq!((sample.level_db, sample.clip), (-15.0, false));
+    store.seed(&tree);
+    assert_eq!(store.reading_if_available(&lane.base), None);
 }

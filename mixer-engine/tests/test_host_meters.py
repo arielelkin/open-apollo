@@ -31,6 +31,33 @@ def send_level(send):
     return f"{IN0}/sends/{send}/meters/0/MeterLevel/value"
 
 
+def test_unmapped_headphone_levels_keep_legacy_silence(daemon, tree):
+    outputs = tree.get("/devices/0/outputs", recursive=True)["children"]
+    marked = set()
+    for index, output in outputs.items():
+        meters = output.get("children", {}).get("meters", {})
+        for lane, meter in meters.get("children", {}).items():
+            for name, prop in meter["properties"].items():
+                if "meter_available" in prop:
+                    assert prop["meter_available"] is False
+                    marked.add((index, lane, name))
+                    path = f"/devices/0/outputs/{index}/meters/{lane}/{name}/value"
+                    assert tree.get(path) == read(daemon, path) == SILENCE_DB
+    assert marked == {(hp, lane, "MeterLevel")
+                      for hp in ("19", "20") for lane in ("0", "1")}
+
+
+def test_mapped_headphone_lane_is_available(monkeypatch, router, tree, meter):
+    # Simulate a provider that can measure only one lane.
+    monkeypatch.setattr("ua_mixer_daemon.meter_channel",
+                        lambda kind, index, lane, *args: 0 if lane == 0 else None)
+    daemon = MixerDaemon(tree, router, metering=meter)
+    base = "/devices/0/outputs/19/meters"
+    assert "meter_available" not in tree.get(f"{base}/0/MeterLevel")
+    assert tree.get(f"{base}/1/MeterLevel")["meter_available"] is False
+    assert read(daemon, f"{base}/0/MeterLevel/value") == meter.get_channel_meter(0)[0]
+
+
 def test_input_meter_is_pre_fader_by_default(daemon, tree):
     tree.set_value(IN0 + "/FaderLevel/value", -10.0)
     assert read(daemon, LEVEL) == pytest.approx(-6.0, abs=0.05)

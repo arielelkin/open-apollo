@@ -2794,6 +2794,19 @@ class HardwareRouter:
                 return ch
         return None
 
+    def _has_hp2_focus_bit(self) -> bool:
+        # On larger preamp banks this word contains input flags instead.
+        return len(self.preamp_inputs()) <= 4
+
+    def headphone_focus_outputs(self):
+        """CUE SelectedOnFront aliases for unambiguous physical headphones."""
+        if self.output_index("hp", 1) is not None and not self._has_hp2_focus_bit():
+            return
+        for n in (0, 1):
+            cue, hp = self.output_index("cue", n), self.output_index("hp", n)
+            if cue is not None and hp is not None:
+                yield cue, hp
+
     def talkback_bus(self) -> int:
         """Hardware bus of the talkback input: the model's talkback
         synch-in (Twin MkII 2), else 0x0A."""
@@ -5344,7 +5357,7 @@ class HardwareRouter:
         # Headphone 2 rather than 1: word 5 bit 30 on models with four
         # preamps or fewer, where word 5 holds no preamp flags (x4, titan
         # 2026-10-11: set while the HP2 knob was the front-panel focus)
-        result["hp_focus_hp2"] = (len(self.preamp_inputs()) <= 4
+        result["hp_focus_hp2"] = (self._has_hp2_focus_bit()
                                   and bool(data[5] & (1 << 30)))
         result["front_panel_input"] = (data[3] >> 28) & 7
 

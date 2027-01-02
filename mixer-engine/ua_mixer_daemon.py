@@ -889,6 +889,12 @@ class MixerDaemon:
         # Meter channels and gains follow the tree (_meter_config)
         self.state.register_change_observer(
             "openapollo.meter_config", self._on_tree_change_for_meters)
+        self._mark_unmapped_headphone_meters()
+        if isinstance(hw_router, HardwareRouter):
+            for cue, hp in hw_router.headphone_focus_outputs():
+                focus = state.get_prop_dict(f"/devices/0/outputs/{cue}/SelectedOnFront")
+                if focus is not None:
+                    focus["headphone_output"] = hp
         # Settings > PEAK HOLD / CLIP HOLD also set the host meters' holds
         self.state.register_change_observer(
             "openapollo.meter_holds", self._on_meter_holds)
@@ -1800,6 +1806,26 @@ class MixerDaemon:
             'prop': prop,
         }
 
+    def _mark_unmapped_headphone_meters(self):
+        """Flag placeholder HP levels in the served map, retaining legacy values."""
+        outputs = self.state.get("/devices/0/outputs") or {}
+        for index in outputs.get("children", {}):
+            base = f"/devices/0/outputs/{index}"
+            io_type = self.state.get_value(f"{base}/IOType")
+            if io_type:
+                is_hp = io_type == "Headphone"
+            else:
+                is_hp = str(self.state.get_value(f"{base}/Name")).startswith("HP")
+            if not is_hp:
+                continue
+            meters = self.state.get(f"{base}/meters") or {}
+            for lane in meters.get("children", {}):
+                path = f"{base}/meters/{lane}/MeterLevel"
+                level = self.state.get_prop_dict(path)
+                entry = self._parse_meter_path(f"{path}/value")
+                if level is not None and entry and self._meter_config(entry)[0] is None:
+                    level["meter_available"] = False
+
     def _read_meter(self, entry: dict):
         """One meter property (entry['prop']) from _read_meter_values."""
         return self._read_meter_values(entry)[_METER_PROP_INDEX[entry['prop']]]
@@ -2175,15 +2201,15 @@ class MixerDaemon:
         self._push_to_clients(tapered, rb[f"{key}_level_tapered"])
 
     def _sync_front_panel(self, rb: dict, last_rb: dict, preamps: list):
-        """SelectedOnFront of the monitor, CUE 1 and the preamp inputs.
+        """SelectedOnFront of the monitor, headphone cues and preamp inputs.
 
         As the Mixer Engine (applySettings1, applyInputGainSettings): when
         word 0 changes, bit 27 set means the front panel is on the
-        headphones (bit 26; CUE 1, the cue with SynchOut 2 in every UA
-        template) or else the monitor, and no input is selected; bit 27
+        headphones (bit 26; CUE 1, or CUE 2 for a distinct HP 2 indication)
+        or else the monitor, and no input is selected; bit 27
         clear selects nothing on the outputs and the preamp in word 3
-        [30:28] on the inputs.  A change of word 3 [30:28] alone re-selects
-        the inputs.
+        [30:28] on the inputs. A change of word 3 [30:28] alone re-selects
+        the inputs only while the panel is in preamp mode.
         """
         words, last = rb.get("words"), last_rb.get("words")
         if not words:
@@ -2212,7 +2238,8 @@ class MixerDaemon:
                         f"/devices/0/inputs/{inp}/SelectedOnFront", False, force)
             else:
                 select_inputs = True
-        if select_inputs or (not force and (words[3] ^ last[3]) & 0x70000000):
+        if select_inputs or (not force and not rb["hp_focus_valid"]
+                             and (words[3] ^ last[3]) & 0x70000000):
             sel = rb["front_panel_input"]
             for ch, inp in enumerate(preamps):
                 self._push_if_present(
