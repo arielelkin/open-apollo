@@ -148,15 +148,96 @@ def _default_name(kind, metadata):
     return name if isinstance(name, str) else ""
 
 
-def _default_route(kind, metadata, nodes, devices, links, card):
+def _props(o):
+    return (o.get("info") or {}).get("props") or {}
+
+
+def _positions(props):
+    """pw-dump can report audio.position as an array or a SPA list string."""
+    if "audio.position" not in props:
+        return None
+    value = props["audio.position"]
+    if isinstance(value, str):
+        value = value.strip().removeprefix("[").removesuffix("]")
+        value = value.replace(",", " ").split()
+    if (not isinstance(value, list) or not all(isinstance(c, str) and c for c in value)
+            or len(set(value)) != len(value)):
+        return set()
+    return set(value)
+
+
+def _port_channel(ports, link, direction, seen):
+    """Resolve a link's global port ID and check ownership and direction."""
+    port_id = link.get(direction + "-port-id")
+    if type(port_id) is not int or port_id in seen or port_id not in ports:
+        return None
+    seen.add(port_id)
+    port = ports[port_id]
+    props = port["props"]
+    directions = (direction, "in" if direction == "input" else "out")
+    if (_whole(props.get("node.id")) != link[direction + "-node-id"]
+            or port.get("direction", direction) not in directions
+            or props.get("port.direction", direction) not in directions):
+        return None
+    channel = props.get("audio.channel")
+    return channel if isinstance(channel, str) and channel else None
+
+
+def _widths(node, direction, positions):
+    """All explicit width hints, leaving an undeclared width unknown."""
+    counts = set()
+    for data, key in ((node.get("info") or {}, f"n-{direction}-ports"),
+                      (_props(node), "audio.channels")):
+        if key in data:
+            counts.add(_whole(data[key]) or 0)
+    if positions is not None:
+        counts.add(len(positions))
+    return counts
+
+
+def _complete_lanes(endpoint, stream, pcm, side, target, routes, ports):
+    # Both halves must describe the same width, even if they use different
+    # labels. The number of surviving links alone cannot establish that width.
+    width = len(routes)
+    positions = _positions(_props(stream))
+    widths = _widths(endpoint, target, _positions(_props(endpoint)))
+    widths.update(_widths(stream, side, positions))
+    if widths != {width}:
+        return False
+
+    pcm_positions = _positions(_props(pcm))
+    if any(n < width for n in _widths(pcm, target, pcm_positions)):
+        return False
+    if positions is not None and pcm_positions is not None and not positions <= pcm_positions:
+        return False
+
+    # Reduced snapshots can omit ports entirely. Once links identify ports,
+    # check both ends of each link, independent of graph enumeration order.
+    if not any("input-port-id" in link or "output-port-id" in link for link in routes):
+        owners = {stream["id"], pcm["id"]}
+        return not any(_whole(p["props"].get("node.id")) in owners
+                       for p in ports.values())
+
+    seen_ports, channels = set(), set()
+    for link in routes:
+        channel = _port_channel(ports, link, side, seen_ports)
+        if (channel is None or channel in channels
+                or channel != _port_channel(ports, link, target, seen_ports)):
+            return False
+        channels.add(channel)
+    return ((positions is None or channels == positions)
+            and (pcm_positions is None or channels <= pcm_positions))
+
+
+def _default_route(kind, metadata, nodes, devices, links, ports, card):
     """Only expose a named default whose loopback leads to the selected PCM."""
     name = _default_name(kind, metadata)
     if type(card) is not int or card < 0 or not name.startswith("apollo_"):
         return ""
-    matches = [i for i, p in nodes.items() if p.get("node.name") == name]
+    matches = [i for i, node in nodes.items() if _props(node).get("node.name") == name]
     if len(matches) != 1:
         return ""
-    endpoint = nodes[matches[0]]
+    endpoint = _props(nodes[matches[0]])
     group = endpoint.get("node.group")
     if (endpoint.get("media.class") != "Audio/" + kind
             or not isinstance(group, str) or not group):
@@ -164,11 +245,11 @@ def _default_route(kind, metadata, nodes, devices, links, card):
 
     # A loopback's two halves share a group. Only the stream half links
     # to hardware. Paused links still describe the suspended graph.
-    peers = [i for i, p in nodes.items()
-             if i != matches[0] and p.get("node.group") == group]
+    peers = [i for i, node in nodes.items()
+             if i != matches[0] and _props(node).get("node.group") == group]
     side, target = ("output", "input") if kind == "Sink" else ("input", "output")
     stream_class = f"Stream/{side.title()}/Audio"
-    if len(peers) != 1 or nodes[peers[0]].get("media.class") != stream_class:
+    if len(peers) != 1 or _props(nodes[peers[0]]).get("media.class") != stream_class:
         return ""
     routes = [link for link in links if link.get(side + "-node-id") == peers[0]]
     if not routes or any(link.get("state") not in ("active", "paused")
@@ -178,22 +259,24 @@ def _default_route(kind, metadata, nodes, devices, links, card):
     if len(targets) != 1:
         return ""
     pcm = nodes.get(targets.pop(), {})
-    cards = apollo_pcm_cards(pcm, devices, kind)
-    return name if cards == {str(card)} else ""
+    cards = apollo_pcm_cards(_props(pcm), devices, kind)
+    if cards != {str(card)} or not _complete_lanes(
+            nodes[matches[0]], nodes[peers[0]], pcm, side, target, routes, ports):
+        return ""
+    return name
 
 
 def snapshot(objs, top=None, owner="", card=None):
     """The panel's values from a pw-dump object list and parse_top rows."""
     top = top or {}
 
-    def props(o):
-        return (o.get("info") or {}).get("props") or {}
-
     nodes = {o["id"]: o for o in objs if o.get("type") == _NODE}
-    clients = {o["id"]: props(o) for o in objs
+    clients = {o["id"]: _props(o) for o in objs
                if o.get("type") == "PipeWire:Interface:Client"}
-    node_props = {i: props(o) for i, o in nodes.items()}
-    devices = {str(o["id"]): props(o) for o in objs
+    ports = {o["id"]: o["info"] for o in objs
+             if o.get("type") == "PipeWire:Interface:Port" and type(o.get("id")) is int
+             and isinstance(o.get("info"), dict) and isinstance(o["info"].get("props"), dict)}
+    devices = {str(o["id"]): _props(o) for o in objs
                if o.get("type") == "PipeWire:Interface:Device" and "id" in o}
     settings, defaults = {}, []
     for o in objs:
@@ -207,20 +290,20 @@ def snapshot(objs, top=None, owner="", card=None):
                         for m in o.get("metadata") or []
                         if m.get("subject", 0) == 0}
     # the Apollo's ALSA nodes first, then the virtual ones
-    apollo = sorted((i for i, o in nodes.items() if is_apollo(props(o))),
-                    key=lambda i: (props(nodes[i]).get("alsa.driver_name")
+    apollo = sorted((i for i, o in nodes.items() if is_apollo(_props(o))),
+                    key=lambda i: (_props(nodes[i]).get("alsa.driver_name")
                                    != "ua_apollo", i))
 
     node_rows = []
     for i in apollo:
-        p, info, t = props(nodes[i]), nodes[i].get("info") or {}, top.get(i, {})
+        p, info, t = _props(nodes[i]), nodes[i].get("info") or {}, top.get(i, {})
         cls = p.get("media.class", "")
-        ports = info.get("n-output-ports" if "Source" in cls else "n-input-ports")
+        port_count = info.get("n-output-ports" if "Source" in cls else "n-input-ports")
         node_rows.append({
             "id": i, "name": p.get("node.name", ""),
             "description": p.get("node.description") or p.get("node.nick") or "",
             "class": cls, "state": info.get("state") or "",
-            "channels": _int(p.get("audio.channels")) or _int(ports),
+            "channels": _int(p.get("audio.channels")) or _int(port_count),
             "rate": t.get("rate") or _int(p.get("audio.rate")),
             "quantum": t.get("quantum")
             or _int(str(p.get("node.latency", "")).split("/")[0])})
@@ -236,10 +319,10 @@ def snapshot(objs, top=None, owner="", card=None):
                                        (in_id, out_id, "capture")):
             s = nodes.get(sid)
             if (target not in apollo or s is None or (sid, target) in seen
-                    or not props(s).get("media.class", "").startswith("Stream/")):
+                    or not _props(s).get("media.class", "").startswith("Stream/")):
                 continue
             seen.add((sid, target))
-            p = props(s)
+            p = _props(s)
             pid = p.get("application.process.id") or (
                 clients.get(_int(p.get("client.id"))) or {}).get(
                     "application.process.id")
@@ -248,16 +331,16 @@ def snapshot(objs, top=None, owner="", card=None):
                 "app": p.get("application.name") or p.get("node.description")
                 or p.get("node.name", ""),
                 "direction": direction,
-                "target": props(nodes[target]).get("node.description")
-                or props(nodes[target]).get("node.name", ""),
+                "target": _props(nodes[target]).get("node.description")
+                or _props(nodes[target]).get("node.name", ""),
                 "state": (s.get("info") or {}).get("state") or "",
                 "pid": _int(pid)})
 
     # The graph's rate and quantum: forced, else what the Apollo's driver
     # node runs at, else the defaults
     alsa = [i for i in apollo
-            if props(nodes[i]).get("alsa.driver_name") == "ua_apollo"]
-    running = next((t for t in (top.get(_int(props(nodes[i]).get(
+            if _props(nodes[i]).get("alsa.driver_name") == "ua_apollo"]
+    running = next((t for t in (top.get(_int(_props(nodes[i]).get(
         "node.driver-id")) or i) for i in alsa) if t and t["quantum"]), {})
     force_q = _int(settings.get("clock.force-quantum"))
     force_r = _int(settings.get("clock.force-rate"))
@@ -273,8 +356,8 @@ def snapshot(objs, top=None, owner="", card=None):
             r"\d+", str(settings.get("clock.allowed-rates", "")))]),
         "Nodes": json.dumps(node_rows), "Streams": json.dumps(streams),
         "Xruns": sum(top.get(i, {}).get("err", 0) for i in apollo),
-        "DefaultSink": _default_route("Sink", defaults, node_props, devices, links, card),
-        "DefaultSource": _default_route("Source", defaults, node_props, devices, links, card),
+        "DefaultSink": _default_route("Sink", defaults, nodes, devices, links, ports, card),
+        "DefaultSource": _default_route("Source", defaults, nodes, devices, links, ports, card),
         "Owner": owner,
     }
 

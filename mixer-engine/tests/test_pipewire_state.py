@@ -131,6 +131,114 @@ def test_defaults_require_exclusive_loopback_links_to_the_selected_card():
     assert s.poll(0)["DefaultSource"] == ""
 
 
+def test_default_checks_both_loopback_widths_even_without_port_objects():
+    objs, info, _ = desktop()
+    s, _ = state(objs)
+    assert s.poll(0)["DefaultSink"] == "apollo_monitor"
+    objs.remove(next(o for o in objs if o.get("id") == 202))
+    info[201]["state"] = "paused"
+    for node, direction in ((121, "output"), (120, "input")):
+        v = s.poll(0)
+        assert v["DefaultSink"] == ""
+        assert v["DefaultSource"] == "apollo_mic_1" and v["Quantum"] == 1024
+        info[node]["n-" + direction + "-ports"] = 1
+    info[121]["props"]["audio.position"] = "[ AUX0 AUX1 ]"
+    assert s.poll(0)["DefaultSink"] == ""
+    info[121]["props"]["audio.position"] = "[ AUX0 ]"
+    info[120]["props"]["audio.channels"] = "2"
+    assert s.poll(0)["DefaultSink"] == ""
+
+
+def test_route_needs_independent_width_and_enough_pcm_channels():
+    objs, info, _ = desktop()
+    s, _ = state(objs)
+    for obj, key in ((info[100], "n-input-ports"), (info[100]["props"], "audio.channels")):
+        with patch.dict(obj, {key: 1}):
+            assert s.poll(0)["DefaultSink"] == ""
+    del info[120]["n-input-ports"], info[121]["n-output-ports"]
+    with patch.dict(info[120]["props"], {"audio.position": "[ FL FR ]"}):
+        assert s.poll(0)["DefaultSink"] == "apollo_monitor"
+    objs.remove(next(o for o in objs if o.get("id") == 202))
+    assert s.poll(0)["DefaultSink"] == ""
+
+
+def test_unrelated_malformed_ports_leave_settings_and_routes_intact():
+    objs, _, _ = desktop()
+    s, _ = state(objs)
+    expected = s.poll(0)
+    for data in ([1], {"props": [1]}):
+        objs.append({"type": "PipeWire:Interface:Port", "id": 500, "info": data})
+        assert s.poll(0) == expected
+        objs.pop()
+
+
+def test_default_checks_distinct_matching_lanes_on_the_selected_pcm():
+    objs, info, defaults = desktop()
+    defaults[0]["value"] = {"name": "apollo_line_out_78"}
+    info[120]["props"]["node.name"] = "apollo_line_out_78"
+    for node in (120, 121):
+        info[node]["props"]["node.description"] = "Apollo Line Out 7+8"
+    info[120]["props"]["audio.position"] = ["FL", "FR"]
+    info[121]["props"]["audio.position"] = "[ AUX8 AUX9 ]"
+    info[100]["props"]["audio.position"] = "[ AUX0 AUX1 AUX8 AUX9 ]"
+    for port, node, channel, direction in (
+        (300, 121, "AUX8", "out"), (301, 121, "AUX9", "out"),
+        (302, 100, "AUX8", "in"), (303, 100, "AUX9", "in"),
+        (304, 100, "AUX8", "out"),
+    ):
+        info[port] = {"props": {"node.id": str(node), "audio.channel": channel,
+                                "port.direction": direction}}
+        objs.append({"type": "PipeWire:Interface:Port", "id": port, "info": info[port]})
+    info[201].update({"output-port-id": 301, "input-port-id": 303})
+    info[202].update({"output-port-id": 300, "input-port-id": 302})
+    s, _ = state(objs)
+    assert s.poll(0)["DefaultSink"] == "apollo_line_out_78"
+    with patch.dict(info[301], {"props": [1]}):
+        v = s.poll(0)
+        assert v["DefaultSink"] == ""
+        assert v["DefaultSource"] == "apollo_mic_1" and v["Quantum"] == 1024
+    for obj, key, bad in (
+        (info[201], "input-port-id", 302),
+        (info[201], "output-port-id", 300),
+        (info[201], "output-port-id", 999),
+        (info[202], "input-port-id", 304),
+        (info[303]["props"], "node.id", 140),
+        (info[301]["props"], "node.id", 130),
+        (info[121]["props"], "audio.position", "[ AUX8 AUX8 ]"),
+        (info[121]["props"], "audio.position", "[ AUX0 AUX1 ]"),
+        (info[100]["props"], "audio.position", "[ AUX0 AUX1 ]"),
+    ):
+        with patch.dict(obj, {key: bad}):
+            assert s.poll(0)["DefaultSink"] == "", key
+    with patch.dict(info[301]["props"], {"audio.channel": "AUX8"}), \
+            patch.dict(info[303]["props"], {"audio.channel": "AUX8"}):
+        assert s.poll(0)["DefaultSink"] == ""
+    info[201]["input-port-id"], info[202]["input-port-id"] = 302, 303
+    assert s.poll(0)["DefaultSink"] == ""
+
+
+def test_paused_mono_source_can_share_a_capture_port_with_another_stream():
+    objs, info, _ = desktop()
+    info[110]["props"]["audio.position"] = "[ MONO ]"
+    info[111]["props"]["audio.position"] = "[ AUX0 ]"
+    for port, node, direction in ((400, 101, "output"), (401, 111, "input")):
+        info[port] = {"direction": direction,
+                      "props": {"node.id": node, "audio.channel": "AUX0"}}
+        objs.append({"type": "PipeWire:Interface:Port", "id": port, "info": info[port]})
+    info[200].update({"output-port-id": 400, "input-port-id": 401})
+    objs.append({"type": "PipeWire:Interface:Node", "id": 150,
+                 "info": {"props": {"media.class": "Stream/Input/Audio"}}})
+    objs.append({"type": "PipeWire:Interface:Port", "id": 403,
+                 "info": {"props": {"node.id": 150, "audio.channel": "AUX0"}}})
+    objs.append({"type": "PipeWire:Interface:Link", "id": 402,
+                 "info": {"output-node-id": 101, "input-node-id": 150,
+                          "output-port-id": 400, "input-port-id": 403, "state": "paused"}})
+    s, _ = state(objs)
+    assert s.poll(0)["DefaultSource"] == "apollo_mic_1"
+    info[400]["props"]["audio.channel"] = "AUX2"
+    assert s.poll(0)["DefaultSource"] == ""
+
+
 def test_default_direction_and_pcm_must_match_the_endpoint():
     for kind, card, direction in (("DefaultSink", 100, "playback"), ("DefaultSource", 101, "capture")):
         objs, info, _ = desktop()
