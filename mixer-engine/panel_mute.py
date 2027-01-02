@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Opt-in local MON mute. Engine clients still only observe the panel."""
+"""Opt-in local MON mute. Only the private mixer connection can issue a guarded SET."""
 import asyncio
 import logging
 import re
 import secrets
 import time
 
+from panel_alsa import OUTPUT_TIMEOUT_NS, fresh_dispatch
 from panel_readback import PANEL_TIMEOUT_NS
 from panel_socket import LocalMonitor, run_with_monitor
 from panel_twin_mkii import TwinMkII
@@ -20,8 +21,14 @@ class PanelMute(LocalMonitor):
     metadata = dict(panel_backend=TwinMkII.control_backend, panel_mute_only=True)
     pattern = re.compile(rb"[0-9a-f]{32} mute 1\n")
 
-    def __init__(self, observer, path, write):
+    def __init__(self, observer, path, write, *, engine=False):
         super().__init__(observer, path, write)
+        self.engine = engine
+        if engine:
+            self.metadata = dict(panel_backend="engine-v1", panel_mute_only=True)
+            self.property = observer.profile.mon + "/Mute"
+            observer.state.get_prop_dict(self.property)["panel_action"] = "mute-on"
+        self.task = None
         self.pending = None
         self.dispatched = None
 
@@ -48,43 +55,52 @@ class PanelMute(LocalMonitor):
             self.baseline = values.copy()
             self._offer(secrets.token_hex(16) + " mute")
 
-    async def _apply(self, line):
+    def _reserve(self, offer, deadline):
+        """Consume the exact observation before handing the only write to a worker."""
         observer = self.observer
         now = _now()
-        if self.dispatched == line:
-            # A second client could have raced with the first. Don't report
-            # an unused grant when this exact token reached the driver.
-            return None
+        if self.dispatched == offer:
+            return "unknown"
         if (self.busy or self.invalid or observer._closing or not observer.server
-                or not observer.server.is_serving() or not self.offer
+                or not observer.server.is_serving() or not self.offer or self.offer != offer
                 or not 0 < observer.source.mute_since <= self.generation
-                or (self.offer + " 1\n").encode() != line
-                or not 0 <= now - observer.source.sample_ns < PANEL_TIMEOUT_NS):
-            return b"declined "
-
+                or not 0 <= now - observer.source.sample_ns < PANEL_TIMEOUT_NS
+                or not fresh_dispatch(now, deadline)):
+            return "declined"
         self.busy = True
         self.idle.clear()
+        self.dispatched = offer
+        self.withdraw()
+        return None
+
+    def output_ready(self):
+        source = self.observer.source
+        return (not self.invalid and not self.observer._closing
+                and 0 < source.mute_since <= self.generation
+                and 0 <= _now() - source.sample_ns < PANEL_TIMEOUT_NS)
+
+    def _dispatch(self, deadline):
+        if not self.output_ready() or not fresh_dispatch(_now(), deadline):
+            return False
+        return self.write(self.generation, deadline)
+
+    async def _apply(self, deadline):
         try:
-            self.dispatched = line
-            self._offer("")
-            wrote = await asyncio.to_thread(self.write, self.generation,
-                                            now + 2_000_000_000)
+            wrote = await asyncio.to_thread(self._dispatch, deadline)
             if wrote is False:
                 self.dispatched = None
-                return b"declined "   # No command reached the mailbox.
+                return "declined"
             if wrote is not True:
                 raise OSError("no driver receipt")
             self.completed = _now()
             self.expected = dict(self.baseline, monitor_mute=True)
             self.pending = asyncio.get_running_loop().create_future()
-            matched = await asyncio.wait_for(self.pending, PANEL_TIMEOUT_NS / 1e9)
-            if (not matched or self.invalid or observer._closing
-                    or _now() - self.completed >= PANEL_TIMEOUT_NS):
+            limit = min(deadline, self.completed + PANEL_TIMEOUT_NS)
+            matched = await asyncio.wait_for(self.pending, (limit - self.completed) / 1e9)
+            if not matched or self.invalid or self.observer._closing or _now() >= limit:
                 raise OSError("panel changed during MON mute")
-            return b"applied "
+            return "applied"
         except BaseException:
-            # Do not advertise a new grant after an ambiguous write. Passive
-            # metering and panel readback remain available.
             self.invalid = True
             logging.exception("MON mute unconfirmed. Further writes disabled.")
             raise
@@ -94,11 +110,51 @@ class PanelMute(LocalMonitor):
             self.idle.set()
 
     async def _request(self, writer, match, accepted):
+        # Compatibility with the original single-command client.
         line = match[0]
-        reply = await self._apply(line)
-        if reply is not None:
-            writer.write(reply + line)
+        deadline = _now() + OUTPUT_TIMEOUT_NS
+        outcome = self._reserve(line[:-3].decode("ascii"), deadline) or await self._apply(deadline)
+        if outcome != "unknown":
+            writer.write(outcome.encode("ascii") + b" " + line)
             await writer.drain()
+
+    def submit(self, client, cmd):
+        """Only reached on a peer-checked engine connection."""
+        params = cmd.raw_params
+        def receipt(outcome):
+            if client.closed:
+                return
+            if outcome == "applied":
+                self.observer._send_response(client, cmd.path, True, params)
+            else:
+                self.observer._send_engine_error(client, cmd.path, "openapollo.panel_" + outcome, params)
+
+        if (cmd.path != self.property + "/value" or cmd.value is not True
+                or params.keys() != {"func_id", "if_panel", "expected", "until_ns"}
+                or any(not isinstance(value, str) for value in params.values())
+                or params["expected"] != "false"
+                or not re.fullmatch("[0-9a-f]{32}", params["if_panel"])
+                or not re.fullmatch("[1-9][0-9]{0,18}", params["until_ns"])
+                or not re.fullmatch("[1-9][0-9]{0,18}", params["func_id"])):
+            receipt("declined")
+            return
+        deadline = int(params["until_ns"])
+        if deadline - OUTPUT_TIMEOUT_NS < client.panel_since:
+            receipt("declined")
+            return
+        refused = self._reserve(params["if_panel"] + " mute", deadline)
+        if refused:
+            receipt(refused)
+            return
+
+        async def finish():
+            try:
+                outcome = await self._apply(deadline)
+            except Exception:
+                outcome = "unknown"
+            receipt(outcome)
+
+        self.task = asyncio.create_task(finish())
 
 
 async def run_with_mute(observer, path, write):

@@ -53,14 +53,14 @@ def control(card, source, *, outputs=False, output_ready=None):
         # Only the request itself may return a definitive refusal. Never
         # confuse an ESTALE from the binding checks with that receipt.
         verify()
-        if not outputs and time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= deadline:
+        if not fresh_dispatch(time.clock_gettime_ns(time.CLOCK_BOOTTIME), deadline):
             return False
         fields = (operation, target, generation, deadline)
         for index, field in enumerate(fields):
             lib.snd_ctl_elem_value_set_integer64(value, index, c.c_longlong(field))
         # Card verification can stall after the worker leaves its queue.
-        if outputs and ((output_ready is not None and not output_ready()) or
-                        not fresh_dispatch(time.clock_gettime_ns(time.CLOCK_BOOTTIME), deadline)):
+        if ((output_ready is not None and not output_ready())
+                or not fresh_dispatch(time.clock_gettime_ns(time.CLOCK_BOOTTIME), deadline)):
             return False
         rc = lib.snd_ctl_elem_write(handle, value)
         verify()

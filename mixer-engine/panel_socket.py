@@ -25,6 +25,7 @@ class LocalMonitor:
     """One same-UID listener, installed before the read-only observer starts."""
 
     property_path = "/devices/0/PanelControls"
+    engine = False
 
     def __init__(self, observer, path, write):
         self.offer = ""
@@ -49,7 +50,14 @@ class LocalMonitor:
     async def _accept(self, reader, writer):
         self.peers.add(writer)
         try:
-            if self.invalid or _peer_uid(writer) != os.getuid():
+            # A failed command retires write authority. The shared engine
+            # must still accept new read-only observers until shutdown.
+            if ((self.invalid and not self.engine) or self.observer._closing
+                    or not self.server or not self.server.is_serving()
+                    or _peer_uid(writer) != os.getuid()):
+                return
+            if self.engine:
+                await self.observer._handle_text_client(reader, writer, local=True)
                 return
             accepted = self.offer
 
@@ -95,8 +103,12 @@ class LocalMonitor:
             # We own cleanup even on 3.13+, after any active operation drains.
             cleanup = {"cleanup_socket": False} if sys.version_info >= (3, 13) else {}
             self.server = await asyncio.start_unix_server(
-                self._accept, sock=sock, limit=96, backlog=4, start_serving=False, **cleanup)
-            await self.server.start_serving()
+                self._accept, sock=sock, limit=65536 if self.engine else 96,
+                backlog=4, start_serving=False, **cleanup)
+            # Persistent clients must not receive the initial, incomplete
+            # tree. The observer starts this listener after the TCP bind.
+            if not self.engine:
+                await self.server.start_serving()
             o.state.add_runtime_property(self.property_path, {"type": "string", "value": "", "readonly": True})
             o.state.get_prop_dict(self.property_path).update(
                 panel_control=True, **self.metadata)

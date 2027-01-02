@@ -50,13 +50,37 @@ def synthetic_alsa(monkeypatch):
     lib.snd_ctl_hw_open.side_effect = open_control
     loader = Mock(return_value=lib)
     monkeypatch.setattr(panel_alsa.c, "CDLL", loader)
-    clock = Mock(return_value=DEADLINE - 1)
+    clock = Mock(return_value=DEADLINE - panel_alsa.OUTPUT_TIMEOUT_NS)
     monkeypatch.setattr(panel_alsa, "time", SimpleNamespace(
         CLOCK_BOOTTIME=7, clock_gettime_ns=clock))
     identity = object()
     source = SimpleNamespace(identity=identity, binding=Mock(return_value=identity))
     yield lib, source, clock
     loader.assert_called_once_with("libasound.so.2")
+
+
+@pytest.mark.parametrize("age", [-1, 500_000_000, 1_999_999_999])
+def test_stale_mute_after_card_check_cannot_enter_alsa(synthetic_alsa, age):
+    lib, source, clock = synthetic_alsa
+    with panel_alsa.control(SYNTHETIC_CARD, source) as mute:
+        def verify():
+            clock.return_value = DEADLINE - 2_000_000_000 + age
+            return source.identity
+        source.binding.side_effect = verify
+        assert mute(GENERATION, DEADLINE) is False
+    lib.snd_ctl_elem_write.assert_not_called()
+
+
+def test_shutdown_during_card_verification_prevents_mute(synthetic_alsa):
+    lib, source, _ = synthetic_alsa
+    ready = Mock(return_value=True)
+    with panel_alsa.control(SYNTHETIC_CARD, source, output_ready=ready) as mute:
+        def verify():
+            ready.return_value = False
+            return source.identity
+        source.binding.side_effect = verify
+        assert mute(GENERATION, DEADLINE) is False
+    lib.snd_ctl_elem_write.assert_not_called()
 
 
 def test_lease_locks_and_writes_four_integer64_fields(synthetic_alsa):
@@ -66,7 +90,7 @@ def test_lease_locks_and_writes_four_integer64_fields(synthetic_alsa):
         lib.snd_ctl_close.assert_not_called()
         assert mute(GENERATION, DEADLINE) is True
         lib.snd_ctl_close.assert_not_called()
-    clock.assert_called_once_with(panel_alsa.time.CLOCK_BOOTTIME)
+    assert clock.call_args_list == [call(panel_alsa.time.CLOCK_BOOTTIME)] * 2
 
     handle, ident = lib.snd_ctl_elem_lock.call_args.args
     info, info_id = lib.snd_ctl_elem_info_set_id.call_args.args

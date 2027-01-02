@@ -16,6 +16,7 @@ import pytest
 import panel_mute
 import panel_readback
 import panel_socket
+import ua_mixer_daemon as daemon
 from panel_mute import PanelMute
 from test_panel_observer import observer  # noqa: F401
 from test_panel_readback import TEXT, source  # noqa: F401
@@ -35,10 +36,10 @@ def advance(observer, text=_BASE):
 
 
 @asynccontextmanager
-async def session(observer, write):
+async def session(observer, write, *, engine=False):
     with tempfile.TemporaryDirectory(dir="/tmp") as name:
         path = Path(name).resolve() / "monitor"
-        async with PanelMute(observer, path, write) as ctl:
+        async with PanelMute(observer, path, write, engine=engine) as ctl:
             await observer._listen_engine()
             try:
                 advance(observer)
@@ -330,4 +331,131 @@ def test_client_confirms_real_published_readback(observer, client):
                 assert json.loads(out) == dict(device="0", result="confirmed",
                                               snapshot={observer.profile.mon + "/Mute/value": True})
             assert not ctl.offer and commands == [gen]
+    asyncio.run(run())
+
+
+async def frame(reader):
+    return json.loads((await asyncio.wait_for(reader.readuntil(b"\0"), 2))[:-1])
+
+
+@asynccontextmanager
+async def subscriber(ctl, tcp=False, *, muted=False):
+    if tcp:
+        address = ctl.observer.server.sockets[0].getsockname()
+        reader, writer = await asyncio.open_connection(*address)
+    else:
+        reader, writer = await asyncio.open_unix_connection(str(ctl.path))
+    try:
+        mute = ctl.property + "/value"
+        writer.write(f"subscribe {mute}\0".encode())
+        while (initial := await frame(reader))["path"] != mute:
+            pass  # Initial unsolicited engine status.
+        assert initial["data"] is muted
+        yield reader, writer
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+@_REAL_USER
+@pytest.mark.parametrize("case", ["confirmed", "disconnect", "mismatch"])
+def test_engine_mute_receipt_follows_shared_readback(observer, monkeypatch, case):
+    monkeypatch.setattr(daemon, "time", panel_readback.time)
+    calls = []
+
+    def write(generation, deadline):
+        calls.append((generation, deadline))
+        return True
+
+    async def run():
+        async with session(observer, write, engine=True) as ctl, subscriber(ctl) as (r, w), \
+                subscriber(ctl, tcp=True) as (public, tcp), subscriber(ctl) as (other, second):
+            mute = ctl.property + "/value"
+            controls = ctl.property_path + "/value"
+            w.write(f"subscribe {controls}\0".encode())
+            nonce, action = (await frame(r))["data"].split()
+            assert action == "mute"
+            deadline = panel_readback.time.now + 2_000_000_000
+            params = dict(if_panel=nonce, expected="false", until_ns=str(deadline), func_id=1)
+            request = (f"set {mute}?if_panel={nonce}&expected=false&until_ns={deadline}"
+                       "&func_id=1 true\0").encode()
+            tcp.write(request)
+            assert "read-only" in (await frame(public))["error"]
+            assert not calls and ctl.offer
+
+            generation = observer.source.generation
+            w.write(request)
+            assert await frame(r) == dict(path=controls, data="")
+            second.write(request.replace(b"func_id=1", b"func_id=2"))
+            assert await frame(other) == dict(path=mute, parameters=dict(params, func_id=2),
+                                              error="openapollo.panel_unknown")
+            while not ctl.pending and ctl.busy:
+                await asyncio.sleep(.001)
+            assert calls == [(generation, deadline)]
+            # A GET on the same stream fences earlier replies without a sleep.
+            w.write(f"get {mute}?func_id=3\0".encode())
+            assert await frame(r) == dict(path=mute, parameters=dict(func_id=3), data=False)
+            if case == "disconnect":
+                w.write_eof()
+                assert await asyncio.wait_for(r.read(), 2) == b""
+            sample = _MUTED.replace("since 40", "since 0")
+            if case == "mismatch":
+                sample = sample.replace("raw 44", "raw 45")
+            advance(observer, sample)
+            for reader in (public, other):
+                assert await frame(reader) == dict(path=mute, data=True)
+            if case != "disconnect":
+                assert await frame(r) == dict(path=mute, data=True)
+                result = dict(data=True) if case == "confirmed" else dict(error="openapollo.panel_unknown")
+                assert await frame(r) == dict(path=mute, parameters=params, **result)
+            await ctl.task
+            assert ctl.invalid == (case == "mismatch")
+            if case == "mismatch":
+                # Ambiguous write disables edits, not passive readback on
+                # subsequent connections to this same engine.
+                async with subscriber(ctl, muted=True) as (fresh, new):
+                    new.write(f"get {controls}?func_id=4\0".encode())
+                    assert (await frame(fresh))["data"] == ""
+                    new.write(request)
+                    assert (await frame(fresh))["error"] in (
+                        "openapollo.panel_declined", "openapollo.panel_unknown")
+            assert calls == [(generation, deadline)]
+    asyncio.run(asyncio.wait_for(run(), 6))
+
+
+@_REAL_USER
+def test_engine_peer_and_request_guards(observer, monkeypatch):
+    monkeypatch.setattr(daemon, "time", panel_readback.time)
+    calls = []
+
+    async def run():
+        async with session(observer, lambda *args: calls.append(args), engine=True) as ctl:
+            with monkeypatch.context() as patch:
+                patch.setattr(panel_socket, "_peer_uid", lambda writer: os.getuid() + 1)
+                r, w = await asyncio.open_unix_connection(str(ctl.path))
+                assert await asyncio.wait_for(r.read(), 2) == b""
+                w.close()
+                await w.wait_closed()
+            async with subscriber(ctl) as (r, w):
+                nonce = ctl.offer.split()[0]
+                deadline = panel_readback.time.now + 2_000_000_000
+                request = (f"set {ctl.property}/value?if_panel={nonce}&expected=false"
+                           f"&until_ns={deadline}&func_id=1 true")
+                for bad in (request.replace(" true", " 1"), request.replace(" true", " false"),
+                            request.replace("func_id=1", "func_id=%31"),
+                            request.replace(" true", "& true"),
+                            request.replace(" true", "&expected=false true"),
+                            request.replace(" true", "&extra=1 true"),
+                            request.replace(str(deadline), str(deadline - 1)),
+                            request.replace(str(deadline), str(deadline + 1))):
+                    w.write((bad + "\0").encode())
+                    assert (await frame(r))["error"] == "openapollo.panel_declined"
+                advance(observer, _BASE.replace("raw 44", "raw 45"))
+                assert ctl.offer and nonce != ctl.offer.split()[0]
+                w.write((request + "\0").encode())
+                assert (await frame(r))["error"] == "openapollo.panel_declined"
+                panel_readback.time.now += 400_000_000  # 500 ms since gesture, sample still fresh.
+                w.write((request.replace(nonce, ctl.offer.split()[0]) + "\0").encode())
+                assert (await frame(r))["error"] == "openapollo.panel_declined"
+                assert not calls and ctl.offer
     asyncio.run(run())

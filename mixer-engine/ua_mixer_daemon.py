@@ -600,7 +600,7 @@ def native_unavailable_reason(error, dsp_state=None) -> str:
 
 
 class MixerClient:
-    """State for a single connected TCP client."""
+    """State for one engine connection."""
 
     _next_id = 0
 
@@ -614,7 +614,9 @@ class MixerClient:
         # (wire_command_framer)
         self.framer = WireCommandFramer()
         self.peer = writer.get_extra_info("peername")
-        self.server_port = (writer.get_extra_info("sockname") or (None, None))[1]
+        address = writer.get_extra_info("sockname")
+        self.server_port = address[1] if isinstance(address, tuple) and len(address) > 1 else None
+        self.panel_since = None
         self.closed = False
         self.trace = trace
         self.helper = ubjson  # True for 4720 (helper) clients
@@ -3041,9 +3043,11 @@ class MixerDaemon:
 
     async def _handle_client(self, reader: asyncio.StreamReader,
                              writer: asyncio.StreamWriter,
-                             ubjson: bool = False):
+                             ubjson: bool = False, *, local=False):
         """Handle a single client connection (either protocol)."""
         client = MixerClient(reader, writer, trace=self.trace, ubjson=ubjson)
+        if local:
+            client.panel_since = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         self.clients[client.id] = client
         log.info("Connected: %s", client)
 
@@ -3151,6 +3155,8 @@ class MixerDaemon:
 
     def _dispatch_wire_messages(self, client: MixerClient, messages):
         for kind, msg in messages:
+            if client.panel_since is not None and kind != "text":
+                raise WireError("the local mixer accepts NUL-terminated text only")
             if client.trace:
                 log.debug("RECV ← %s: %s", client.id,
                           msg[:200] if kind == "text" else repr(msg)[:200])
@@ -3713,6 +3719,14 @@ class MixerDaemon:
         if cmd is None:
             log.warning("Unparseable message from %s: %r", client.id, msg_text[:200])
             return
+        if getattr(client, "panel_since", None) is not None and cmd.verb == "set":
+            # Panel receipts bind literal fields. Ordinary engine commands
+            # accept URL decoding and ignore empty query segments.
+            path = msg_text.split(None, 2)[1]
+            query = "&".join(f"{k}={v}" for k, v in cmd.raw_params.items())
+            if path.partition("?")[2] != query:
+                self._send_engine_error(client, cmd.path, "openapollo.panel_declined", cmd.raw_params)
+                return
         self._dispatch_cmd(client, cmd)
 
     def _dispatch_cmd(self, client: MixerClient, cmd: Command):
@@ -5080,6 +5094,13 @@ class PanelObserver(MixerDaemon):
             self.state._notify_subscribers(path + "/value", value)
 
     def _dispatch_cmd(self, client, cmd):
+        if cmd.verb == "set" and any(k.startswith("if_") for k in cmd.raw_params):
+            if (client.panel_since is not None and self.monitor is not None
+                    and self.monitor.engine and client.writer in self.monitor.peers):
+                self.monitor.submit(client, cmd)
+            else:
+                self._send_engine_error(client, cmd.path, "Panel is read-only", cmd.raw_params)
+            return
         # Console opens read-only connections with this harmless socket hint.
         if cmd.verb == "set" and cmd.path == "/Sleep" and isinstance(cmd.value, bool):
             if cmd.raw_params:
@@ -5138,14 +5159,19 @@ class PanelObserver(MixerDaemon):
         self._publish("/MeterPulse", self._meter_pulse_counter)
         return True
 
-    async def _handle_text_client(self, reader, writer):
+    async def _listen_engine(self):
+        await super()._listen_engine()
+        if self.monitor is not None and self.monitor.engine:
+            await self.monitor.server.start_serving()
+
+    async def _handle_text_client(self, reader, writer, *, local=False):
         if self._closing:
             writer.transport.abort()
             return
         # Keep writers until wait_closed returns, even after client removal.
         self._writers.add(writer)
         try:
-            await super()._handle_text_client(reader, writer)
+            await self._handle_client(reader, writer, local=local)
         finally:
             self._writers.discard(writer)
 
@@ -5178,15 +5204,16 @@ class PanelObserver(MixerDaemon):
                     writer.transport.abort()
 
 
-def observe_panel(card, port, trace=False, *, mute_socket=None, output_socket=None):
+def observe_panel(card, port, trace=False, *, mute_socket=None, output_socket=None, engine_socket=None):
     import tempfile
     from panel_readback import Panel
 
-    if mute_socket is not None and output_socket is not None:
+    sockets = [v for v in (mute_socket, output_socket, engine_socket) if v is not None]
+    if len(sockets) > 1:
         raise ValueError("choose a single local control profile")
     with tempfile.TemporaryDirectory(prefix="oa-observer-") as tmp:
         observer = PanelObserver(Panel(card), port, Path(tmp), trace=trace)
-    if mute_socket is None and output_socket is None:
+    if not sockets:
         asyncio.run(observer.start())
         return
     # Keep the lease until asyncio.run has joined any outstanding ioctl.
@@ -5196,14 +5223,14 @@ def observe_panel(card, port, trace=False, *, mute_socket=None, output_socket=No
     from panel_outputs import PanelOutputs
     from panel_socket import run_with_monitor
     outputs = output_socket is not None
-    controller = PanelOutputs if outputs else PanelMute
 
     def output_ready():
         monitor = observer.monitor
-        return isinstance(monitor, PanelOutputs) and monitor.output_ready()
+        return isinstance(monitor, (PanelOutputs, PanelMute)) and monitor.output_ready()
 
     with control(card, observer.source, outputs=outputs, output_ready=output_ready) as write:
-        monitor = controller(observer, output_socket if outputs else mute_socket, write)
+        monitor = (PanelOutputs(observer, output_socket, write) if outputs else
+                   PanelMute(observer, sockets[0], write, engine=engine_socket is not None))
         asyncio.run(run_with_monitor(monitor))
 
 
@@ -5252,6 +5279,9 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                                help="Read the cached Twin MkII DUO panel on ALSA card CARD "
                                     "and serve read-only Console clients on loopback")
     panel_controls = parser.add_mutually_exclusive_group()
+    panel_controls.add_argument("--engine-socket", type=Path, action="append", metavar="PATH",
+                                help="With --observe-panel, serve the same mixer over a private "
+                                     "socket and permit verified MON mute-on (requires mkii_mute_on=1)")
     panel_controls.add_argument("--panel-mute-socket", type=Path, metavar="PATH",
                                 help="With --observe-panel, explicitly allow local MON mute-on "
                                      "requests over a same-user socket (requires mkii_mute_on=1)")
@@ -5347,16 +5377,20 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     parser.add_argument("--factory-presets-dir", type=Path,
                         help="Read-only factory .fxp/.uadchannel directory")
     args = parser.parse_args()
-    for option in ("panel_mute_socket", "panel_output_socket"):
+    if args.engine_socket is not None:
+        if len(args.engine_socket) != 1 or not args.engine_socket[0].is_absolute():
+            parser.error("--engine-socket requires a single absolute path")
+        args.engine_socket = args.engine_socket[0]
+    for option in ("panel_mute_socket", "panel_output_socket", "engine_socket"):
         if getattr(args, option) is None:
             continue
         flag = "--" + option.replace("_", "-")
         if args.observe_panel is None:
             parser.error(f"{flag} requires --observe-panel")
-        if not any(arg.partition("=")[0] == flag for arg in sys.argv[1:]):
+        if sum(arg.partition("=")[0] == flag for arg in sys.argv[1:]) != 1:
             parser.error(f"spell out {flag} to enable local panel controls")
     if args.observe_panel is not None:
-        allowed = {"observe_panel", "panel_mute_socket", "panel_output_socket", "port", "host",
+        allowed = {"observe_panel", "panel_mute_socket", "panel_output_socket", "engine_socket", "port", "host",
                    "verbose", "trace", "no_helper", "no_ws", "no_bonjour", "no_ua_catalogue"}
         for key, value in vars(args).items():
             if key not in allowed and value != parser.get_default(key):
@@ -5367,7 +5401,8 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
         logging.basicConfig(level=logging.DEBUG if args.verbose or args.trace else logging.INFO)
         try:
             observe_panel(args.observe_panel, port, args.trace,
-                          mute_socket=args.panel_mute_socket, output_socket=args.panel_output_socket)
+                          mute_socket=args.panel_mute_socket, output_socket=args.panel_output_socket,
+                          engine_socket=args.engine_socket)
         except KeyboardInterrupt:
             pass
         except (OSError, ValueError) as exc:
