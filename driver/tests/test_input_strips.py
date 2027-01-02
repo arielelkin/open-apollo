@@ -748,6 +748,7 @@ def host_source():
     fns = '\n'.join(csrc.extract(host, sig) for sig in (
         'void ua_plugin_connected(', 'void ua_plugin_epoch_bump(',
         'int ua_plugin_publish_now(', 'void ua_plugin_fence_set(',
+        'int ua_plugin_fence_wait_locked(',
         'int ua_plugin_fence_wait(', 'void ua_plugin_teardown(',
         'void ua_plugin_host_quiesce(', 'void ua_plugin_service(',
         'void ua_plugin_quarantine(', 'void ua_plugin_device_lost('))
@@ -1458,11 +1459,67 @@ int main(void)
 ''')
 
 
+def test_fence_wait_keeps_its_own_receipt_through_another_teardown():
+    """A second teardown on the same DSP gets a separate, still pending fence."""
+    build_host(r'''
+static struct ua_xact *next_fence;
+static void replace_fence(void)
+{
+	struct ua_xact *x;
+	unsigned held = 0;
+
+	on_tick = NULL;
+	assert(!dev.lock.held);
+	mutex_lock(&dev.lock);
+	assert(host.fence[0]);
+	next_fence = ua_xact_alloc(0, 0);
+	assert(next_fence);
+	next_fence->epoch = host.epoch;
+	ua_xact_inline(next_fence, 0x00080004, 99, 0, 8);
+	assert(!ua_plugin_publish_now(&dev, next_fence));
+	ua_plugin_fence_set(&dev, 0, next_fence);
+	list_for_each_entry(x, &host.xacts, node)
+		if (!x->released)
+			held++;
+	assert(held == 2);
+	mutex_unlock(&dev.lock);
+}
+
+int main(void)
+{
+	setup(0x1F);
+	ua_strips_init(&dev);
+	cold_connect();
+	ua_strips_run(&dev);
+	teardown("disconnect");
+	mutex_lock(&host.mutex);
+	on_tick = replace_fence;
+	assert(!ua_plugin_fence_wait(&dev, 0));
+	assert(next_fence && host.fence[0] == next_fence);
+	assert(!ua_plugin_fence_wait(&dev, 0));
+	assert(!host.fence[0] && !sleeps_locked);
+	mutex_unlock(&host.mutex);
+	teardown_host();
+	assert(!k_objects && !dma_live);
+	return 0;
+}
+''')
+
+
 def test_device_lost_forgets_without_sending():
     """A PCIe error: the strips are forgotten without a command, every DSP
     is disowned, the fence dropped; the next cold start owns DSP 0 again
     and builds the strips afresh."""
     build_host(r'''
+static void lose_link(void)
+{
+	on_tick = NULL;
+	assert(!dev.lock.held);
+	dev.shutdown.counter = 1;
+	ua_plugin_device_lost(&dev, "lost link during teardown");
+	assert(!host.fence[0] && host.fence_waiter && !host.fence_waiter->released);
+}
+
 int main(void)
 {
 	struct ua_strips *st;
@@ -1492,6 +1549,12 @@ int main(void)
 	cold_connect();
 	ua_strips_run(&dev);
 	assert(st->state == UA_STRIPS_LIVE && !host.dsp[0].quarantined);
+	teardown("disconnect");
+	mutex_lock(&host.mutex);
+	on_tick = lose_link;
+	assert(ua_plugin_fence_wait(&dev, 0) == -ENODEV);
+	assert(!host.fence[0] && !host.fence_waiter);
+	mutex_unlock(&host.mutex);
 	teardown_host();
 	assert(!k_objects && !dma_live);
 	return 0;

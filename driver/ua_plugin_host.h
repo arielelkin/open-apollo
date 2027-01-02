@@ -95,6 +95,10 @@ struct ua_plugin_host {
 	 * proven (ua_plugin_fence_wait()); one that is not, quarantines it.
 	 */
 	struct ua_xact *fence[UA_HOST_DSPS];
+	/* One waiter under host->mutex. Replacing the slot must not release
+	 * a transaction while this waiter sleeps without ua->lock.
+	 */
+	struct ua_xact *fence_waiter;
 
 	/* MkII cold pass under ua->lock. New payloads require a parked
 	 * panel. Finishing the mute of a consumed strip only needs the link
@@ -473,6 +477,11 @@ int ua_plugin_publish_now(struct ua_device *ua, struct ua_xact *x); /* ua->lock 
 void ua_plugin_fence_set(struct ua_device *ua, unsigned int dsp,
 			 struct ua_xact *x);			/* ua->lock */
 int ua_plugin_fence_wait(struct ua_device *ua, unsigned int dsp); /* host->mutex */
+/* Enter and return with host->mutex and ua->lock held. Drops ua->lock to wait
+ * for the entry fence only. Zero includes an empty slot. Recheck ownership
+ * before relying on the result for a particular placement.
+ */
+int ua_plugin_fence_wait_locked(struct ua_device *ua, unsigned int dsp);
 void ua_plugin_host_free(struct ua_device *ua);		/* chardev release */
 u64 ua_plugin_host_ops(struct ua_device *ua);		/* ua->lock */
 void ua_plugin_host_caps(struct ua_device *ua, u32 *state, u32 *owned,

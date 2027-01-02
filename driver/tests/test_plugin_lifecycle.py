@@ -66,7 +66,7 @@ def test_connect_reads_maps_and_arms():
 
 def test_host_waits_never_hold_the_device_lock():
     host = csrc.source('ua_plugin_host.c')
-    fence = csrc.extract(host, 'int ua_plugin_fence_wait(')
+    fence = csrc.extract(host, 'int ua_plugin_fence_wait_locked(')
     assert before(fence, 'mutex_unlock(&ua->lock);', 'ua_xact_wait(ua, x, UA_XACT_WAIT_MS);')
     quiesce = csrc.extract(host, 'void ua_plugin_host_quiesce(')
     assert before(quiesce, 'cancel_delayed_work_sync(&h->work);', 'mutex_lock(&h->mutex);')

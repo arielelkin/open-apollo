@@ -167,6 +167,7 @@ def build_license(main, *, real_strips=False):
     host_fns = '\n'.join(csrc.extract(host, sig) for sig in (
         'void ua_plugin_connected(', 'void ua_plugin_epoch_bump(',
         'int ua_plugin_publish_now(', 'void ua_plugin_fence_set(',
+        'int ua_plugin_fence_wait_locked(',
         'int ua_plugin_fence_wait(', 'void ua_plugin_teardown(',
         'void ua_plugin_quarantine(', 'void ua_plugin_device_lost(',
         'u64 ua_plugin_host_ops('))

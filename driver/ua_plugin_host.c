@@ -121,7 +121,7 @@ int ua_plugin_publish_now(struct ua_device *ua, struct ua_xact *x)
  * ua_plugin_fence_set - @x is the latest teardown published on DSP @dsp
  * @ua: device (ua->lock held)
  * @dsp: DSP index
- * @x: published transaction (the host keeps it until it is proven)
+ * @x: published transaction, or NULL to forget the fence on device loss
  */
 void ua_plugin_fence_set(struct ua_device *ua, unsigned int dsp,
 			 struct ua_xact *x)
@@ -129,34 +129,39 @@ void ua_plugin_fence_set(struct ua_device *ua, unsigned int dsp,
 	struct ua_plugin_host *h = ua->host;
 
 	lockdep_assert_held(&ua->lock);
-	if (h->fence[dsp])
+	if (h->fence[dsp] && h->fence[dsp] != h->fence_waiter)
 		ua_xact_done(ua, h->fence[dsp]);
 	h->fence[dsp] = x;
 }
 
 /**
- * ua_plugin_fence_wait - prove DSP @dsp took its last teardown
- * @ua: device (host->mutex held, ua->lock NOT held)
+ * ua_plugin_fence_wait_locked - prove DSP @dsp took the current teardown
+ * @ua: device (host->mutex and ua->lock held)
  * @dsp: DSP index
  *
- * Waits up to UA_XACT_WAIT_MS with the lock released.  A teardown the
+ * Waits up to UA_XACT_WAIT_MS with ua->lock released. A teardown the
  * ring did not take, or that a resync abandoned, quarantines the DSP:
  * what it holds is no longer known.
  */
-int ua_plugin_fence_wait(struct ua_device *ua, unsigned int dsp)
+int ua_plugin_fence_wait_locked(struct ua_device *ua, unsigned int dsp)
 {
 	struct ua_plugin_host *h = ua->host;
 	struct ua_xact *x;
 	int ret;
 
 	lockdep_assert_held(&h->mutex);
-	mutex_lock(&ua->lock);
+	lockdep_assert_held(&ua->lock);
 	x = h->fence[dsp];
-	mutex_unlock(&ua->lock);
 	if (!x)
 		return 0;
+	/* Keep the slot visible to the strip rebuild check. Only this
+	 * waiter can release x, even if a clock change replaces the slot.
+	 */
+	h->fence_waiter = x;
+	mutex_unlock(&ua->lock);
 	ret = ua_xact_wait(ua, x, UA_XACT_WAIT_MS);
 	mutex_lock(&ua->lock);
+	h->fence_waiter = NULL;
 	if (ret && ret != -ENODEV)
 		ua_plugin_quarantine(ua, dsp, "a teardown was not taken", ret);
 	if (h->fence[dsp] == x) {
@@ -170,8 +175,17 @@ int ua_plugin_fence_wait(struct ua_device *ua, unsigned int dsp)
 					 dsp, h->dsp[dsp].stops, h->dsp[dsp].releases);
 		}
 		h->fence[dsp] = NULL;
-		ua_xact_done(ua, x);
 	}
+	ua_xact_done(ua, x);
+	return ret;
+}
+
+int ua_plugin_fence_wait(struct ua_device *ua, unsigned int dsp)
+{
+	int ret;
+
+	mutex_lock(&ua->lock);
+	ret = ua_plugin_fence_wait_locked(ua, dsp);
 	mutex_unlock(&ua->lock);
 	return ret;
 }
@@ -258,9 +272,7 @@ void ua_plugin_device_lost(struct ua_device *ua, const char *why)
 	mutex_lock(&ua->lock);
 	ua_strips_lost(ua);
 	for (i = 0; i < UA_HOST_DSPS; i++) {
-		if (h->fence[i])
-			ua_xact_done(ua, h->fence[i]);
-		h->fence[i] = NULL;
+		ua_plugin_fence_set(ua, i, NULL);
 		if (h->dsp[i].owned)
 			ua_plugin_disown(ua, i, why);
 	}
