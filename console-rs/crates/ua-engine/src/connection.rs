@@ -379,7 +379,7 @@ impl Shared {
 
 enum GuardedSet {
     Parameter { load_id: String, value: f64 },
-    Insert { chain: String, title: String },
+    Insert { chain: String, replace_load: Option<String>, title: String },
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
     Panel {
         nonce: String, permission: panel::Permission, expected: PanelValue, target: PanelValue, until_ns: i64, updates: u64,
@@ -660,13 +660,17 @@ impl EngineHandle {
     }
 
     pub(crate) fn request_insert_change(
-        &self, generation: u64, property: &str, chain: &str, title: &str,
+        &self, generation: u64, property: &str, chain: &str, replace_load: Option<&str>, title: &str,
     ) -> Result<PendingReply> {
         let target = property.strip_suffix("/EffectName").and_then(crate::topology::InsertPaths::input_slot);
-        if !matches!(target, Some((0, _, _))) || !valid_plugin_load_id(chain) || title.contains(char::is_control) {
+        if !matches!(target, Some((0, _, _))) || !valid_plugin_load_id(chain) || title.contains(char::is_control)
+            || replace_load.is_some_and(|load| !valid_plugin_load_id(load) || title.is_empty())
+        {
             return Err(Error::Other("invalid plug-in assignment".into()));
         }
-        self.request_guarded_set(generation, property, GuardedSet::Insert { chain: chain.into(), title: title.into() })
+        self.request_guarded_set(generation, property, GuardedSet::Insert {
+            chain: chain.into(), replace_load: replace_load.map(str::to_owned), title: title.into(),
+        })
     }
 
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
@@ -1239,9 +1243,13 @@ impl Task {
                         GuardedSet::Parameter { load_id, value } => (
                             format!("if_plugin={load_id}"), Value::Number(value).wire_text(false),
                         ),
-                        GuardedSet::Insert { chain, title } => (
-                            format!("if_chain={chain}"), Value::String(title).wire_text(false),
-                        ),
+                        GuardedSet::Insert { chain, replace_load, title } => {
+                            let guard = match replace_load {
+                                Some(load) => format!("if_chain={chain}&if_plugin={load}"),
+                                None => format!("if_chain={chain}"),
+                            };
+                            (guard, Value::String(title).wire_text(false))
+                        }
                         #[cfg(all(feature = "local-socket", target_os = "linux"))]
                         GuardedSet::Panel { nonce, expected, target, until_ns, .. } => (
                             format!("if_panel={nonce}&expected={}&until_ns={until_ns}", expected.expected()), target.wire(),

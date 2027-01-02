@@ -8,6 +8,7 @@ use crate::error::Error;
 pub(super) struct Change {
     slot: InsertPaths,
     chain: String,
+    replace_load: Option<String>,
     title: String,
     phase: Phase,
 }
@@ -19,6 +20,15 @@ enum Phase {
 
 fn input(slot: &InsertPaths) -> Option<&str> {
     slot.base.rsplit_once("/effects/").map(|(node, _)| node)
+}
+
+fn echoes_guards(msg: &crate::Message, chain: &str, replace_load: Option<&str>) -> bool {
+    let Some(params) = &msg.parameters else { return false };
+    params.get("if_chain").and_then(Json::as_str) == Some(chain)
+        && match replace_load {
+            Some(load) => params.get("if_plugin").and_then(Json::as_str) == Some(load),
+            None => !params.contains_key("if_plugin"),
+        }
 }
 
 impl Store {
@@ -72,17 +82,26 @@ impl Store {
             }
     }
 
-    /// Queue an Add (None, title) or Remove (Some(load), ""). Never replace.
+    /// Queue Add (None, title), Remove (Some(load), ""), or Replace (Some(load), new title).
     pub fn change_insert(&mut self, slot: &InsertPaths, chain: &str, expected_load: Option<&str>, title: &str) -> bool {
-        if title.is_empty() != expected_load.is_some() || !self.can_change_insert(slot, chain, expected_load) {
+        if (expected_load.is_none() && title.is_empty()) || !self.can_change_insert(slot, chain, expected_load) {
+            return false;
+        }
+        // Only Replace needs both guards. Legacy owners reject the pair.
+        let replace_load = expected_load.filter(|_| !title.is_empty());
+        if replace_load.is_some()
+            && (self.value("/NativeReplacementSupported") != Some(&Value::Bool(true))
+                || self.value(&slot.effect_name()).and_then(Value::as_str) == Some(title))
+        {
             return false;
         }
         let (Some(handle), Some(node)) = (self.connection(), input(slot)) else { return false };
-        match handle.request_insert_change(self.generation, &slot.effect_name(), chain, title) {
+        match handle.request_insert_change(self.generation, &slot.effect_name(), chain, replace_load, title) {
             Ok(reply) => {
                 self.insert_errors.remove(node);
                 self.insert_changes.insert(node.into(), Change {
-                    slot: slot.clone(), chain: chain.into(), title: title.into(), phase: Phase::Sending(reply),
+                    slot: slot.clone(), chain: chain.into(), replace_load: replace_load.map(str::to_owned),
+                    title: title.into(), phase: Phase::Sending(reply),
                 });
                 self.model.revision += 1;
                 true
@@ -101,8 +120,7 @@ impl Store {
             let Some(reply) = pending.try_take() else { continue };
             let error = match reply {
                 Ok(msg) if msg.path == format!("{}/value", change.slot.effect_name())
-                    && msg.parameters.as_ref().is_some_and(|p| !p.contains_key("if_plugin")
-                        && p.get("if_chain").and_then(Json::as_str) == Some(change.chain.as_str()))
+                    && echoes_guards(&msg, &change.chain, change.replace_load.as_deref())
                     && msg.data.as_ref().and_then(Json::as_str) == Some(change.title.as_str()) => None,
                 Ok(_) => Some("Insert result unknown (invalid acknowledgement)".into()),
                 Err(Error::Engine { message, .. }) => Some(message),
@@ -120,13 +138,13 @@ impl Store {
     }
 
     pub(super) fn finish_insert_change(&mut self, node: &str, refreshed: bool) {
-        let Some(Change { slot, chain, title, phase: Phase::Reading { error, .. } }) = self.insert_changes.remove(node)
-            else { return };
+        let Some(Change { slot, chain, replace_load, title, phase: Phase::Reading { error, .. } }) =
+            self.insert_changes.remove(node) else { return };
         let confirmed = refreshed && self.native_chain_id(&slot).is_some_and(|id| id != chain)
             && if title.is_empty() {
                 self.vacant_insert(&slot)
             } else {
-                self.owned_plugin_load(&slot).is_some()
+                self.owned_plugin_load(&slot).is_some_and(|id| Some(id) != replace_load.as_deref())
                     && self.value(&slot.effect_name()).and_then(Value::as_str) == Some(title.as_str())
             };
         // Retirement can fail after commit. Keep the error AND the fresh tree.
@@ -178,7 +196,11 @@ mod tests {
     }
 
     fn live(withhold_echoes: bool) -> (MockEngine, Store, InsertPaths) {
-        let server = MockEngine::start(tree(false), MockOptions { withhold_echoes, ..Default::default() }).unwrap();
+        live_with_tree(tree(false), withhold_echoes)
+    }
+
+    fn live_with_tree(initial: Tree, withhold_echoes: bool) -> (MockEngine, Store, InsertPaths) {
+        let server = MockEngine::start(initial, MockOptions { withhold_echoes, ..Default::default() }).unwrap();
         let mut store = Store::new();
         store.connect(server.endpoint(), Options {
             allow_writes: true, request_timeout: Duration::from_secs(1), ..Default::default()
@@ -218,6 +240,68 @@ mod tests {
         for (request, chain, name) in [(&writes[0], EMPTY, "Test EQ"), (&writes[1], LOADED, "")] {
             assert!(request.starts_with(&format!("set {INPUT}/effects/0/EffectName/value?if_chain={chain}&func_id=")));
             assert!(request.ends_with(&format!(" {}", json!(name))));
+        }
+    }
+
+    #[test]
+    fn replace_requires_explicit_support_and_current_chain_and_load() {
+        let (server, mut store, slot) = live_with_tree(tree(true), false);
+        store.set_writes_enabled(true);
+        assert!(!store.change_insert(&slot, LOADED, Some(LOAD), "Test Comp"));
+        store.apply([("/NativeReplacementSupported".into(), false.into())]);
+        assert!(!store.change_insert(&slot, LOADED, Some(LOAD), "Test Comp"));
+        store.apply([("/NativeReplacementSupported".into(), true.into())]);
+        assert!(!store.change_insert(&slot, LOADED, Some(LOAD), "Test EQ"));
+        assert!(!store.change_insert(&slot, LOADED, Some(EMPTY), "Test Comp"));
+        assert!(!store.change_insert(&slot, EMPTY, Some(LOAD), "Test Comp"));
+        assert!(!store.change_insert(&slot, LOADED, None, "Test Comp"));
+        assert!(server.raw_write_commands().is_empty());
+    }
+
+    #[test]
+    fn replace_requires_both_guards_in_the_acknowledgement() {
+        for parameters in [
+            json!({"if_chain":LOADED}),
+            json!({"if_plugin":LOAD}),
+            json!({"if_chain":EMPTY, "if_plugin":LOAD}),
+            json!({"if_chain":LOADED, "if_plugin":EMPTY}),
+        ] {
+            let msg = crate::Message::from_json(json!({"path":INPUT, "parameters":parameters})).unwrap();
+            assert!(!echoes_guards(&msg, LOADED, Some(LOAD)));
+        }
+    }
+
+    #[test]
+    fn replace_sends_one_dual_guarded_set_and_checks_new_chain_load_and_title() {
+        const NEXT_CHAIN: &str = "dddddddddddddddddddddddddddddddd";
+        const NEXT_LOAD: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        for (chain, load, title, confirmed) in [
+            (NEXT_CHAIN, NEXT_LOAD, "Test Comp", true),
+            (LOADED, NEXT_LOAD, "Test Comp", false),
+            (NEXT_CHAIN, LOAD, "Test Comp", false),
+            (NEXT_CHAIN, NEXT_LOAD, "Other", false),
+        ] {
+            let mut initial = tree(true);
+            initial.set_value("/NativeReplacementSupported", true.into());
+            let (server, mut store, slot) = live_with_tree(initial, false);
+            store.set_writes_enabled(true);
+            assert!(store.change_insert(&slot, LOADED, Some(LOAD), "Test Comp"));
+            assert!(!store.change_insert(&slot, LOADED, Some(LOAD), ""));
+            wait(|| !server.raw_write_commands().is_empty());
+            let mut next = tree(true);
+            next.set_value(&format!("{INPUT}/NativeChainId"), chain.into());
+            next.set_value(&slot.load_id(), load.into());
+            next.set_value(&slot.effect_name(), title.into());
+            server.set_node(INPUT, &next.node_json(INPUT));
+            wait(|| { store.drain(); !store.insert_change_pending(&slot) });
+            assert_eq!(store.insert_change_error(&slot).is_none(), confirmed);
+            assert_eq!(store.owned_plugin_load(&slot), Some(load));
+            let writes = server.raw_write_commands();
+            assert_eq!(writes.len(), 1);
+            assert!(writes[0].starts_with(&format!(
+                "set {INPUT}/effects/0/EffectName/value?if_chain={LOADED}&if_plugin={LOAD}&func_id="
+            )));
+            assert!(writes[0].ends_with(r#" "Test Comp""#));
         }
     }
 
