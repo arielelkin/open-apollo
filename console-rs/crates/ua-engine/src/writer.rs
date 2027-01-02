@@ -16,6 +16,7 @@ use crate::command::Command;
 use crate::connection::CommandSink;
 use crate::path;
 use crate::tapers;
+use crate::tree::Tree;
 use crate::value::Value;
 
 pub const UNDO_RECORDING_PATH: &str = "/UndoRecording";
@@ -29,7 +30,7 @@ pub(crate) trait LocalModel {
     /// Optimistic local write: applies now and holds back engine echoes.
     fn apply_local(&mut self, path: &str, value: Value);
     fn is_integral(&self, path: &str) -> bool;
-    fn has_property(&self, path: &str) -> bool;
+    fn tree(&self) -> &Tree;
 }
 
 #[derive(Debug)]
@@ -250,13 +251,26 @@ pub fn companion(path: &str, tapered: f64) -> Option<(String, f64)> {
     Some((path::join(node, cname), db))
 }
 
+/// Resolve the taper on the owner of the actual output, including cascades.
+/// Older maps without a model keep the original x4 fallback.
+pub(crate) fn tree_companion(tree: &Tree, path: &str, tapered: f64) -> Option<(String, f64)> {
+    if let Some((device, _)) = path.split_once("/outputs/")
+        && let Some(base) = path.strip_suffix("/CRMonitorLevelTapered")
+        && let Some(model) = tree.value(&path::join(device, "DeviceTypeID")).and_then(Value::as_str)
+        && let Some(taper) = tapers::monitor::for_model(model)
+    {
+        return Some((path::join(base, "CRMonitorLevel"), taper.db_from_tapered(tapered)));
+    }
+    companion(path, tapered)
+}
+
 /// Local read-out for the dB companion of a tapered control (never sent).
 fn apply_companion(model: &mut impl LocalModel, path: &str, value: &Value) {
     let Some(t) = value.as_f64() else { return };
-    let Some((cpath, db)) = companion(path, t) else {
+    let Some((cpath, db)) = tree_companion(model.tree(), path, t) else {
         return;
     };
-    if model.has_property(&cpath) {
+    if model.tree().has_property(&cpath) {
         model.apply_local(&cpath, Value::Number(db));
     }
 }

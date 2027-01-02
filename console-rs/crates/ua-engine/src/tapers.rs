@@ -83,7 +83,108 @@ pub mod preamp {
 /// Monitor knob (`CRMonitorLevelTapered` ↔ `CRMonitorLevel`): −96 … 0 dB in 0.5 dB steps. The
 /// engine's hardware code is `hw = 192 + 2·dB`.
 pub mod monitor {
-    use super::{MONITOR_FWD, MONITOR_REV};
+    include!(concat!(env!("OUT_DIR"), "/monitor_models.rs"));
+
+    /// Map identity is independent of the presence of a monitor taper.
+    pub fn known_model(model: &str) -> bool {
+        MODELS.iter().any(|(name, _)| *name == model)
+    }
+
+    pub fn for_model(model: &str) -> Option<&'static Taper> {
+        MODELS.iter().find(|(name, _)| *name == model)?.1
+    }
+
+    /// The original model-less API uses the captured x4 curve.
+    fn default_taper() -> &'static Taper {
+        for_model("Apollo x4").expect("missing Apollo x4 monitor descriptor")
+    }
+
+    pub struct Taper {
+        detents: &'static [f64],
+        sweep: [u8; 361],
+    }
+
+    impl Taper {
+        // model_features.taper_luts: the engine rounds the product at f32
+        // precision, then samples the detents at each of 361 positions.
+        const fn new(detents: &'static [f64]) -> Self {
+            let steps = detents.len() - 1;
+            assert!(detents[0] == MIN_DB && detents[steps] == MAX_DB);
+            let mut sweep = [0; 361];
+            let mut i = 0;
+            while i <= 360 {
+                let step = (((i as f32 / 360.0) * steps as f32) as f64 + 0.5) as usize;
+                let db = detents[step];
+                let code = (192.0 + 2.0 * db) as u8;
+                assert!((code as f64 - 192.0) / 2.0 == db);
+                assert!(i == 0 || code >= sweep[i - 1]);
+                sweep[i] = code;
+                i += 1;
+            }
+            Self { detents, sweep }
+        }
+
+        pub fn steps(&self) -> u16 {
+            (self.detents.len() - 1) as u16
+        }
+
+        /// Loudest detent that won't exceed an actual hardware reading.
+        pub fn floor_step(&self, db: f64) -> u16 {
+            self.detents.partition_point(|&level| level <= db).saturating_sub(1) as u16
+        }
+
+        pub fn db_from_tapered(&self, t: f64) -> f64 {
+            db_from_hw(self.hw_from_tapered(t))
+        }
+
+        fn hw_from_tapered(&self, t: f64) -> u8 {
+            let pos = t.clamp(0.0, 1.0) * 360.0;
+            let i = (pos as usize).min(359);
+            let a = f64::from(self.sweep[i]);
+            let b = f64::from(self.sweep[i + 1]);
+            (a + (pos - i as f64) * (b - a)).round_ties_even() as u8
+        }
+
+        /// A command must invert the forward mapping. Hardware readback
+        /// reports a sweep midpoint, which can select a different code
+        /// for quieter levels between two widely spaced detents.
+        pub fn command_from_hw(&self, code: u8) -> Option<f64> {
+            if code > MAX_HW { return None; }
+            let db = db_from_hw(code);
+            let tick = self.floor_step(db);
+            if self.detents[usize::from(tick)] == db {
+                return Some(f64::from(tick) / f64::from(self.steps()));
+            }
+            let hi = self.sweep.partition_point(|&v| v < code);
+            if self.sweep[hi] == code { return Some(hi as f64 / 360.0); }
+            let lo = self.sweep[hi - 1];
+            let fraction = f64::from(code - lo) / f64::from(self.sweep[hi] - lo);
+            Some(((hi - 1) as f64 + fraction) / 360.0)
+        }
+
+        /// Hardware readback uses sweep midpoints, interpolating across
+        /// codes not produced by a detent. Only the final result is rounded.
+        pub fn tapered_from_db(&self, db: f64) -> f64 {
+            let code = (192.0 + 2.0 * db).round() as u8;
+            if code == 0 { return 0.0; }
+            if code >= MAX_HW { return 1.0; }
+            let midpoint = |raw| {
+                let first = self.sweep.partition_point(|&v| v < raw);
+                let last = self.sweep.partition_point(|&v| v <= raw) - 1;
+                (first + last) as f64 / 720.0
+            };
+            let i = self.sweep.partition_point(|&v| v < code);
+            let hi = self.sweep[i];
+            let t = if hi == code {
+                midpoint(code)
+            } else {
+                let lo = self.sweep[i - 1];
+                let start = midpoint(lo);
+                start + (midpoint(hi) - start) * f64::from(code - lo) / f64::from(hi - lo)
+            };
+            (t * 1e6).round_ties_even() / 1e6
+        }
+    }
 
     pub const MIN_DB: f64 = -96.0;
     pub const MAX_DB: f64 = 0.0;
@@ -108,37 +209,17 @@ pub mod monitor {
         db_from_hw(hw_from_tapered(t))
     }
 
-    /// dB → tapered 0…1 (the midpoint of the tapered range that yields this dB).
     pub fn tapered_from_db(db: f64) -> f64 {
-        let hw = (f64::from(MAX_HW) + 2.0 * db).round() as i64;
-        if hw <= 0 {
-            return 0.0;
-        }
-        if hw >= i64::from(MAX_HW) {
-            return 1.0;
-        }
-        MONITOR_REV[hw as usize]
+        default_taper().tapered_from_db(db)
     }
 
-    /// Hardware code 0…192 for a tapered value.
     pub fn hw_from_tapered(t: f64) -> u8 {
-        if t <= 0.0 {
-            return 0;
-        }
-        if t >= 1.0 {
-            return MAX_HW;
-        }
-        let pos = t * 360.0;
-        let i = (pos as usize).min(359);
-        let frac = pos - i as f64;
-        let a = MONITOR_FWD[i] as f64;
-        let v = a + frac * (MONITOR_FWD[i + 1] as f64 - a);
-        v.round().clamp(0.0, f64::from(MAX_HW)) as u8
+        default_taper().hw_from_tapered(t)
     }
 
     /// Every hardware code the knob can produce (the captured sweep).
     pub fn codes() -> &'static [u8] {
-        &MONITOR_FWD
+        &default_taper().sweep
     }
 }
 
@@ -221,53 +302,4 @@ const FADER_LUT: [f64; 361] = [
     6.3, 6.5, 6.7, 6.8, 7.0, 7.1, 7.3, 7.4, 7.6, 7.7, 7.9, 8.0, 8.2, 8.3, 8.5, 8.6, 8.8, 8.9, 9.1,
     9.2, 9.4, 9.6, 9.7, 9.9, 10.0, 10.2, 10.3, 10.5, 10.6, 10.8, 10.9, 11.1, 11.2, 11.4, 11.5,
     11.7, 11.8, 12.0,
-];
-
-// Monitor engine sweep, index i → hw code at t = i/360 (open-apollo `hardware.py`).
-const MONITOR_FWD: [u8; 361] = [
-    0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 42, 42, 42, 42, 42, 42, 42, 72, 72, 72, 72, 72, 72, 72, 82, 82,
-    82, 82, 82, 82, 88, 88, 88, 88, 88, 88, 88, 94, 94, 94, 94, 94, 94, 94, 100, 100, 100, 100,
-    100, 100, 106, 106, 106, 106, 106, 106, 106, 112, 112, 112, 112, 112, 112, 112, 118, 118, 118,
-    118, 118, 118, 121, 121, 121, 121, 121, 121, 121, 126, 126, 126, 126, 126, 126, 126, 131, 131,
-    131, 131, 131, 131, 136, 136, 136, 136, 136, 136, 136, 140, 140, 140, 140, 140, 140, 140, 144,
-    144, 144, 144, 144, 144, 148, 148, 148, 148, 148, 148, 148, 152, 152, 152, 152, 152, 152, 152,
-    156, 156, 156, 156, 156, 156, 158, 158, 158, 158, 158, 158, 158, 159, 159, 159, 159, 159, 159,
-    159, 160, 160, 160, 160, 160, 160, 161, 161, 161, 161, 161, 161, 161, 162, 162, 162, 162, 162,
-    162, 162, 163, 163, 163, 163, 163, 163, 164, 164, 164, 164, 164, 164, 164, 165, 165, 165, 165,
-    165, 165, 165, 166, 166, 166, 166, 166, 166, 167, 167, 167, 167, 167, 167, 167, 168, 168, 168,
-    168, 168, 168, 168, 169, 169, 169, 169, 169, 169, 169, 170, 170, 170, 170, 170, 170, 171, 171,
-    171, 171, 171, 171, 171, 172, 172, 172, 172, 172, 172, 173, 173, 173, 173, 173, 173, 173, 174,
-    174, 174, 174, 174, 174, 174, 175, 175, 175, 175, 175, 175, 176, 176, 176, 176, 176, 176, 176,
-    177, 177, 177, 177, 177, 177, 177, 178, 178, 178, 178, 178, 178, 179, 179, 179, 179, 179, 179,
-    179, 180, 180, 180, 180, 180, 180, 180, 181, 181, 181, 181, 181, 181, 182, 182, 182, 182, 182,
-    182, 182, 183, 183, 183, 183, 183, 183, 183, 184, 184, 184, 184, 184, 184, 185, 185, 185, 185,
-    185, 185, 185, 186, 186, 186, 186, 186, 186, 186, 187, 187, 187, 187, 187, 187, 188, 188, 188,
-    188, 188, 188, 188, 189, 189, 189, 189, 189, 189, 189, 190, 190, 190, 190, 190, 190, 191, 191,
-    191, 191, 191, 191, 191, 192, 192, 192, 192,
-];
-
-// hw code 0…192 → tapered midpoint (gaps interpolated), open-apollo `hardware.py`.
-const MONITOR_REV: [f64; 193] = [
-    0.004167, 0.018056, 0.018496, 0.018936, 0.019377, 0.019817, 0.020257, 0.020698, 0.021138,
-    0.021579, 0.022019, 0.022459, 0.022900, 0.023340, 0.023780, 0.024221, 0.024661, 0.025102,
-    0.025542, 0.025982, 0.026423, 0.026863, 0.027304, 0.027744, 0.028184, 0.028625, 0.029065,
-    0.029505, 0.029946, 0.030386, 0.030827, 0.031267, 0.031707, 0.032148, 0.032588, 0.033028,
-    0.033469, 0.033909, 0.034350, 0.034790, 0.035230, 0.035671, 0.036111, 0.036759, 0.037407,
-    0.038056, 0.038704, 0.039352, 0.040000, 0.040648, 0.041296, 0.041944, 0.042593, 0.043241,
-    0.043889, 0.044537, 0.045185, 0.045833, 0.046481, 0.047130, 0.047778, 0.048426, 0.049074,
-    0.049722, 0.050370, 0.051019, 0.051667, 0.052315, 0.052963, 0.053611, 0.054259, 0.054907,
-    0.055556, 0.057361, 0.059167, 0.060972, 0.062778, 0.064583, 0.066389, 0.068194, 0.070000,
-    0.071806, 0.073611, 0.076620, 0.079630, 0.082639, 0.085648, 0.088657, 0.091667, 0.094907,
-    0.098148, 0.101389, 0.104630, 0.107870, 0.111111, 0.114120, 0.117130, 0.120139, 0.123148,
-    0.126157, 0.129167, 0.132176, 0.135185, 0.138194, 0.141204, 0.144213, 0.147222, 0.150463,
-    0.153704, 0.156944, 0.160185, 0.163426, 0.166667, 0.169676, 0.172685, 0.175694, 0.178704,
-    0.181713, 0.184722, 0.190741, 0.196759, 0.202778, 0.206667, 0.210556, 0.214444, 0.218333,
-    0.222222, 0.225833, 0.229444, 0.233056, 0.236667, 0.240278, 0.243889, 0.247500, 0.251111,
-    0.254722, 0.258333, 0.263194, 0.268056, 0.272917, 0.277778, 0.282292, 0.286806, 0.291319,
-    0.295833, 0.300347, 0.304861, 0.309375, 0.313889, 0.318750, 0.323611, 0.328472, 0.333333,
-    0.337847, 0.342361, 0.346875, 0.351389, 0.360417, 0.369444, 0.388889, 0.406944, 0.425000,
-    0.444444, 0.462500, 0.480556, 0.500000, 0.518056, 0.536111, 0.555556, 0.575000, 0.593056,
-    0.611111, 0.629167, 0.647222, 0.666667, 0.684722, 0.702778, 0.722222, 0.740278, 0.758333,
-    0.777778, 0.795833, 0.813889, 0.833333, 0.851389, 0.869444, 0.888889, 0.906944, 0.925000,
-    0.944444, 0.962500, 0.980556, 0.995833,
 ];

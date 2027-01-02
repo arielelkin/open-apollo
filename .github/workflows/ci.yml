@@ -65,6 +65,11 @@ jobs:
               - 'console-rs/**'
               # ua-engine's tests load the shipped device maps
               - 'mixer-engine/device_maps/**'
+              # Monitor encoders use the daemon's model descriptors and
+              # round-trip commands through its Python converter.
+              - 'devices/*.json'
+              - 'mixer-engine/hardware.py'
+              - 'mixer-engine/model_features.py'
             webview:
               - *workflow
               - 'console-rs/Cargo.lock'

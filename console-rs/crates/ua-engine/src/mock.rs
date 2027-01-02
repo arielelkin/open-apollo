@@ -32,7 +32,7 @@ use crate::framing::NulFramer;
 use crate::path;
 use crate::tree::Tree;
 use crate::value::{Json, Value};
-use crate::writer::companion;
+use crate::writer::tree_companion;
 
 #[derive(Clone, Debug)]
 pub struct MockOptions {
@@ -641,7 +641,7 @@ fn set(s: &mut State, id: u64, raw: &str, value_text: &str, query: &[(String, St
 /// Applies a value and pushes it (plus its dB companion) to subscribers.
 fn change(s: &mut State, prop: &str, v: Value) {
     let mut updates = vec![(prop.to_owned(), v.clone())];
-    if let Some((cpath, db)) = v.as_f64().and_then(|t| companion(prop, t))
+    if let Some((cpath, db)) = v.as_f64().and_then(|t| tree_companion(&s.tree, prop, t))
         && s.tree.has_property(&cpath)
     {
         updates.push((cpath, Value::Number(db)));

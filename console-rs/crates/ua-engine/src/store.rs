@@ -243,8 +243,8 @@ impl LocalModel for Model {
         self.tree.meta(path).is_some_and(Meta::is_integral)
     }
 
-    fn has_property(&self, path: &str) -> bool {
-        self.tree.has_property(path)
+    fn tree(&self) -> &Tree {
+        &self.tree
     }
 }
 
@@ -280,6 +280,7 @@ pub struct Store {
     writer: Writer,
     default_writes: bool,
     status: Status,
+    snapshot_loaded: bool,
     topology: Topology,
     topologies: Vec<Topology>,
     topology_revision: u64,
@@ -363,6 +364,7 @@ impl Store {
             writer: Writer::default(),
             default_writes: false,
             status: Status::Empty,
+            snapshot_loaded: false,
             topology: Topology::default(),
             topologies: Vec::new(),
             topology_revision: 0,
@@ -470,6 +472,12 @@ impl Store {
         self.model.path_revs.get(path::property_path(path)).copied().unwrap_or(0)
     }
 
+    /// A push after the echo disagrees with a held local value. A gesture
+    /// can yield to that edit before the echo hold updates the visible tree.
+    pub fn held_conflict(&self, path: &str) -> bool {
+        self.model.holds.get(path::property_path(path)).is_some_and(|h| h.echoed && h.latest.is_some())
+    }
+
     /// Paths changed after revision `rev`.
     pub fn changed_since(&self, rev: u64) -> Changes<'_> {
         if rev < self.model.log_floor {
@@ -561,6 +569,13 @@ impl Store {
         self.meters.seed(&snapshot.tree);
         self.install(snapshot.tree, snapshot.info);
         self.status = Status::Offline(source);
+        self.snapshot_loaded = true;
+    }
+
+    /// An explicitly opened document, even if its arbitrary source label
+    /// happens to be the same as a live connection's disconnect message.
+    pub fn is_snapshot(&self) -> bool {
+        self.snapshot_loaded && matches!(self.status, Status::Offline(_))
     }
 
     pub fn load_snapshot(&mut self, path: impl AsRef<std::path::Path>) -> Result<()> {
@@ -586,6 +601,7 @@ impl Store {
     /// strip. Reconnects with backoff and reloads on every reconnect.
     pub fn connect(&mut self, endpoint: Endpoint, mut options: Options) {
         self.disconnect();
+        self.snapshot_loaded = false;
         options.load_tree = true;
         self.status = Status::Connecting(endpoint.to_string());
         let handle = Engine::connect_with_meters(endpoint, options, self.meters.clone());
@@ -868,6 +884,7 @@ impl Store {
     }
 
     fn install(&mut self, tree: Tree, info: SnapshotInfo) {
+        self.snapshot_loaded = false;
         let mut info = info;
         if let Some(v) = tree.value("/Version").and_then(Value::as_str) {
             info.engine_version = Some(v.to_owned());

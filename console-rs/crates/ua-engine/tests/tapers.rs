@@ -200,3 +200,107 @@ fn db_readout() {
     assert_eq!(tapers::format_monitor_db(-52.0), "-52.0 dB");
     assert_eq!(tapers::format_monitor_db(-0.01), "-0.0 dB");
 }
+
+#[test]
+fn monitor_models_follow_the_daemon_descriptors_and_half_db_readbacks() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../devices");
+    for file in std::fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
+        let desc: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let name = desc["model"].as_str().unwrap();
+        if !(name.starts_with("Apollo ") || name == "Arrow") { continue; }
+        assert!(monitor::known_model(name));
+        let Some(levels) = desc["monitor_taper"]["db"].as_array() else {
+            assert!(monitor::for_model(name).is_none());
+            continue;
+        };
+        let taper = monitor::for_model(name).unwrap();
+        assert_eq!(taper.command_from_hw(193), None);
+        let steps = taper.steps();
+        assert_eq!(levels.len(), usize::from(steps) + 1);
+        for (tick, level) in levels.iter().enumerate() {
+            let db = level.as_f64().unwrap();
+            assert_eq!(taper.db_from_tapered(tick as f64 / f64::from(steps)), db, "{name}");
+            assert_eq!(taper.floor_step(db), tick as u16);
+        }
+        let mut last = -1.0;
+        for code in 0..=192 {
+            let db = monitor::db_from_hw(code);
+            let position = taper.tapered_from_db(db);
+            let write = taper.command_from_hw(code).unwrap();
+            assert_eq!(taper.db_from_tapered(write), db, "{name} code {code}");
+            assert_eq!(taper.db_from_tapered(f64::from(write as f32)), db);
+            assert_eq!(taper.db_from_tapered((write * 1e6).round() / 1e6), db);
+            assert!(position > last && position <= 1.0);
+            last = position;
+            let tick = taper.floor_step(db);
+            assert!(levels[usize::from(tick)].as_f64().unwrap() <= db);
+            if tick < steps { assert!(levels[usize::from(tick + 1)].as_f64().unwrap() > db); }
+        }
+    }
+    assert!(!monitor::known_model("Unknown"));
+    assert!(!monitor::known_model("Realtime Rack (MADI)"));
+    let x4 = monitor::for_model("Apollo x4").unwrap();
+    let x8p = monitor::for_model("Apollo x8p").unwrap();
+    assert_eq!(x4.db_from_tapered(0.5), -13.5);
+    assert_eq!(x8p.db_from_tapered(0.5), -12.0);
+    assert_eq!(x4.tapered_from_db(-84.0), 0.028184);
+    assert_eq!(x8p.tapered_from_db(-84.0), 0.032520);
+}
+
+#[test]
+fn monitor_commands_round_trip_through_python_daemon() {
+    use std::process::{Command, Stdio};
+
+    // Only the pure converters are used. No router, daemon or device is opened.
+    let script = r#"
+import json, sys
+import hardware, model_features
+
+for path, commands in json.load(sys.stdin):
+    with open(path) as f:
+        desc = json.load(f)
+    table = model_features.monitor_taper_table(desc)
+    if table is None or hardware.set_monitor_taper(table) != desc["monitor_taper"]["steps"]:
+        raise ValueError(f"{path}: taper not installed")
+    for code, command in enumerate(commands):
+        actual = hardware.monitor_tapered_to_hw(command)
+        if actual != code:
+            raise ValueError(f"{path}: code {code} -> {command} -> {actual}")
+"#;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut cases = Vec::new();
+    for file in std::fs::read_dir(root.join("devices")).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
+        let desc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        if desc["monitor_taper"].is_null() { continue; }
+        let name = desc["model"].as_str().unwrap();
+        // MADI shares the x8p curve but is deliberately absent from the Console registry.
+        let model = if name == "Realtime Rack (MADI)" { "Apollo x8p" } else { name };
+        let taper = monitor::for_model(model).unwrap();
+        let commands: Vec<_> = (0..=192).map(|code| taper.command_from_hw(code).unwrap()).collect();
+        cases.push((path, commands));
+    }
+    assert!(!cases.is_empty());
+
+    let python = std::env::var("OA_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+    let mut child = match Command::new(python)
+        .current_dir(root.join("mixer-engine"))
+        .args(["-B", "-c", script])
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            && std::env::var_os("OA_REQUIRE_DAEMON_E2E").is_none() => {
+            eprintln!("skipped monitor round trip without Python or mixer-engine");
+            return;
+        }
+        Err(e) => panic!("cannot start Python for monitor round trip: {e}"),
+    };
+    let sent = serde_json::to_writer(child.stdin.take().unwrap(), &cases);
+    assert!(child.wait().unwrap().success());
+    sent.unwrap();
+}
