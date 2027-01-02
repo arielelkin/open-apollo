@@ -20,6 +20,7 @@ HP = "/devices/0/outputs/5"
     pytest.param("panel", id="console-engine"),
     pytest.param("artwork", id="artwork-engine"),
     pytest.param("override", id="manual-engine"),
+    pytest.param("gains", id="gains-both-layouts"),
 ])
 def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
     from panel_outputs import PanelOutputs
@@ -33,6 +34,11 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
     source = observer.source
     values, meters = source.sample
     values.update(preamp_0_48v=False, preamp_1_48v=False, preamp_0_link=False, preamp_1_link=False)
+    if console == "gains":
+        source.gain_mask = 3
+        values.update(front_panel_focus="monitor",
+                      preamp_0_micline=False, preamp_0_gain=38, preamp_0_gain_raw=29,
+                      preamp_1_micline=True, preamp_1_gain=0, preamp_1_gain_raw=0)
     if console == "artwork":
         values.update(monitor_level_raw=32, monitor_level_tapered=monitor_hw_to_tapered(32))
     if console == "override":
@@ -80,8 +86,11 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
             sampled.clear()
             await sampled.wait()
             field = {1: "monitor_level_raw", 2: "monitor_mute", 5: "hp1_level_raw",
-                     6: "monitor_dim", 7: "monitor_mono"}[operation]
+                     6: "monitor_dim", 7: "monitor_mono",
+                     8: "preamp_0_gain", 9: "preamp_1_gain"}[operation]
             values[field] = bool(target) if operation in (2, 6, 7) else target
+            if operation in (8, 9):
+                values[field + "_raw"] = target - 9
             if operation == 1:
                 if console == "override":
                     # The physical knob moves after the driver's confirmation
@@ -96,7 +105,7 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
             asyncio.run_coroutine_threadsafe(finish_write(operation, target), loop).result(timeout=2)
             return True
 
-        async with PanelOutputs(observer, path, write) as owner:
+        async with PanelOutputs(observer, path, write, gains=console == "gains") as owner:
             service = asyncio.create_task(observer.start())
             try:
                 while observer.server is None or not owner.server.is_serving():
@@ -113,6 +122,32 @@ def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
                            CONSOLE_RESOURCES=str(TOOL.parent.parent /
                                                  "console-rs/tools/drive/fixtures/panel"))
                 layout = "console" if console == "artwork" else "panel"
+                if console == "gains":
+                    out = await run_client(sys.executable, "-B", TOOL, "--engine-socket", path,
+                                           "panel", "--set-gain", "1", "37", "--json")
+                    assert json.loads(out) == {
+                        "device": "0", "result": "confirmed",
+                        "snapshot": {"/devices/0/inputs/0/preamps/0/Gain/value": 37.0},
+                    }
+                    # The next presenter starts on the previous one's last
+                    # measured result. A downward step at zero must do nothing.
+                    for layout, before, line in (("panel", 37, 10), ("console", 36, 11)):
+                        script = tmp_path / f"gain-{layout}.drive"
+                        script.write_text(f"""await hits panel:Gain(0) 1
+await hits panel:Gain(1) 1
+await text {before} dB
+wheel panel:Gain(1) -1
+await controls ready
+wheel panel:Gain(1) 1
+await controls ready
+await text {line} dB
+drag panel:Gain(0) 0 5 1
+await controls ready
+await text {before - 1} dB
+""")
+                        await run_client(binary, "--engine-socket", path, "--writes",
+                                         "--layout", layout, "--drive", script, env=env)
+                    return
                 if console == "artwork":
                     script = tmp_path / "artwork.drive"
                     # Check the artwork readout and the measured output while
@@ -189,6 +224,8 @@ await text MON MUTE
     changes = [(op, target) for op, target, _, _ in writes]
     if console == "artwork":
         assert changes == [(5, 47), (1, 30), (7, 0), (2, 1)]
+    elif console == "gains":
+        assert changes == [(5, 47), (8, 37), (9, 10), (8, 36), (9, 11), (8, 35)]
     elif console == "override":
         assert changes[0] == (5, 47)
         assert len(changes) == 2 and changes[1][0] == 1 and changes[1][1] > 4
