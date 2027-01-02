@@ -33,6 +33,8 @@ After lock confirmation, a rate or lock failure observed during service or admis
 
 These additional admission checks have host coverage only. The hardware results below cover the shared transport.
 
+On the DUO profile, compare `mkii_mute_stopped` in `/proc/asound/cardN/period_irq` before and after a pre-START DROP. A DROP that never reaches the driver's STOP handler leaves the latch unchanged. The first PCM STOP on either stream sets it to 1 and disables further optional CARD writes for this probe, even if `stops` stays zero. Link loss or teardown can also set it. A value of 0 alone grants no writes.
+
 ## Hardware check
 
 The test module used the driver sources at `b071dd2`, which adds panel freshness checks and guards for an optional idle clock change. The DUO locked at 48 kHz on attachment, so the clock change itself still has only host coverage in this series. The earlier revision `61ce2dd` uses the same PCM transport logic and lacks the additional readiness and clock checks. It passed 193 host tests and had no separate hardware run.

@@ -3,6 +3,16 @@
 import csrc
 
 
+def test_mkii_retirement_readout():
+    proc = csrc.extract(csrc.source('ua_audio.c'), 'static void ua_period_proc_read(')
+    duo = csrc.extract(proc, 'if (ua->mkii_duplex) {')
+    assert (duo.index('spin_lock_irqsave(&audio->timer_lock') <
+            duo.index('stopped = audio->mkii_mute_stopped;') <
+            duo.index('spin_unlock_irqrestore(&audio->timer_lock') <
+            duo.index(r'snd_iprintf(buf, "mkii_mute_stopped %d\n", stopped);'))
+    assert proc.count('mkii_mute_stopped') == 2
+
+
 def test_mkii_mute_on():
     header = csrc.source('ua_apollo.h')
     core = csrc.source('ua_core.c')

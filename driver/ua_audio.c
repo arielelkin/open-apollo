@@ -7395,6 +7395,15 @@ static void ua_period_proc_read(struct snd_info_entry *entry,
 	snd_iprintf(buf, "fallbacks %lu\n", st->fallbacks);
 	snd_iprintf(buf, "settles %lu\n", st->settles);
 	snd_iprintf(buf, "stops %lu\n", st->stops);
+	if (ua->mkii_duplex) {
+		unsigned long flags;
+		bool stopped;
+
+		spin_lock_irqsave(&audio->timer_lock, flags);
+		stopped = audio->mkii_mute_stopped;
+		spin_unlock_irqrestore(&audio->timer_lock, flags);
+		snd_iprintf(buf, "mkii_mute_stopped %d\n", stopped);
+	}
 }
 
 static int ua_pcm_trigger(struct snd_pcm_substream *sub, int cmd)
