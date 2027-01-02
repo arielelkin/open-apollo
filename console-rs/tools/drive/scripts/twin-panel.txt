@@ -7,11 +7,20 @@ notext Offline
 view inputs=1,overview=0,large,first=0
 text 38 dB
 text 39 dB
-hits /devices/0/inputs/0:Preamp("preamp_gain") 1
-hits /devices/0/inputs/1:Preamp("preamp_gain") 1
+hits /devices/0/inputs/0:PreampPlate 1
+hits /devices/0/inputs/1:PreampPlate 1
 hits /devices/0/inputs/2:Preamp 0
-drag /devices/0/inputs/0:Preamp("preamp_gain") 0 -45
-click monitor:MonitorMute
+# Disabled encoders and switches must have no writable hit. Exercise the
+# centres of the two gain knobs and mute even with those hits absent.
+hits /devices/0/inputs/0:Preamp( 0
+hits /devices/0/inputs/1:Preamp( 0
+hits panel: 0
+hits monitor:MonitorLevel 0
+hits monitor:MonitorMono 0
+hits monitor:MonitorMute 0
+drag @530,218 0 -45
+drag @626,218 0 45
+click @1892,882
 wait 1100
 monitor true true -54.0 dB
 text 38 dB
