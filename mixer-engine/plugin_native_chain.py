@@ -209,7 +209,7 @@ class NativeChainBackend(NativePluginBackend):
             by_channels = {item.channels: item for item in inputs}
             # All recipe/metadata checks happen before any device operation.
             for channels, previous in self._chains.items():
-                sources = copy.deepcopy(previous.sources)
+                sources = self._candidate_sources(previous.sources)
                 composed, startup, ordered = self._compose(sources, channels, by_channels[channels])
                 retained = self._retained(composed, ordered, previous, None)
                 prepared.append((previous, sources, composed, startup, ordered, retained))
@@ -310,7 +310,7 @@ class NativeChainBackend(NativePluginBackend):
         for key in affected:
             if key not in prospective:
                 continue
-            providers = copy.deepcopy(prospective[key])
+            providers = self._candidate_sources(prospective[key])
             composed, startup, ordered = self._compose(providers, key, planned[key],
                                                        self._record_pre(key, record_pre))
             retained = self._retained(composed, ordered, previous[key], slot if key == channels else None)
@@ -621,6 +621,14 @@ class NativeChainBackend(NativePluginBackend):
             if self._channels(slot) != chain.channels:
                 raise ValueError('input layout changed while a chain was live')
 
+    def _candidate_sources(self, sources):
+        # Transactions serialize edits and _owned fences pending swaps. A read-only
+        # composer can keep each survivor's exact setter (including lazy switches
+        # and counters). Other composers still get isolated candidate providers.
+        if getattr(self.composer, 'read_only_sources', False) is True:
+            return dict(sources)
+        return copy.deepcopy(sources)
+
     def _compose(self, sources, channels, compensation=None, record_pre=None):
         def index(slot):
             return -1 if '/preamps/0/effects/' in slot else int(slot.rsplit('/', 1)[1])
@@ -774,7 +782,7 @@ class NativeChainBackend(NativePluginBackend):
                 raise ValueError('exact logical identity range exhausted')
             source = copy.deepcopy(template)
             source.reset()
-            sources = copy.deepcopy(previous.sources) if previous else {}
+            sources = self._candidate_sources(previous.sources) if previous else {}
             sources[slot] = source
             if self.compensation_supported:
                 return self._prepare_compensated(slot, channels, sources, old)
@@ -888,7 +896,7 @@ class NativeChainBackend(NativePluginBackend):
             self._install(previous, None)
             return RetireOutcome(Outcome.CONFIRMED, handle, retired=True)
         try:
-            sources = copy.deepcopy({p: source for p, source in previous.sources.items() if p != slot})
+            sources = self._candidate_sources({p: source for p, source in previous.sources.items() if p != slot})
             composed, startup, ordered = self._compose(sources, previous.channels)
             retained = self._retained(composed, ordered, previous, None)
         except Exception:

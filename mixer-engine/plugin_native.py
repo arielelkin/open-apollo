@@ -446,18 +446,25 @@ class NativePluginBackend:
         started = time.monotonic()
         lease = self._owned(slot, handle)
         prior = lease.provider.snapshot(field)
+        if type(prior) is not ControlPlan:
+            raise ValueError('typed control plan required')
+        self.publisher.check_control(slot, ControlReadback(handle, field, prior.values))
+        # A setter can change private state even if the public value is
+        # unchanged. A refused prior read must happen before invoking it.
+        reading = time.monotonic()
+        self._observe(lease.native, prior.observations, learn=True)
+        read = time.monotonic()
         proposal = lease.provider.plan_control(field, value)
         restoration = lease.provider.plan_restore(prior, proposal)
         if restoration.values != prior.values:
             raise ValueError('restore plan changes prior values')
-        for plan in (prior, proposal, restoration):
+        for plan in (proposal, restoration):
             if type(plan) is not ControlPlan:
                 raise ValueError('typed control plan required')
             self._validate_observations(plan.observations)
             self.publisher.check_control(slot, ControlReadback(handle, field, plan.values))
         planned = time.monotonic()
-        self._observe(lease.native, prior.observations, learn=True)
-        self._timing = [started, planned, time.monotonic()]
+        self._timing = [started, reading, read, planned]
         return PrepareControlOutcome(Outcome.CONFIRMED, PreparedControl(
             (lease, prior, proposal, restoration), handle, field, copy.deepcopy(prior.values)))
 
@@ -477,6 +484,8 @@ class NativePluginBackend:
                 self.invalidate()
                 raise
         self._observe(lease.native, plan.observations)
+        if restore and hasattr(lease.provider, 'check_restoration'):
+            lease.provider.check_restoration(prior, restoration)
         lease.provider.accept(plan)
         return ControlReadback(prepared.handle, prepared.field, copy.deepcopy(plan.values))
 
@@ -490,8 +499,8 @@ class NativePluginBackend:
         if timing and done - timing[0] > 0.25:
             log.info('slow native control %s: %.0f ms (plan %.0f, prior readback %.0f, wait %.0f, '
                      'apply %.0f, coupled %.0f)', prepared.field, (done - timing[0]) * 1e3,
-                     (timing[1] - timing[0]) * 1e3, (timing[2] - timing[1]) * 1e3,
-                     (applying - timing[2]) * 1e3, (applied - applying) * 1e3, (done - applied) * 1e3)
+                     (timing[1] - timing[0] + timing[3] - timing[2]) * 1e3, (timing[2] - timing[1]) * 1e3,
+                     (applying - timing[3]) * 1e3, (applied - applying) * 1e3, (done - applied) * 1e3)
         return ApplyControlOutcome(Outcome.CONFIRMED, readback, coupled=coupled)
 
     def _coupled(self, prepared):

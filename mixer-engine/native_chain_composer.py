@@ -147,6 +147,9 @@ class ComposedEffect:
     def plan_restore(self, prior, proposal):
         return self._plan(self.provider.plan_restore(self._source(prior), self._source(proposal)))
 
+    def check_restoration(self, prior, inverse):
+        self.provider.check_restoration(self._source(prior), self._source(inverse))
+
     def accept(self, plan):
         self.provider.accept(self._source(plan))
 
@@ -267,12 +270,13 @@ def compose(providers, *, channels, record_delay_samples=200,
         for block in _blocks(a['commands']):
             if block[1] >> 24 >= 10:
                 commands.extend(view._commands(block))
-        # Fresh initializers precede the retained accepted control state. This
-        # preserves knobs when a neighboring insert causes chain reconstruction.
-        current = {(row, word+i): v for row, word, values in provider.observations() if row >= 10
-                   for i, v in enumerate(values)}
-        commands.extend(view._commands(_writes(current)))
+        # Preserve the startup overlay's addresses, taking its raw values from the
+        # checked recipe. Observations may be calibrated or omit dynamic words.
         shadow = _shadow(a['commands'])
+        current = {(row, word+i): shadow[row, word+i] for row, word, values in provider.observations()
+                   if row >= 10 for i in range(len(values)) if (row, word+i) in shadow}
+        current.update(provider.retained_words())
+        commands.extend(view._commands(_writes(current)))
         old_flags = shadow.get((10, 4), 0)
         taps.append((base, old_flags & ~RECORD_TAP))
         commands.extend(_write(base, {1: count, 2: count, 4: _tap(old_flags, index == len(providers)-1,
@@ -299,3 +303,8 @@ def compose(providers, *, channels, record_delay_samples=200,
                      commands=tuple(commands), scratch=tuple(max(a['scratch'][p] for a in args) for p in range(3)))
     return ComposedChain(arguments, tuple(effects), tuple(render_ids), tuple(dict.fromkeys(observations)),
                          taps=tuple(taps))
+
+
+# Composition and validation only read accepted state. Each new row adapter
+# can keep the logical insert's provider, including its private setter state.
+compose.read_only_sources = True

@@ -123,12 +123,14 @@ class ProfiledState:
     shadow: tuple
     control_index: int | None = None
     target: int | None = None  # value requested of the original setter (it may clamp)
+    control_refs: frozenset = frozenset()  # actual setter writes since reset, including new words
+    header_reads: frozenset = frozenset()  # private-row words verified by _observe_refs' fallback
 
     @classmethod
-    def make(cls, values, shadow, control_index=None, target=None):
+    def make(cls, values, shadow, control_index=None, target=None, control_refs=frozenset(), header_reads=frozenset()):
         if control_index is not None and (type(control_index) is not int or control_index < 0):
             raise ValueError("bounded originating control index required")
-        return cls(tuple(values), tuple(sorted(shadow.items())), control_index, target)
+        return cls(tuple(values), tuple(sorted(shadow.items())), control_index, target, control_refs, header_reads)
 
     def setter_value(self):
         return self.values[self.control_index] if self.target is None else self.target
@@ -339,8 +341,8 @@ class ProfiledCarrierProvider:
         clone = self.__class__(self.bundle_path, self.input_index, data=self.data, module_store=self.module_store)
         memo[id(self)] = clone
         with self._lock:
-            # The accepted state travels even when this copy has no emulator yet (a copy of a
-            # copy); the clone rebuilds its emulator from it (_ensure / warm()).
+            # A private copy has no emulator. A retained logical insert instead
+            # keeps its provider, since values alone cannot recreate setter state.
             clone.state = self.state
             clone._texts = self._texts
             clone._control_ref_cache = getattr(self, '_control_ref_cache', None)
@@ -389,16 +391,38 @@ class ProfiledCarrierProvider:
                 output.append((row, pending[0][0], tuple(item[1] for item in pending)))
         return tuple(output)
 
+    def retained_words(self):
+        """Latest raw setter writes for inactive initialization, in source carrier rows.
+
+        Only checked event plans contribute references. No live DSP memory, readback
+        calibration or speculative setter replay participates in rebuilding the chain.
+        """
+        state = self.state
+        if state is None or not state.control_refs:
+            return {}
+        if state.control_refs.intersection((0, 1, 2, 4)):
+            raise ValueError('retained control collides with host-owned header')
+        shadow = state.shadow_dict()
+        return {self.recipe.codec.address(ref): shadow[ref] for ref in state.control_refs}
+
     def observations(self):
-        # Static (the recipe's startup words): no emulator needed, so a chain rebuild that
-        # re-reads every member's observations doesn't re-run each plug-in's original code.
-        # The chain carrier owns its root header words. They are not plug-in
-        # coefficients and must not be replayed or observed as profile state.
-        source = self.recipe.startup_observations()
+        # Audit accepted edits as well as startup, without starting an emulator.
+        state = self.state
+        extra = ()
+        if state is not None and state.control_refs:
+            shadow = state.shadow_dict()
+            shadow.update({ref: self.recipe.initialized_words[ref] for ref in (0, 1, 2, 4)})
+            source = self.recipe.codec.observations(shadow, shadow)
+            # The blanket startup filter skips these small, control-owned memories.
+            extra = self._observe_refs(shadow, state.header_reads)
+        else:
+            source = self.recipe.startup_observations()
         plan = self._filtered_observations(source)
         # Host plans are capped at 32768 runs: repack at the driver ABI maximum (64 words) only for a plan over 32000.
         # (64-word reads are refused with EPROTO on the x4 for ordinary plans: keep 16.)
-        return self._filtered_observations(source, width=64) if len(plan) > 32000 else plan
+        if len(plan) + len(extra) > 32000:
+            plan = self._filtered_observations(source, width=64)
+        return plan + extra
 
     def _field(self, field):
         match = _FIELD.fullmatch(field or '')
@@ -409,10 +433,10 @@ class ProfiledCarrierProvider:
             raise ValueError('unsupported captured parameter field')
         return index, kind
 
-    def _values(self, field, values, cap):
+    def _values(self, field, values, cap=None):
         index, _ = self._field(field)
-        output = {'NormalizedValue': values[index] / self.maxima[index],
-                  'StringValue': cap.format_parameter(index)['console_trimmed']}
+        text = self._texts_now()[index] if cap is None else cap.format_parameter(index)['console_trimmed']
+        output = {'NormalizedValue': values[index] / self.maxima[index], 'StringValue': text}
         if 'StepValue' in self.params[index]:
             output['StepValue'] = self._step_label(index, values[index], output['StringValue'])
         return output
@@ -434,7 +458,7 @@ class ProfiledCarrierProvider:
     def current_values(self, field):
         """Readback values of `field` at the accepted state (coupled-parameter publication)."""
         self._ensure()
-        return self._values(field, self.state.values, self.cap)
+        return self._values(field, self.state.values)
 
     def _texts_now(self):
         """The original formatter's text of every parameter at the accepted state, cached with
@@ -497,10 +521,15 @@ class ProfiledCarrierProvider:
         plan = self.recipe.event_plan(events, phase='control', allowed_pairs=self.atomic_pairs)
         shadow = prior_state.shadow_dict()
         shadow.update(plan['shadow'])
-        state = ProfiledState.make(next_values, shadow, control_index, target)
         readback = deepcopy(values) if values is not None else self._values(field, next_values, cap)
         # Verify exactly the words this change wrote (the full shadow is verified at load).
         observed = self._observe_refs(shadow, plan['shadow']) or self._observe_refs(shadow, self._control_refs())
+        base = self.recipe.codec.base_row
+        headers = {(row - base) << 24 | (offset + i) for row, offset, values in observed if row > base
+                   for i in range(len(values)) if offset + i in (0, 1, 2, 6)}
+        state = ProfiledState.make(next_values, shadow, control_index, target,
+                                   prior_state.control_refs.union(plan['shadow']),
+                                   prior_state.header_reads.union(headers))
         return ControlPlan(plan['writes'], observed, readback, state)
 
     def initial(self, lease):
@@ -544,22 +573,39 @@ class ProfiledCarrierProvider:
             raise ValueError('control proposal must identify its originating parameter')
         cap = self.cap
         restore_to = prior.state.values[index] if prior.state.control_index != index else prior.state.setter_value()
-        if not differences and restore_to == proposal.state.setter_value():  # nothing to restore
+        if not differences and restore_to == proposal.state.setter_value():
+            # There is no inverse setter here. Even an unchanged display can
+            # hide a latched coefficient. Check the payload on actual rollback.
             return self._plan((), proposal.state, prior.state.values, None, cap, prior.values)
         if tuple(cap.read_values()) != proposal.state.values:
             raise ValueError('emulator/proposal state differs')
         first = len(cap.events)
         cap.set_control(index, restore_to)
+        self._match_values(cap, prior.state.values)
+        return self._plan(cap.events[first:], proposal.state, prior.state.values, None, cap, prior.values,
+                          control_index=prior.state.control_index, target=prior.state.target)
+
+    @staticmethod
+    def _match_values(cap, values):
         # The original code may move coupled parameters with the originating one (and restoring it can move
         # parameters the forward change did not: AMS DMX Tempo Sync converts VCO speed and both delays lossily);
         # put every remaining difference back through the original setter, in index order.
-        for other in range(len(prior.state.values)):
-            if tuple(cap.read_values())[other] != prior.state.values[other]:
-                cap.set_control(other, prior.state.values[other])
-        if tuple(cap.read_values()) != prior.state.values:
+        for other, value in enumerate(values):
+            if tuple(cap.read_values())[other] != value:
+                cap.set_control(other, value)
+        if tuple(cap.read_values()) != values:
             raise ValueError("original control restore differs")
-        return self._plan(cap.events[first:], proposal.state, prior.state.values, None, cap, prior.values,
-                          control_index=prior.state.control_index, target=prior.state.target)
+
+    def check_restoration(self, prior, inverse):
+        """Check the inverse's verified payload against the accepted one.
+
+        A matching parameter vector alone cannot prove restoration. Only the
+        atomic version counters are expected to advance on an inverse write.
+        """
+        previous = prior.state.shadow_dict()
+        counters = {ref for pair in self.atomic_pairs for ref in pair}
+        if any(previous.get(ref) != word for ref, word in inverse.state.shadow if ref not in counters):
+            raise ValueError('control restore did not recover the prior DSP payload')
 
     def accept(self, plan):
         if not isinstance(plan, ControlPlan) or not isinstance(plan.state, ProfiledState):
@@ -577,10 +623,13 @@ class ProfiledCarrierProvider:
         with self._lock:
             self.cap = self._advanced(plan.state)
             self.state = plan.state
+            # Even an unchanged value can change the formatter. Cache once for
+            # coupled publication so later chain validation never runs plug-in code.
+            self._texts = None
+            self._texts_now()
 
     def _advanced(self, state):
-        """The emulator at `state`: the live one moved by its originating control when that is
-        the only difference, else a fresh capture (startup replay) as before."""
+        """Keep private latches and counters when reverting a different control."""
         cap = self.cap
         if cap is not None:
             current = tuple(cap.read_values())
@@ -592,8 +641,9 @@ class ProfiledCarrierProvider:
             # own state (e.g. its display) follows the request. Coupled parameters follow it.
             if type(index) is int and (index in differences or state.target is not None):
                 cap.set_control(index, state.setter_value())
-                if tuple(cap.read_values()) == state.values:
-                    return cap
+            if tuple(cap.read_values()) != state.values:
+                self._match_values(cap, state.values)
+            return cap
         return self._capture(state.values)
 
 

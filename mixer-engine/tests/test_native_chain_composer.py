@@ -3,19 +3,24 @@
 Evidence: HARDWARE-SESSIONS.md "Results, 2026-10-19: record tap flag"; mixer-engine/RECORD-PRE-EFFECTS.md.
 """
 import hashlib
+import json
+from copy import deepcopy
 
 import pytest
 
 import native_carrier
 import native_chain_composer as ncc
+import native_profiled_carrier_provider as npc
 from native_profiled_carrier_provider import ProfiledCarrierProvider
 from test_native_bundles import descriptor
+from test_plugin_tables import Synthetic, synthetic_bundle
 
 
 class Provider(ProfiledCarrierProvider):
     """The composer's view of a profiled provider, built on a made-up carrier."""
     remote_reads = {}
     sample_rate = 48000
+    state = None
 
     def __init__(self, carrier, name):
         self.carrier, self.name, self.input_index = carrier, name, carrier.input_index
@@ -191,3 +196,251 @@ def test_a_large_startup_composes_in_linear_time():
     commands = ncc._writes(words)
     assert time.monotonic() - start < 5
     assert len(ncc._shadow(commands)) == len(words)
+
+
+@pytest.mark.parametrize('channels', [(0,), (0, 1), (14,), (14, 15)])
+def test_retained_profiled_edits_follow_the_slot_through_rebuilds(tmp_path, monkeypatch, channels):
+    """The actual profiled provider, its accepted state and a made-up setter."""
+    bundle = synthetic_bundle(tmp_path, monkeypatch)
+    monkeypatch.setattr(npc, '_emulator', lambda: Synthetic)
+    data = json.loads(bundle.read_text())
+    kind = ProfiledCarrierProvider
+    if len(channels) == 2:
+        kind = npc.StereoProfiledCarrierProvider
+        data.update(layout='stereo', carrier_channels=2)
+        data['descriptor'].update(io=[2, 2], configured_input_channels=2)
+    data['hardware_observation_overrides'] = [dict(row=10, offset=0x301,
+                                                   source_values=[75], observed_values=[76])]
+    data['dynamic_observation_refs'] = [[10, 0x101]]
+    source = kind(bundle, channels[0], data=data, module_store=tmp_path)
+    source.reset()
+    neighbor = deepcopy(source)
+    effect, = ncc.compose([source], channels=channels, slots=(2,)).effects
+    # Host bypass is a separate, unsupported operation on a profiled insert.
+    with pytest.raises(ValueError, match='captured parameter field required'):
+        effect.snapshot('Power')
+    with pytest.raises(ValueError, match='captured parameter field required'):
+        effect.plan_control('Power', False)
+    live = {}
+    for index, value in [(1, 0.25), (5, 0.0)]:
+        field = f'parameters/{index}/NormalizedValue'
+        prior = effect.snapshot(field)
+        proposal = effect.plan_control(field, value)
+        effect.plan_restore(prior, proposal)
+        effect.accept(proposal)
+        live.update(ncc._shadow(proposal.writes))
+    initial = effect.initial(None)
+    assert initial.power is True
+    assert initial.parameters[1]['properties']['NormalizedValue']['value'] == 0.25
+    assert initial.parameters[5]['properties']['StringValue']['value'] == 'Off'
+    accepted = source.state.shadow_dict()
+    assert live == {(effect.base_row, w): v for w, v in accepted.items()}
+    assert accepted[0x301] == 75 and accepted[0x305] == 0
+    for preceding, slots in [([neighbor], (0, 2)), ([], (2,))]:
+        source = deepcopy(source)
+        chain = ncc.compose([*preceding, source], channels=channels, slots=slots)
+        retained = chain.effects[-1]
+        assert retained.initial(None) == initial
+        assert source.cap is None
+        row = retained.base_row
+        assert row == effect.base_row + len(preceding)
+        image = words(chain)
+        if preceding:
+            assert image[effect.base_row, 0x10] == 6 and (effect.base_row, 0x301) not in image
+        written = {w: v for (r, w), v in image.items() if r == row and w not in (0, 1, 2, 4)}
+        checked = {offset+i: v for r, offset, values in chain.observations if r == row
+                   for i, v in enumerate(values) if offset+i not in (0, 1, 2, 4)}
+        assert written == accepted
+        assert checked == {w: (76 if w == 0x301 else v) for w, v in accepted.items() if w != 0x101}
+
+
+def test_composition_keeps_calibration_out_of_startup_writes(tmp_path, monkeypatch):
+    bundle = synthetic_bundle(tmp_path, monkeypatch)
+    data = json.loads(bundle.read_text())
+    data['hardware_observation_overrides'] = [dict(row=10, offset=0x10,
+                                                   source_values=[6], observed_values=[8])]
+    source = ProfiledCarrierProvider(bundle, data=data, module_store=tmp_path)
+    chain = ncc.compose([source], channels=(0,))
+    assert (10, 0x10, (8,)) in chain.observations
+    assert words(chain)[10, 0x10] == 6
+
+
+def test_retained_switch_keeps_its_private_row_readback(tmp_path, monkeypatch):
+    class Switch(Synthetic):
+        def set_control(self, index, value):
+            if index != 5:
+                return super().set_control(index, value)
+            self.values[index] = value
+            self.events.append(['write', 0x01000000, [value]])
+
+    bundle = synthetic_bundle(tmp_path, monkeypatch)
+    monkeypatch.setattr(npc, '_emulator', lambda: Switch)
+    data = json.loads(bundle.read_text())
+    data['descriptor']['rows'].append([2, 2, 0x310, 0])
+    source = ProfiledCarrierProvider(bundle, data=data, module_store=tmp_path)
+    source.reset()
+    neighbor = deepcopy(source)
+    for index, value in [(5, 0.0), (1, 0.25)]:
+        plan = source.plan_control(f'parameters/{index}/NormalizedValue', value)
+        if index == 5:
+            assert plan.observations == ((11, 0, (0,)),)
+        source.accept(plan)
+    chain = ncc.compose([neighbor, deepcopy(source)], channels=(0,))
+    row = chain.effects[1].base_row
+    assert words(chain)[row+1, 0] == 0
+    assert (row+1, 0, (0,)) in chain.observations
+    assert (row, 0x310) not in words(chain)
+
+
+def _profiled_transactions(tmp_path, monkeypatch, tables):
+    from plugin_native_chain import NativeChainBackend
+    from plugin_transactions import PluginTransactions
+    from profiled_bundle_registry import LazyProvider, ProfiledProviders, _Bundle
+    from test_plugin_native_chain import DelayDriver, model, slot
+    from test_plugin_tables import learn, table_capture
+
+    class Driver(DelayDriver):
+        def service(self, native, *, writes=(), read=None):
+            if writes:  # profiled commands include masked multi-word writes
+                self.memory[native.handle].update(ncc._shadow(writes))
+                return ()
+            return super().service(native, read=read)
+
+    bundle = synthetic_bundle(tmp_path, monkeypatch)
+    if tables:
+        header, data = learn()
+        table_capture.write(table_capture.sidecar_path(bundle),
+                            dict(header, bundle_sha256=npc._bundle_sha256(bundle)), data)
+        monkeypatch.setattr(npc, '_emulator', lambda: pytest.fail('passing tables bypass the emulator'))
+    else:
+        monkeypatch.setattr(npc, '_emulator', lambda: Synthetic)
+    monkeypatch.setattr(ProfiledCarrierProvider, 'warm', lambda self: None)
+    template = LazyProvider(_Bundle(bundle, 'UAD Synthetic', 'mono'), ProfiledCarrierProvider, 2, tmp_path)
+    offered = ProfiledProviders([template])
+    path = slot(2)
+    power, output = 'parameters/5/NormalizedValue', 'parameters/4/NormalizedValue'
+
+    def load(compensation, power_edits=()):
+        publisher = model()[3].publisher
+        backend = NativeChainBackend(publisher, Driver(), offered, composer=offered.composer,
+                                     replacement=True, compensation_supported=compensation)
+        tx = PluginTransactions(publisher, backend)
+        assert tx.load(path, template.name).committed
+        for value in power_edits:
+            assert tx.control(path, power, value).committed
+        return backend, tx
+
+    return load, template.name, path, power, output
+
+
+@pytest.mark.parametrize('tables', [False, True])
+def test_read_refusal_leaves_lazy_setter_untouched(tmp_path, monkeypatch, tables):
+    import errno
+    from test_plugin_native_chain import slot
+
+    load, name, path, power, output = _profiled_transactions(tmp_path, monkeypatch, tables)
+    backend, tx = load(False)
+    with monkeypatch.context() as fault:
+        def refuse_read(native, *, read, **kwargs):
+            assert read
+            raise OSError(errno.EAGAIN, 'read unavailable')
+        fault.setattr(backend.driver, 'service', refuse_read)
+        result = tx.control(path, power, 1.0)
+        assert result.error and not result.quarantined
+    assert tx.load(slot(0), name).committed
+    assert tx.control(path, output, 0.5).committed
+    lease = backend._leases[path]
+    memory = backend.driver.memory[lease.native.handle]
+    assert tuple(memory[lease.provider.base_row, w] for w in (0x200, 0x201, 0x10, 0x20)) == (
+        0, 0x3f800000, 7, 7)
+
+
+@pytest.mark.parametrize('tables', [False, True])
+@pytest.mark.parametrize('target', [1., 0.])
+def test_failed_publication_cannot_claim_an_unproved_restore(tmp_path, monkeypatch, tables, target):
+    from test_plugin_native_chain import slot
+
+    load, name, path, power, output = _profiled_transactions(tmp_path, monkeypatch, tables)
+    backend, tx = load(False)
+    # Power displays On before its first write latches a hidden gate.
+    # On gives an empty inverse. Off then On would restore the wrong gain.
+    if not target:
+        assert tx.control(path, output, .5).committed
+    tx.publication_fault = lambda stage: (_ for _ in ()).throw(RuntimeError('injected'))
+    result = tx.control(path, power, target)
+    assert result.error and result.quarantined
+    tx.publication_fault = None
+    assert not tx.load(slot(0), name).committed
+
+
+@pytest.mark.parametrize('tables', [False, True])
+def test_confirmed_inverse_preserves_other_setters_and_counter(tmp_path, monkeypatch, tables):
+    from test_plugin_native_chain import slot
+
+    load, name, path, _, output = _profiled_transactions(tmp_path, monkeypatch, tables)
+    backend, tx = load(False, (1.,))
+    mic = 'parameters/1/NormalizedValue'
+    assert tx.control(path, output, .5).committed
+    assert tx.control(path, mic, .3).committed
+    assert tx.control(path, 'parameters/3/NormalizedValue', 1.).committed
+    tx.publication_fault = lambda stage: (_ for _ in ()).throw(RuntimeError('injected'))
+    result = tx.control(path, mic, .2)
+    assert result.error and not result.quarantined
+    tx.publication_fault = None
+    before = backend.driver.memory[backend._leases[path].native.handle][10, 0x10]
+    assert tx.load(slot(0), name).committed
+    assert tx.control(path, output, .25).committed
+    memory = backend.driver.memory[backend._leases[path].native.handle]
+    assert (memory[11, 0x200], memory[11, 0x201]) == (0x3f400000, 0)
+    assert memory[11, 0x10] == memory[11, 0x20] > before
+
+
+@pytest.mark.parametrize('compensation', [False, True])
+@pytest.mark.parametrize('power_edits', [(0.0, 1.0), (1.0,)])
+@pytest.mark.parametrize('tables', [False, True])
+def test_next_control_matches_uninterrupted_profiled_insert(tmp_path, monkeypatch, compensation, power_edits, tables):
+    from plugin_transactions import Outcome
+    from test_plugin_native_chain import slot
+    from test_plugin_tables import table_capture
+
+    load, name, path, _, output = _profiled_transactions(tmp_path, monkeypatch, tables)
+
+    def change(pair, value):
+        backend, tx = pair
+        assert tx.control(path, output, value).committed
+        lease = backend._leases[path]
+        memory = backend.driver.memory[lease.native.handle]
+        return tuple(memory[lease.provider.base_row, w] for w in (0x200, 0x201, 0x10, 0x20))
+
+    reference, rebuilt = load(compensation, power_edits), load(compensation, power_edits)
+    backend, tx = rebuilt
+    handle = tx.current_remote_handle(path)
+    assert tx.load(slot(0), name).committed
+    assert backend._leases[path].provider.base_row == 11
+    expected = change(reference, 0.5)
+    assert expected[:2] == (0x3fc00000, 0)
+    assert change(rebuilt, 0.5) == expected
+
+    # A rejected publication rolls back a physical swap. The original setter
+    # must keep running, including its atomic counters, through later rebuilds.
+    before = backend._leases[path]
+    tx.publication_fault = lambda stage: (_ for _ in ()).throw(RuntimeError('injected'))
+    failed = tx.load(slot(0), name)
+    assert failed.error and not failed.quarantined and backend._leases[path] is before
+    assert backend.driver.active == {before.native.handle}
+    tx.publication_fault = None
+    assert change(rebuilt, 0.25) == change(reference, 0.25)
+    with monkeypatch.context() as guard:
+        guard.setattr(table_capture.TableCapture if tables else Synthetic, 'format_parameter',
+                      lambda *args: pytest.fail('chain validation must use accepted formatter texts'))
+        if compensation:
+            assert backend.set_compensation('Long').status is Outcome.CONFIRMED
+        assert tx.unload(slot(0)).committed
+    assert backend._leases[path].provider.base_row == 10
+    assert tx.current_remote_handle(path) == handle
+    assert change(rebuilt, 0.75) == change(reference, 0.75)
+
+    # Replacing even with the same bundle gets a fresh, untouched Power latch.
+    assert tx.load(path, name).committed
+    assert tx.current_remote_handle(path) != handle
+    assert change(rebuilt, 0.5)[:2] == (0, 0x3f800000)
