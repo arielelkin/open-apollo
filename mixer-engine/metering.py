@@ -20,7 +20,6 @@ for all channels.
 
 import array
 import glob
-import json
 import logging
 import math
 import os
@@ -28,6 +27,8 @@ import re
 import subprocess
 import threading
 import time
+
+from pipewire_dump import alsa_cards, apollo_pcm_cards, graph_objects
 
 log = logging.getLogger("ua-metering")
 
@@ -384,20 +385,54 @@ def pipewire_env(pid):
     return dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{uid}")
 
 
-def find_pipewire_capture_node(env):
+def find_pipewire_capture_node(env, card=None):
     """node.name of the Apollo's PipeWire capture node, or None."""
     try:
         out = subprocess.run(["pw-dump"], env=env, capture_output=True,
-                             timeout=10).stdout
-        objs = json.loads(out or b"[]")
-    except (OSError, subprocess.TimeoutExpired, ValueError):
+                             timeout=10)
+        if out.returncode != 0:
+            return None
+        objs = graph_objects(out.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError, RecursionError):
         return None
-    for obj in objs:
-        props = (obj.get("info") or {}).get("props") or {}
-        if (props.get("alsa.driver_name") == "ua_apollo"
-                and props.get("media.class") == "Audio/Source"):
-            return props.get("node.name")
-    return None
+
+    def props(obj):
+        return (obj.get("info") or {}).get("props") or {}
+
+    devices = {str(o["id"]): props(o) for o in objs if o["type"] == "PipeWire:Interface:Device"}
+    nodes = [props(o) for o in objs if o["type"] == "PipeWire:Interface:Node"]
+    sources = []
+    for pcm in nodes:
+        cards = apollo_pcm_cards(pcm, devices, "Source")
+        if cards is not None:
+            sources.append((pcm.get("node.name"), cards))
+
+    if len(sources) == 1 and not sources[0][1]:
+        # As in setup-apollo-io.sh, allow older numberless graphs only
+        # when the other Apollo nodes and devices agree with this card.
+        seen_cards = {str(card)} if card is not None else set()
+        seen_devices = set()
+        for key, device in devices.items():
+            if device.get("alsa.driver_name") == "ua_apollo":
+                seen_devices.add(key)
+                seen_cards.update(alsa_cards(device))
+        for node in nodes:
+            if node.get("alsa.driver_name") == "ua_apollo":
+                seen_cards.update(alsa_cards(node))
+                if "device.id" in node:
+                    seen_devices.add(str(node["device.id"]))
+        if len(seen_devices) > 1 or len(seen_cards) > 1:
+            return None
+        name = sources[0][0]
+    else:
+        matches = [name for name, cards in sources if cards and
+                   (cards == {str(card)} or (card is None and len(cards) == 1))]
+        if len(matches) != 1:
+            return None
+        name = matches[0]
+    if not isinstance(name, str) or not name.strip() or "\0" in name:
+        return None
+    return name if sum(n.get("node.name") == name for n in nodes) == 1 else None
 
 
 class PipeWireMeter(AlsaMeter):
@@ -420,7 +455,7 @@ class PipeWireMeter(AlsaMeter):
 
     def _capture_loop(self):
         while self._running:
-            node = find_pipewire_capture_node(self._env)
+            node = find_pipewire_capture_node(self._env, self._card)
             ch = self._capture_ch
             if not node or not ch:
                 time.sleep(2.0)

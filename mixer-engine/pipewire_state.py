@@ -30,6 +30,8 @@ import re
 import shutil
 import subprocess
 
+from pipewire_dump import apollo_pcm_cards, graph_objects
+
 PREFIX = "/openapollo/pipewire"
 WRITABLE = ("ForceQuantum", "ForceRate")
 _DEFAULTS = {
@@ -175,17 +177,7 @@ def _default_route(kind, metadata, nodes, devices, links, card):
     if len(targets) != 1:
         return ""
     pcm = nodes.get(targets.pop(), {})
-    direction = "playback" if kind == "Sink" else "capture"
-    if (pcm.get("alsa.driver_name") != "ua_apollo"
-            or pcm.get("media.class") != "Audio/" + kind
-            or pcm.get("api.alsa.pcm.stream", direction) != direction
-            or str(pcm.get("api.alsa.pcm.device", 0)) != "0"):
-        return ""
-    device = devices.get(str(pcm.get("device.id")), {})
-    if device.get("alsa.driver_name", "ua_apollo") != "ua_apollo":
-        return ""
-    cards = {str(p[k]) for p in (pcm, device)
-             for k in ("alsa.card", "api.alsa.card", "api.alsa.pcm.card") if k in p}
+    cards = apollo_pcm_cards(pcm, devices, kind)
     return name if cards == {str(card)} else ""
 
 
@@ -303,19 +295,18 @@ class PipeWireState:
     def poll(self, card=None) -> dict:
         """Blocking (pw-dump, pw-top): run it off the event loop."""
         env, owner = self.locate(card)
-        dump = self.run(["pw-dump"], env) if env is not None else None
         try:
-            objs = json.loads(dump) if dump else None
-        except ValueError:
-            objs = None
-        if not isinstance(objs, list):
+            dump = self.run(["pw-dump"], env) if env is not None else None
+            objs = graph_objects(dump or "")
+            top = parse_top(self.run(["pw-top", "-b", "-n", "2"], env) or "")
+            values = snapshot(objs, top, owner, card)
+        except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError):
             self.env = None
             self.values = {k: v for k, (_, v) in _DEFAULTS.items()}
             self.values["Owner"] = owner
         else:
             self.env = env
-            top = parse_top(self.run(["pw-top", "-b", "-n", "2"], env) or "")
-            self.values = snapshot(objs, top, owner, card)
+            self.values = values
         return dict(self.values)
 
     def force(self, name, value) -> dict | None:

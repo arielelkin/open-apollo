@@ -4,8 +4,9 @@
 import copy
 import json
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+import metering
 import pipewire_state as pw
 from fake_hw_daemon import FixturePipeWire
 from protocol import Command
@@ -14,6 +15,9 @@ from ua_mixer_daemon import RUNTIME_PROPERTIES, MixerClient, MixerDaemon
 
 DUMP = json.loads((Path(__file__).parent / "fixtures" /
                    "pipewire_dump.json").read_text())
+# PipeWire 1.0.x can report removals around a one-shot dump. ID 101
+# already belongs to the Apollo capture node in the snapshot.
+REMOVALS = '[{"id":101,"info":null}]\n[{"id":31,"props":null}]\n[{"id":42}]\n'
 
 TOP = """\
 S   ID  QUANT   RATE    WAIT    BUSY   W/Q   B/Q  ERR FORMAT           NAME
@@ -139,6 +143,149 @@ def test_default_direction_and_pcm_must_match_the_endpoint():
         pcm["api.alsa.pcm.device"] = 0
         pcm["api.alsa.pcm.stream"] = "capture" if direction == "playback" else "playback"
         assert not s.poll(0)[kind]
+
+
+def test_removal_notices_leave_the_pipewire_panel_intact():
+    objs, _, _ = desktop()
+    s, _ = state(objs, top=TOP)
+    expected = s.poll(0)
+    assert expected["DefaultSource"] == "apollo_mic_1"
+    graph = json.dumps(objs)
+    for dump in (REMOVALS + graph, graph + REMOVALS, REMOVALS + graph + REMOVALS):
+        s.run = Mock(side_effect=[dump, TOP])
+        assert s.poll(0) == expected
+
+
+def test_meter_finds_the_capture_node_amid_removals():
+    graph = json.dumps(DUMP).encode()
+    with patch.object(metering.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        for dump in (graph, REMOVALS.encode() + graph + REMOVALS.encode()):
+            run.return_value.stdout = dump
+            assert metering.find_pipewire_capture_node({}) == "alsa_input.pci-test.pro-input-0"
+
+
+def test_undecodable_dump_removes_the_previous_default():
+    s, _ = state(desktop()[0])
+    assert s.poll(0)["DefaultSink"] == "apollo_monitor"
+    s.run = Mock(side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"))
+    assert not s.poll(0)["DefaultSink"]
+    assert not s.available and s.env is None
+
+
+def test_missing_malformed_or_ambiguous_snapshot_is_unavailable():
+    graph = json.dumps(DUMP)
+    s, _ = state()
+    assert s.poll()["Available"]
+    with patch.object(metering.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        for dump in ("[]", REMOVALS, graph * 2, graph + "broken",
+                     graph + '[{"id":true}]', graph + '[{"id":101,"info":{}}]'):
+            s.run = Mock(return_value=dump)
+            v = s.poll()
+            assert not v["Available"] and s.env is None
+            assert v["Owner"] == "pipewire (4242)" and v["Nodes"] == "[]"
+            assert s.force("ForceQuantum", 256) is None
+            s.run.assert_called_once_with(["pw-dump"], {})
+            run.return_value.stdout = dump.encode()
+            assert metering.find_pipewire_capture_node({}) is None
+        run.return_value.stdout = graph.encode() + b"\xff"
+        assert metering.find_pipewire_capture_node({}) is None
+
+
+def test_meter_records_the_selected_card_when_another_apollo_is_first():
+    objs, info, _ = desktop()
+    target = {**info[101]["props"], "node.name": "second", "alsa.card": 2}
+    objs.append({"type": "PipeWire:Interface:Node", "id": 102, "info": {"props": target}})
+    with patch.object(metering, "read_record_channel_ids", return_value=[1]), \
+            patch.object(metering.subprocess, "run") as run, \
+            patch.object(metering.time, "sleep", side_effect=AssertionError), \
+            patch.object(metering.subprocess, "Popen", side_effect=OSError) as record:
+        run.return_value.returncode = 0
+        run.return_value.stdout = json.dumps(objs).encode()
+        meter = metering.PipeWireMeter(2, {})
+        meter._running = True
+        meter._capture_loop()
+        assert record.call_args.args[0][:3] == ["pw-record", "--target", "second"]
+
+
+def test_meter_uses_device_card_and_rejects_conflicting_pcm_properties():
+    objs, info, _ = desktop()
+    pcm = info[101]["props"]
+    del pcm["alsa.card"]
+    pcm["device.id"] = 90
+    objs.append({"type": "PipeWire:Interface:Device", "id": 90,
+                 "info": {"props": {"api.alsa.card": "2"}}})
+    with patch.object(metering.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stdout = json.dumps(objs).encode()
+        assert metering.find_pipewire_capture_node({}, 2) == pcm["node.name"]
+        assert metering.find_pipewire_capture_node({}, 0) is None
+        for key, value in (("api.alsa.pcm.card", 0), ("api.alsa.pcm.device", 1),
+                           ("api.alsa.pcm.stream", "playback")):
+            pcm[key] = value
+            run.return_value.stdout = json.dumps(objs).encode()
+            assert metering.find_pipewire_capture_node({}, 2) is None
+            del pcm[key]
+
+
+def test_meter_accepts_only_a_single_unidentified_source():
+    source = next(o for o in DUMP if o["id"] == 101)
+    with patch.object(metering.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stdout = json.dumps([source]).encode()
+        assert metering.find_pipewire_capture_node({}, 2) == source["info"]["props"]["node.name"]
+        run.return_value.stdout = json.dumps([source, dict(source, id=102)]).encode()
+        assert metering.find_pipewire_capture_node({}, 2) is None
+
+
+def test_bad_node_clears_previous_panel_and_meter():
+    objs, _, _ = desktop()
+    for bad in ({"id": 102, "info": [1]}, {"info": {}}, {"id": 102, "info": {"props": [1]}}):
+        s, _ = state(objs)
+        assert s.poll(0)["DefaultSource"]
+        dump = json.dumps(objs + [dict(bad, type="PipeWire:Interface:Node")])
+        with patch.object(metering.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = dump.encode()
+            assert metering.find_pipewire_capture_node({}, 0) is None
+        s.run = Mock(return_value=dump)
+        v = s.poll(0)
+        assert not v["Available"] and s.env is None
+        assert v["DefaultSource"] == "" and v["Nodes"] == "[]"
+
+
+def test_meter_rejects_failed_dump_and_invalid_or_duplicate_target():
+    objs, info, _ = desktop()
+    with patch.object(metering.subprocess, "run") as run:
+        run.return_value.stdout = json.dumps(objs).encode()
+        run.return_value.returncode = 1
+        assert metering.find_pipewire_capture_node({}, 0) is None
+        run.return_value.returncode = 0
+        for name in (info[140]["props"]["node.name"], 5, "  ", "bad\0name"):
+            info[101]["props"]["node.name"] = name
+            run.return_value.stdout = json.dumps(objs).encode()
+            assert metering.find_pipewire_capture_node({}, 0) is None
+
+
+def test_legacy_source_requires_consistent_card_and_device_evidence():
+    source = copy.deepcopy(next(o for o in DUMP if o["id"] == 101))
+    source["info"]["props"]["device.id"] = 90
+    sink = {"type": "PipeWire:Interface:Node", "id": 100, "info": {"props": {
+        "alsa.driver_name": "ua_apollo", "device.id": 90, "media.class": "Audio/Sink",
+        "alsa.card": 0}}}
+    device = {"type": "PipeWire:Interface:Device", "id": 91,
+              "info": {"props": {"alsa.driver_name": "ua_apollo"}}}
+    with patch.object(metering.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stdout = json.dumps([source, sink]).encode()
+        assert metering.find_pipewire_capture_node({}, 0) == source["info"]["props"]["node.name"]
+        assert metering.find_pipewire_capture_node({}, 2) is None
+        run.return_value.stdout = json.dumps([source, device]).encode()
+        assert metering.find_pipewire_capture_node({}, 0) is None
+        source["info"]["props"]["alsa.card"] = 0
+        run.return_value.stdout = json.dumps([source, device]).encode()
+        assert metering.find_pipewire_capture_node({}, 0) == source["info"]["props"]["node.name"]
 
 
 def test_pw_top_gives_the_running_quantum_and_xruns():
