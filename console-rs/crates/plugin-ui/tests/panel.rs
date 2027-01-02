@@ -312,6 +312,148 @@ fn generic_panel_rows_and_steps() {
 }
 
 #[test]
+fn generic_hosted_rows_keep_pending_targets_separate_from_confirmed_values() {
+    use std::time::{Duration, Instant};
+
+    use plugin_ui::EngineSlot;
+    use rack::Draw;
+    use ua_engine::{InsertPaths, MockEngine, MockOptions, Options, Property, Store, Tree};
+
+    const LOAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const REPLACEMENT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let slot = InsertPaths::from_slot(SLOT);
+    let paths = std::array::from_fn::<_, 3, _>(|i| slot.parameter(i).normalized());
+    let mut tree = Tree::new();
+    for path in ["/NativePluginHosting", "/devices/0/DeviceOnline", "/devices/0/inputs/0/Active"] {
+        tree.set_value(path, true.into());
+    }
+    tree.set_value("/devices/0/DeviceTypeID", "Apollo x4".into());
+    tree.set_value("/devices/0/inputs/0/IOType", "Mic".into());
+    tree.set_value(&slot.power(), true.into());
+    tree.set_value(&slot.status(), "".into());
+    tree.set_value(&slot.effect_instance(), 41.0.into());
+    tree.set_value(&slot.effect_name(), "Test plug-in".into());
+    let property = |json: serde_json::Value| Property::from_json(&json);
+    tree.set_property(&slot.load_id(), property(serde_json::json!({"readonly": true, "type": "string", "value": LOAD})));
+    for (i, path) in paths.iter().enumerate() {
+        tree.set_value(&slot.parameter(i).name(), format!("Parameter {i}").into());
+        tree.set_property(path, property(serde_json::json!({"type": "float", "value": 0.0})));
+    }
+    for (i, steps) in [(1, &['A', 'B', 'C'][..]), (2, &['A', 'B', 'C', 'D', 'E', 'F', 'G'][..])] {
+        tree.set_property(&slot.parameter(i).step(), property(serde_json::json!({"type": "string", "value": "A", "values": steps})));
+    }
+
+    let assets = assets();
+    let mut panel = GenericPanel::new(SLOT);
+    let render = |panel: &GenericPanel, adapter: &EngineSlot, store: &Store| {
+        let params = ParamSnapshot::capture(&adapter.view(store));
+        let mut ui = Ui::new(&assets);
+        panel.build(&mut ui, Rect::new(0.0, 0.0, 600.0, 100.0), &params);
+        ui
+    };
+    let rows = std::array::from_fn::<_, 3, _>(|i| GenericPanel::row_layout(600.0, i));
+    let check_readouts = |ui: &Ui<'_>, expected: [&str; 3]| {
+        for (row, value) in rows.iter().zip(expected) {
+            assert_eq!(ui.list.text_in(row.value).as_deref(), Some(value));
+        }
+    };
+    let targets = [0.75, 1.0, 0.5];
+    let actions = [
+        Action::Set(id(Control::PluginParam(0)), targets[0]),
+        Action::Tap(id(Control::PluginStep(1, 2))),
+        Action::Tap(id(Control::PluginStep(2, 3))),
+    ];
+
+    for (withhold_echoes, refuse) in [(false, false), (false, true), (true, false)] {
+        let server = MockEngine::start(tree.clone(), MockOptions { withhold_echoes, ..MockOptions::default() }).unwrap();
+        let mut store = Store::new();
+        store.connect(server.endpoint(), Options { allow_writes: true, ..Options::default() });
+        store.set_writes_enabled(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let wait = |store: &mut Store, ready: &dyn Fn(&Store) -> bool| loop {
+            store.drain();
+            if ready(store) { break; }
+            assert!(Instant::now() < deadline, "hosted parameter test timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        wait(&mut store, &|s| s.can_edit_plugin(&slot, LOAD));
+        let adapter = EngineSlot::open(&mut store, slot.clone());
+        let before = render(&panel, &adapter, &store);
+        assert!(server.raw_write_commands().is_empty());
+        if refuse {
+            for (path, target) in paths.iter().zip(targets) {
+                server.refuse(path, target);
+            }
+        }
+        for action in &actions {
+            assert!(panel.apply(action, &mut adapter.view_mut(&mut store)));
+        }
+        let pending = render(&panel, &adapter, &store);
+        check_readouts(&pending, ["0.000", "A", "A"]);
+        let selector = rows[2].control;
+        let confirmed = Rect { h: selector.h / 2.0, ..selector };
+        assert_eq!(pending.list.text_in(confirmed).as_deref(), Some("A"));
+        let pending_color = pending.list.items.iter().find_map(|draw| match draw {
+            Draw::Text { text, style, .. } if text == "Pending · D" => Some(style.color),
+            _ => None,
+        }).expect("requested long-selector label");
+        let has_marker = |draw: &Draw| match draw {
+            Draw::Fill { color, .. } => *color == pending_color,
+            Draw::Text { style, .. } => style.color == pending_color,
+            _ => false,
+        };
+        let bar = rows[0].control;
+        assert!(pending.list.items.iter().any(|d| matches!(d, Draw::Fill { rect, color }
+            if *color == pending_color && rect.w == 2.0 && rect.x + 1.0 == bar.x + bar.w * 0.75)));
+        let segment = pending.hits.iter().find(|h| h.id.control == Control::PluginStep(1, 2)).unwrap().rect;
+        assert!(pending.list.items.contains(&Draw::Fill { rect: Rect { h: 1.0, ..segment }, color: pending_color }));
+        assert!(before.list.items.iter().filter(|d| matches!(d, Draw::Fill { .. })).all(|d| pending.list.items.contains(d)));
+        assert!(pending.hits.iter().any(|h| h.id.control == Control::PluginParam(0)
+            && matches!(h.kind, HitKind::Drag { value, .. } if value == targets[0])));
+        assert!(pending.hits.iter().any(|h| h.id.control == Control::PluginStep(2, 2)));
+        assert!(pending.hits.iter().any(|h| h.id.control == Control::PluginStep(2, 4)));
+
+        let after = if withhold_echoes {
+            wait(&mut store, &|_| server.raw_write_commands().len() == 3);
+            for path in &paths { server.push(path, 0.25); }
+            wait(&mut store, &|s| paths.iter().all(|p| s.value(p).and_then(|v| v.as_f64()) == Some(0.25)));
+            let competing = render(&panel, &adapter, &store);
+            check_readouts(&competing, ["0.250", "B", "C"]);
+            assert_eq!(competing.list.text_in(confirmed).as_deref(), Some("C"));
+            assert_eq!(competing.list.text_in(selector).as_deref(), Some("Pending · D"));
+            assert!(competing.list.items.iter().filter(|d| has_marker(d))
+                .eq(pending.list.items.iter().filter(|d| has_marker(d))));
+            server.push(&slot.load_id(), REPLACEMENT);
+            wait(&mut store, &|s| s.native_plugin_load(&slot) == Some(REPLACEMENT));
+            assert!(!adapter.matches_load(&store));
+            for action in &actions {
+                assert!(!panel.apply(action, &mut adapter.view_mut(&mut store)));
+            }
+            assert!(!render(&panel, &adapter, &store).list.items.iter().any(has_marker));
+            let replacement = EngineSlot::peek(&store, slot.clone());
+            let ui = render(&panel, &replacement, &store);
+            check_readouts(&ui, ["0.250", "B", "C"]);
+            ui
+        } else {
+            wait(&mut store, &|s| (0..3).all(|k| s.pending_plugin_value(&slot, LOAD, k).is_none()));
+            let ui = render(&panel, &adapter, &store);
+            if refuse {
+                assert_eq!(store.refusals().count(), 3);
+                assert_eq!(ui.list.items, before.list.items);
+                assert_eq!(ui.hits, before.hits);
+            } else {
+                check_readouts(&ui, ["0.750", "C", "D"]);
+            }
+            ui
+        };
+        assert!(!after.list.items.iter().any(has_marker));
+        let writes = server.raw_write_commands();
+        assert_eq!(writes.len(), 3);
+        assert!(writes.iter().all(|cmd| cmd.contains(&format!("?if_plugin={LOAD}&"))));
+    }
+}
+
+#[test]
 fn monitored_parameters_keep_readouts_without_edit_targets() {
     let assets = assets();
     let mut panel = panel();

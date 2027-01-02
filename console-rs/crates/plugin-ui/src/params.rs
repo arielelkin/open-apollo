@@ -30,8 +30,9 @@ pub trait ParamSource {
     /// falls back to its own local value and the spec's default).
     fn normalized(&self, k: u16) -> Option<f64>;
 
-    /// Most recent normalized target still awaiting confirmation. Use for relative edits
-    /// and duplicate suppression only. Drawing and readouts use `normalized`.
+    /// Most recent normalized target still awaiting confirmation. Use for relative edits,
+    /// duplicate suppression and separate pending markers. Confirmed controls and readouts use
+    /// `normalized` and `display`.
     fn pending(&self, _k: u16) -> Option<f64> {
         None
     }

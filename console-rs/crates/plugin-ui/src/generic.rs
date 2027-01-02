@@ -21,6 +21,7 @@ const BG: Rgba = Rgba::rgb8(33, 36, 38);
 const TEXT: Rgba = Rgba::rgb8(230, 232, 234);
 const DIM: Rgba = Rgba::rgb8(140, 146, 150);
 const ACCENT: Rgba = Rgba::rgb8(255, 197, 74);
+const PENDING: Rgba = Rgba::rgb8(145, 211, 255);
 
 pub struct GenericPanel {
     target: Arc<str>,
@@ -97,14 +98,18 @@ impl GenericPanel {
             if !writable {
                 ui.text("Read only", small.clone(), c, Align::Center);
             } else if steps.len() > 1 {
-                let target = step_index(params.pending(k).unwrap_or(v), steps.len());
-                self.step_selector(ui, k, &steps, step_index(v, steps.len()), target, c);
+                let pending = params.pending(k).map(|p| step_index(p, steps.len()));
+                self.step_selector(ui, k, &steps, step_index(v, steps.len()), pending, c);
             } else {
                 let track = Rect::new(c.x, c.y + (c.h - 6.0) / 2.0, c.w, 6.0);
                 ui.fill(track, Rgba::WHITE.with_alpha(0.12));
                 ui.fill(Rect::new(track.x, track.y, (c.w * clamp01(v) as f32).max(6.0), 6.0), ACCENT.with_alpha(0.85));
-                let target = params.pending(k).unwrap_or(v);
-                ui.hit(c, self.id(Control::PluginParam(k)), HitKind::Drag { value: target, span: DRAG_SPAN, reset: None });
+                let pending = params.pending(k);
+                if let Some(target) = pending {
+                    let x = (track.x + track.w * clamp01(target) as f32 - 1.0).clamp(track.x, track.max_x() - 2.0);
+                    ui.fill(Rect::new(x, track.y - 3.0, 2.0, track.h + 6.0), PENDING);
+                }
+                ui.hit(c, self.id(Control::PluginParam(k)), HitKind::Drag { value: pending.unwrap_or(v), span: DRAG_SPAN, reset: None });
             }
             let text = params.display(k).unwrap_or_else(|| match value {
                 None if !writable => "—".into(),
@@ -117,7 +122,7 @@ impl GenericPanel {
         ui.clip(None);
     }
 
-    fn step_selector(&self, ui: &mut Ui, k: u16, labels: &[String], selected: usize, target: usize, c: Rect) {
+    fn step_selector(&self, ui: &mut Ui, k: u16, labels: &[String], selected: usize, pending: Option<usize>, c: Rect) {
         let n = labels.len();
         if n <= MAX_SEGMENTS {
             let w = (c.w - 2.0 * (n - 1) as f32) / n as f32;
@@ -127,6 +132,12 @@ impl GenericPanel {
                 ui.fill(r, if on { ACCENT.with_alpha(0.85) } else { Rgba::WHITE.with_alpha(0.1) });
                 let style = Ui::plain_style("Helvetica", 10.0, on, if on { Rgba::BLACK } else { TEXT });
                 ui.text(label, style, r, Align::Center);
+                if pending == Some(i) {
+                    ui.fill(Rect { h: 1.0, ..r }, PENDING);
+                    ui.fill(Rect { y: r.max_y() - 1.0, h: 1.0, ..r }, PENDING);
+                    ui.fill(Rect { w: 1.0, ..r }, PENDING);
+                    ui.fill(Rect { x: r.max_x() - 1.0, w: 1.0, ..r }, PENDING);
+                }
                 ui.hit(r, self.id(Control::PluginStep(k, i as u16)), HitKind::Tap);
             }
         } else {
@@ -137,7 +148,13 @@ impl GenericPanel {
             let mid = Rect::new(left.max_x(), c.y, (right.x - left.max_x()).max(0.0), c.h);
             ui.text("‹", arrow.clone(), left, Align::Center);
             ui.text("›", arrow, right, Align::Center);
-            ui.text(&labels[selected.min(n - 1)], Ui::plain_style("Helvetica", 11.0, false, TEXT), mid, Align::Center);
+            let confirmed = if pending.is_some() { Rect { h: 12.0, ..mid } } else { mid };
+            ui.text(&labels[selected], Ui::plain_style("Helvetica", 11.0, false, TEXT), confirmed, Align::Center);
+            if let Some(step) = pending {
+                let requested = mid.inset(0.0, confirmed.h, 0.0, 0.0);
+                ui.text(&format!("Pending · {}", labels[step]), Ui::plain_style("Helvetica", 9.0, false, PENDING), requested, Align::Center);
+            }
+            let target = pending.unwrap_or(selected);
             if target > 0 {
                 ui.hit(left, self.id(Control::PluginStep(k, (target - 1) as u16)), HitKind::Tap);
             }
