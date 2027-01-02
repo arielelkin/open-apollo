@@ -131,8 +131,9 @@ options disabled.
 It defaults off and module initialization rejects it without the output
 profile. The owner must lock the single CARD element `Twin MkII Preamps`.
 It retains the five output operations, four INTEGER64 fields, original
-deadline and first uninterrupted duplex requirement. Each operation sets
-an absolute value on one physical input. The encoder can point elsewhere
+deadline and first uninterrupted duplex requirement. Stereo LINK addresses
+the pair. The other input operations each set an absolute value on one
+physical input. The encoder can point elsewhere
 and HP1 can be at any valid level. Gain, LowCut and Phase work on the
 current MIC or LINE source at any valid MON setting. Source and PAD have
 additional restrictions below. All cold provisioning checks still apply.
@@ -145,21 +146,53 @@ additional restrictions below. All cold provisioning checks still apply.
 | Source | 16 | 17 | 0 MIC, 1 LINE |
 | MIC PAD | 18 | 19 | 0 off, 1 on |
 
-Only this profile adds two rows after `outputs since N manual M` in
+Only this profile adds three rows after `outputs since N manual M` in
 `mixer_state`. For example, `gains mask 3 raw 28 29` reports both inputs
 eligible with GainC codes for 37 and 38 dB from the same locked page.
 Bit 0 covers input 1 and bit 1 covers input 2 for Gain, LowCut and Phase.
-N equal to zero always withdraws both masks. Codes 1–56 map to 10–65 dB.
+N equal to zero withdraws both masks and LINK permission. Codes 1–56 map to 10–65 dB.
 Code 0 reads as zero and is an eligible starting point only on LINE.
 Codes 57–63 display as 65 dB and never qualify. Always use the mask and
 raw evidence together.
 
-Link, phantom power or a front Hi-Z connection still excludes the session
-from edits. Either relay transition withholds both preamps. Custom or Unison
-ownership withholds the affected input. Source or eligibility changes
-invalidate the previous generation even if the state changes back.
-The driver never restores preamp settings. LINK, 48V and retired IDs
-10 and 11 remain unavailable.
+Phantom power or a front Hi-Z connection excludes the session from edits.
+Either relay transition withholds both preamps. Custom or Unison ownership
+withholds the affected input. Source or eligibility changes invalidate
+the previous generation even if the state changes back. The driver never
+restores preamp settings. 48V and retired IDs 10 and 11 remain unavailable.
+
+### Stereo LINK
+
+**Verify unlink before stopping either stream.** The first STOP permanently
+retires writes for this probe. If the pair stays linked after STOP or a
+fault, unlink physically before another PCM open or prepare. Cold setup,
+peer join and reprepare always require independent inputs. There is no
+automatic unlink on owner exit, close, STOP or removal. Normal strip
+teardown remains available with a linked pair.
+
+Use operation 20 with absolute target 1 to link or 0 to unlink. Require
+a positive output grant and `link eligible 1` immediately after the
+`relays mask` row. A missing row or zero withholds permission, including
+while busy. Read both physical LINK flags from the `switches` rows.
+Use a fresh grant and explicit gesture after reacquiring the lease.
+
+Both rear inputs must be LINE with equal raw GainC codes in 1–56, equal
+stored PAD, LowCut and Phase and equal LINK bits. Require both stored 48V
+flags clear, the front jack empty, neither relay in transition, no custom,
+Unison or plug-in ownership, native internal 48 kHz and both direct sends
+confirmed off. MON and HP1 can be at any valid setting. A valid linked
+pair retains the five output controls and unlink. Both independent masks
+are zero. LINK leaves routing and both capture lanes intact.
+
+The driver writes setting 0 once with mask `0x104`, then its zero pass.
+After both acknowledgements, two advancing samples armed after the idle
+fence must show both target bits. A selector change or valid gain movement
+advances the manual marker. Both gains must remain matched until unlink
+clears both bits. They may diverge on that first clear sample, which
+withdraws the next LINK permission. A split pair, reversal, lost ownership
+or LINK edge during a different published operation retires writes.
+Never retry an uncertain edit. This build has only simulated host coverage
+for LINK.
 
 ### Gain, LowCut and Phase
 

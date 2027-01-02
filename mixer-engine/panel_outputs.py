@@ -34,6 +34,12 @@ GAINS = {
 SOURCES = ("source1", "source2")
 PADS = ("pad1", "pad2")
 RELAY_MOTION = {"hp1_level_raw", "front_panel_focus", "front_panel_input"}
+# Linking changes no monitor routing. Physical output movement cancels a
+# continuation, but two matching link samples still prove the paired edit.
+LINK_MOTION = RELAY_MOTION | {
+    "monitor_level_raw", "monitor_level_tapered", "monitor_mute", "monitor_dim", "monitor_mono",
+    "preamp_0_gain", "preamp_1_gain", "preamp_0_gain_raw", "preamp_1_gain_raw",
+}
 ACTIONS = {
     **OUTPUTS, **GAINS,
     "lowcut1": (12, "preamp_0_lowcut", 1),
@@ -44,6 +50,7 @@ ACTIONS = {
     "source2": (17, "preamp_1_micline", 1),
     "pad1": (18, "preamp_0_pad", 1),
     "pad2": (19, "preamp_1_pad", 1),
+    "link1": (20, "preamp_0_link", 1),
 }
 
 
@@ -77,8 +84,7 @@ class PanelOutputs(LocalMonitor):
     def __init__(self, observer, path, write, *, preamps=False):
         super().__init__(observer, path, write)
         self.preamps = preamps
-        self.gain_mask = None
-        self.relay_mask = 0
+        self.masks = None
         mon = observer.profile.mon
         self.actions = {
             mon + "/CRMonitorLevel/value": "level",
@@ -88,6 +94,7 @@ class PanelOutputs(LocalMonitor):
             mon + "/MixToMono/value": "mono",
         }
         if preamps:
+            self.actions[observer.profile.inputs[0] + "/Stereo/value"] = "link1"
             for base, fields, source, pad in zip(
                     observer.profile.inputs, PREAMPS, SOURCES, PADS, strict=True):
                 for name, key in fields.items():
@@ -116,12 +123,14 @@ class PanelOutputs(LocalMonitor):
                 self._withdraw_dispatch()
 
     def _withdraw_dispatch(self):
-        # A busy driver normally suppresses both masks. Once an eligible
+        # A busy driver normally suppresses permissions. Once an eligible
         # target has returned, another withdrawal breaks continuation even
         # if the page was armed too early to count as a fresh confirmation.
         self.dispatch_withdrawn = True
-        self.changed |= self.target_relay_mask is not None
+        self.changed |= self.target_masks is not None
         self.lost |= not self.started or bool(self.confirmations)
+        if self.link:
+            self.lost |= self.observer.source.link_eligible is None
 
     def _grant(self, values, nonce):
         if self.first_grant_ns is None:
@@ -130,38 +139,54 @@ class PanelOutputs(LocalMonitor):
         self.generation = self.observer.source.generation
         keys = list(OUTPUTS)
         if self.preamps:
-            self.gain_mask = self.observer.source.gain_mask
-            self.relay_mask = self.observer.source.relay_mask
+            self.masks = self._masks()
+            gains, relays, link = self.masks
             for i, fields in enumerate(PREAMPS):
-                if self.gain_mask & (1 << i):
+                if gains & (1 << i):
                     keys.extend(fields.values())
-                if self.relay_mask & (1 << i):
+                if relays & (1 << i):
                     keys.append(SOURCES[i])
-                if self.relay_mask & (4 << i):
+                if relays & (4 << i):
                     keys.append(PADS[i])
+                if i == 0 and link:
+                    keys.append("link1")
         self.offered_keys = keys
         self._offer(" ".join([nonce, "mixer" if self.preamps else "outputs", *keys]))
 
-    def _same_masks(self):
+    def _masks(self):
+        if not self.preamps:
+            return None
         source = self.observer.source
-        return not self.preamps or (self.gain_mask == source.gain_mask
-                                    and self.relay_mask == source.relay_mask)
+        return source.gain_mask, source.relay_mask, source.link_eligible
 
     def _observe_masks(self, source, at_target):
-        # A busy driver suppresses both masks throughout a relay pulse.
+        # Busy pages suppress permissions. Pin the first eligible target.
         if not self.preamps or not source.outputs_since:
             return
-        expected = self.relay_mask
-        if at_target:
-            if self.target_relay_mask is None:
-                # Only parking MON, crossing a gain limit or changing a
-                # source can change which relays are physically eligible.
-                allowed = (TwinMkII.possible_relays(self.baseline)
-                           ^ TwinMkII.possible_relays(self.target))
-                self.changed |= bool((expected ^ source.relay_mask) & ~allowed)
-                self.target_relay_mask = source.relay_mask
-            expected = self.target_relay_mask
-        self.changed |= self.gain_mask != source.gain_mask or expected != source.relay_mask
+        current = self._masks()
+        if at_target and self.target_masks is None:
+            gains, relays, link = self.masks
+            if self.link:
+                gains = 0 if self.target["preamp_0_link"] else 3
+            self.changed |= gains != source.gain_mask
+            allowed = TwinMkII.possible_relays(self.baseline) ^ TwinMkII.possible_relays(self.target)
+            self.changed |= bool((relays ^ source.relay_mask) & ~allowed)
+            if (link is None or source.link_eligible is None
+                    or TwinMkII.possible_link(self.baseline) == TwinMkII.possible_link(self.target)):
+                self.changed |= link != source.link_eligible
+            self.target_masks = current
+        self.changed |= current != (self.target_masks if at_target else self.masks)
+
+    def _admitted(self, source, values):
+        if self.preamps and source.gain_mask is None:
+            return False
+        if self.observer.profile.can_control_outputs(values):
+            return True
+        # A linked pair requires the new preamp profile. A busy ioctl
+        # suppresses permissions, but both physical bits remain measured.
+        return (self.preamps and source.link_eligible is not None
+                and (source.link_eligible or (self.busy and not source.outputs_since))
+                and TwinMkII.possible_link(values))
 
     def sample(self, values):
         if self.invalid:
@@ -171,10 +196,13 @@ class PanelOutputs(LocalMonitor):
         gap = now - self.sample_ns >= OUTPUT_MAX_AGE_NS
         self.sample_ns = source.sample_ns
         valid = (self._live(now) and source.generation < 1 << 63
-                 and (not self.preamps or source.gain_mask is not None)
-                 and self.observer.profile.can_control_outputs(values))
+                 and self._admitted(source, values))
         if self.busy:
             self.lost |= gap or not valid
+            if self.link:
+                self.lost |= source.link_eligible is None
+            else:
+                self.lost |= values["preamp_0_link"] != self.baseline["preamp_0_link"]
             if not source.outputs_since:
                 self._withdraw_dispatch()
             if self.lost:
@@ -186,7 +214,7 @@ class PanelOutputs(LocalMonitor):
         elif not valid or not source.outputs_since:
             self.withdraw()
         elif (gap or not self.offer or source.outputs_since > self.generation
-              or not self._same_masks()
+              or self.masks != self._masks()
               or self.baseline != values):
             self._grant(values, secrets.token_hex(16))
 
@@ -197,7 +225,7 @@ class PanelOutputs(LocalMonitor):
         # Remember a withdrawal through its final check even if the same
         # values return. During the ioctl the driver normally suppresses
         # its offer, so this latch alone cannot invalidate confirmation.
-        self.dispatch_withdrawn |= (values != self.baseline or not self._same_masks() or
+        self.dispatch_withdrawn |= (values != self.baseline or self.masks != self._masks() or
                                     not 0 < source.outputs_since <= self.generation)
         if not self.started:
             return
@@ -207,10 +235,18 @@ class PanelOutputs(LocalMonitor):
         self.changed |= physical
         at_target = all(values[k] == self.target[k] for k in self.fields)
         self._observe_masks(source, at_target)
-        if self.relay:
+        if self.relay or self.link:
             expected = self.target if at_target else self.baseline
             self.lost |= self.seen and not at_target
-            self.lost |= any(values[k] != expected[k] for k in expected if k not in RELAY_MOTION)
+            motion = RELAY_MOTION
+            if self.link:
+                # Valid linked gains move together. The first unlinked
+                # page may already show a turn on just one input.
+                motion = LINK_MOTION
+                self.lost |= any(not 1 <= values[f"preamp_{i}_gain_raw"] <= 56 for i in (0, 1))
+                if not at_target:
+                    self.lost |= not TwinMkII.possible_link(values)
+            self.lost |= any(values[k] != expected[k] for k in expected if k not in motion)
             self.changed |= values != expected
             self.seen |= at_target
         elif at_target:
@@ -226,16 +262,16 @@ class PanelOutputs(LocalMonitor):
         self.confirmations += 1
         self.measured = values.copy()
         # A physical turn can precede our first poll after a successful
-        # ioctl. Only the driver can prove it. A relay still needs the
-        # exact target on both fresh samples.
-        confirmed = at_target if self.relay else self.seen or physical
+        # ioctl. Only the driver can prove it. Relays and LINK still
+        # need the exact target on both fresh samples.
+        confirmed = at_target if self.relay or self.link else self.seen or physical
         self.lost |= not confirmed or source.outputs_since <= self.generation
         if not self.pending.done() and (self.lost or self.confirmations >= 2):
             self.pending.set_result(None)
 
     def output_ready(self):
         return (self._live(_now()) and not (self.busy and (self.lost or self.dispatch_withdrawn))
-                and self._same_masks()
+                and self.masks == self._masks()
                 and 0 < self.observer.source.outputs_since <= self.generation)
 
     def _dispatch(self, operation, target, deadline):
@@ -280,9 +316,12 @@ class PanelOutputs(LocalMonitor):
             self.target["monitor_level_tapered"] = monitor_hw_to_tapered(target)
         elif key in GAINS:
             self.target[field + "_raw"] = target - 9
+        elif key == "link1":
+            self.target["preamp_1_link"] = bool(target)
         self.fields = [k for k in self.target if self.target[k] != self.baseline[k]]
         self.relay = key in SOURCES or key in PADS
-        self.target_relay_mask = None
+        self.link = key == "link1"
+        self.target_masks = None
         self.dispatched = {k: v for k, v in self.dispatched.items() if v > now}
         self.attempt = attempt
         self.dispatched[attempt] = deadline

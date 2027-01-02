@@ -1560,7 +1560,7 @@ struct ua_mkii_output {
 	struct ua_mkii_setting batch[3]; /* observable field first */
 	u64 pending;    /* exact settings expected on the zero pass */
 	unsigned int count, channel;
-	bool preamp;    /* bind this edit to a physical input */
+	enum { UA_MKII_OUTPUT_EDIT, UA_MKII_INPUT_EDIT, UA_MKII_PAIR_EDIT } scope;
 	bool line;      /* source of that input at admission */
 	bool busy, published, failed;
 };
@@ -1933,9 +1933,10 @@ static inline void ua_disable_vector(struct ua_device *ua, unsigned int vector)
 int ua_audio_preinit_dma(struct ua_device *ua);
 int ua_audio_reprogram_dma(struct ua_device *ua);
 int ua_audio_init(struct ua_device *ua);
-bool ua_mkii_mute_pcm_ready(struct ua_device *ua);
+bool ua_mkii_cached_ready(struct ua_device *ua);
+bool ua_mkii_transport_ready(struct ua_device *ua);
 void ua_mkii_mute_observe(struct ua_device *ua);
-enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since, u32 *relays);
+enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since, u32 *relays, bool *link);
 bool ua_mkii_mute_sequence(struct ua_device *ua, u32 wr, u32 rd);
 int ua_mkii_mute_init(struct ua_device *ua);
 bool ua_mkii_audio_options_ok(void);

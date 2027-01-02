@@ -14,12 +14,25 @@ class TwinMkII:
         return not state["monitor_mute"] and cls.can_control_outputs(state)
 
     @staticmethod
-    def can_control_outputs(state):
+    def _outputs_safe(state):
         return (state["direct_monitor"] == "off"
                 and not state["altmon_selection"] and not state["talkback_active"]
                 and not state["preamp_0_hiz"]
-                and not any(state[f"preamp_{i}_{key}"]
-                            for i in (0, 1) for key in ("link", "48v")))
+                and not state["preamp_0_48v"] and not state["preamp_1_48v"])
+
+    @classmethod
+    def can_control_outputs(cls, state):
+        return (cls._outputs_safe(state)
+                and not state["preamp_0_link"] and not state["preamp_1_link"])
+
+    @classmethod
+    def possible_link(cls, state):
+        """Physical upper bound for the preamp profile, even during a busy ioctl."""
+        return (cls._outputs_safe(state)
+                and state["preamp_0_micline"] and state["preamp_1_micline"]
+                and 1 <= state["preamp_0_gain_raw"] <= 56
+                and all(state[f"preamp_0_{key}"] == state[f"preamp_1_{key}"]
+                        for key in ("gain_raw", "pad", "lowcut", "phase", "link")))
 
     @classmethod
     def possible_relays(cls, state):

@@ -529,7 +529,8 @@ struct ua_device { struct ua_audio audio; u32 mixer_rb_data[40];
 """ + macros + '\n'.join(csrc.extract(audio, sig) for sig in (
         'bool ua_mkii_clock_sample(', 'static void ua_clock_lock_update(',
         'static bool ua_mkii_ax_matches(', 'static bool ua_mkii_map_matches(',
-        'bool ua_mkii_admission_ready(', 'static bool ua_mkii_pcm_ready(')) + r"""
+        'bool ua_mkii_cached_ready(', 'bool ua_mkii_admission_ready(',
+        'bool ua_mkii_transport_ready(', 'static bool ua_mkii_pcm_ready(')) + r"""
 int main(void)
 {
     struct ua_device u = {
@@ -575,6 +576,14 @@ int main(void)
     assert(ua_mkii_pcm_ready(&join));
     join.mkii_panel_sample_ns = 999 * NSEC_PER_MSEC;
     assert(ua_mkii_pcm_ready(&join) && join.audio.transport_running && !join.mkii_pcm_failed);
+    /* A matched, linked LINE pair cannot be provisioned or join a live peer. */
+    struct ua_device paired = join;
+    paired.mixer_rb_data[0] = 65 | 0x104;
+    paired.mixer_rb_data[3] = 28 | (28 << 6);
+    assert(ua_mkii_cached_ready(&paired));
+    assert(!ua_mkii_admission_ready(&paired, true) && !ua_mkii_pcm_ready(&paired));
+    paired.audio.transport_running = false;
+    assert(!ua_mkii_pcm_ready(&paired));
     const unsigned int panel_words[] = {2, 6, 38, 39};
     for (unsigned int i = 0; i < ARRAY_SIZE(panel_words); ++i) {
         struct ua_device bad = u;
@@ -851,6 +860,7 @@ def test_mkii_clock_loss_blocks_prepared_start_after_recovery():
         'bool ua_mkii_clock_sample(', 'bool ua_audio_plugin_rate_ready(',
         'static void ua_mkii_stop_playback(', 'static int ua_pcm_trigger(')]
     funcs.append(csrc.extract(csrc.source('ua_core.c'), 'const char *ua_mkii_link_failure('))
+    funcs.append(csrc.extract(audio, 'bool ua_mkii_transport_ready('))
     funcs.append(csrc.extract(audio, 'static bool ua_mkii_pcm_ready('))
     csrc.build_and_run(r'''
 #define PCM_FIXTURE 1

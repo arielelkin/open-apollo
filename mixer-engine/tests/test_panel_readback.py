@@ -257,6 +257,38 @@ GAIN_ROW = "gains mask 3 raw 29 30\n"
 PARKED = (TEXT.replace("phantom 1", "phantom 0").replace("link 1", "link 0")
           .replace("mute 0", "mute 1").replace("mono 1", "mono 0") + GAIN_ROW)
 RELAY_ROW = "relays mask 7\n"
+LINK_ROW = "link eligible 1\n"
+MATCHED = (PARKED.replace("line 0", "line 1").replace("gain 39", "gain 38")
+           .replace("29 30", "29 29").replace("pad 1 lowcut 0 phase 0", "pad 0 lowcut 1 phase 1")
+           + "relays mask 3\n" + LINK_ROW)
+LINKED = MATCHED.replace("link 0", "link 1").replace("mask 3", "mask 0")
+
+
+@pytest.mark.parametrize("old,new", [
+    (LINK_ROW, LINK_ROW * 2), ("eligible 1", "eligible 01"),
+    ("input 2 line 1", "input 2 line 0"), ("pad 0", "pad 1"),
+    ("phase 1", "phase 0"), ("lowcut 1", "lowcut 0"), ("link 0", "link 1"),
+    ("gains mask 3", "gains mask 0"), ("hiz1 0", "hiz1 1"), ("phantom 0", "phantom 1"),
+])
+def test_invalid_link_evidence(old, new):
+    with pytest.raises(ValueError):
+        panel.decode((MATCHED + OUTPUT_ROW).replace(old, new, 1))
+
+
+def test_link_needs_both_valid_raw_gains_without_relay_limits():
+    page = LINKED.replace("mute 1", "mute 0") + OUTPUT_ROW
+    for raw, db in [(0, 0), (1, 10), (56, 65), (57, 65)]:
+        sample = page.replace("gain 38", f"gain {db}").replace("29 29", f"{raw} {raw}")
+        if 1 <= raw <= 56:
+            _, values, _ = panel.decode(sample)
+            assert not panel.TwinMkII.can_mute(values) and not panel.TwinMkII.possible_relays(values)
+        else:
+            with pytest.raises(ValueError, match="link eligibility"):
+                panel.decode(sample)
+    with pytest.raises(ValueError, match="link eligibility"):
+        panel.decode(page.replace("gain 38", "gain 39", 1).replace("29 29", "30 29"))
+    with pytest.raises(ValueError, match="link eligibility"):
+        panel.decode(page.replace("gains mask 0", "gains mask 3"))
 
 
 @pytest.mark.parametrize("old,new", [

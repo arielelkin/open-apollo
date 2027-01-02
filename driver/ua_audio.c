@@ -4851,10 +4851,10 @@ static bool ua_mkii_map_matches(const struct ua_chan_map *map, bool playback)
 	return true;
 }
 
-/* Cached checks under ua->lock. Require parked outputs for cold provisioning
- * only. PCM open and prepare may join a peer already playing through MON.
+/* Shared geometry, clock and physical exclusions. Each caller must also
+ * check LINK for its scope before admitting the page.
  */
-bool ua_mkii_admission_ready(struct ua_device *ua, bool parked)
+bool ua_mkii_cached_ready(struct ua_device *ua)
 {
 	struct ua_audio *a = &ua->audio;
 	const u32 *rb = ua->mixer_rb_data;
@@ -4877,8 +4877,20 @@ bool ua_mkii_admission_ready(struct ua_device *ua, bool parked)
 	if (rb[0] == U32_MAX || rb[3] == U32_MAX || UA_RB_HIZ_DETECT(rb[0], 0))
 		return false;
 	for (i = 0; i < 2; i++)
-		if (UA_RB_PREAMP_LINK(rb[0], i) || UA_RB_PREAMP_48V(rb[0], i))
+		if (UA_RB_PREAMP_48V(rb[0], i))
 			return false;
+	return true;
+}
+
+/* Provisioning, open and prepare always require independent inputs, even
+ * when joining a running peer. Only cold provisioning requires parking.
+ */
+bool ua_mkii_admission_ready(struct ua_device *ua, bool parked)
+{
+	const u32 *rb = ua->mixer_rb_data;
+
+	if (!ua_mkii_cached_ready(ua) || UA_RB_PREAMP_LINK(rb[0], 0) || UA_RB_PREAMP_LINK(rb[0], 1))
+		return false;
 	/* The service cannot refresh the panel while prepare holds ua->lock. */
 	if (!parked)
 		return true;
@@ -4892,14 +4904,13 @@ bool ua_mkii_admission_ready(struct ua_device *ua, bool parked)
 		!UA_RB_ALTMON_SEL(rb[6]);
 }
 
-static bool ua_mkii_pcm_ready(struct ua_device *ua)
+bool ua_mkii_transport_ready(struct ua_device *ua)
 {
 	struct ua_audio *a = &ua->audio;
 	const char *reason;
 	u32 ctrl;
 
-	if (!ua_mkii_admission_ready(ua, false) ||
-	    !ua_strips_live(ua) || ua_strips_mkii_monitor(ua) != 0)
+	if (!ua_strips_live(ua) || ua_strips_mkii_monitor(ua) != 0)
 		return false;
 	reason = ua_mkii_link_failure(ua);
 	if (reason) {
@@ -4926,11 +4937,9 @@ static bool ua_mkii_pcm_ready(struct ua_device *ua)
 	return true;
 }
 
-bool ua_mkii_mute_pcm_ready(struct ua_device *ua)
+static bool ua_mkii_pcm_ready(struct ua_device *ua)
 {
-	return ua->mkii_prepared && ua->audio.transport_running &&
-		ua->mkii_pcm_open == (BIT(SNDRV_PCM_STREAM_CAPTURE) | BIT(SNDRV_PCM_STREAM_PLAYBACK)) &&
-		ua_mkii_pcm_ready(ua);
+	return ua_mkii_admission_ready(ua, false) && ua_mkii_transport_ready(ua);
 }
 
 static int ua_pcm_open(struct snd_pcm_substream *sub)
@@ -9278,14 +9287,14 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	u64 generation, sample_ns, since, manual;
 	enum ua_mkii_offer offer;
 	u32 gain_mask, relays;
-	bool seen;
+	bool seen, link;
 	int direct;
 
 	mutex_lock(&ua->lock);
 	direct = ua->mkii_duplex ? ua_strips_mkii_monitor(ua) : -ENODATA;
 	generation = ua->mixer_rb_generation;
 	sample_ns = ua->mkii_panel_sample_ns;
-	offer = ua_mkii_mute_offer(ua, &since, &relays);
+	offer = ua_mkii_mute_offer(ua, &since, &relays, &link);
 	manual = ua->mkii_output.manual;
 	gain_mask = offer == UA_MKII_PANEL && since ? ua->mkii_output.gain_mask : 0;
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
@@ -9326,6 +9335,7 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 			snd_iprintf(buf, "gains mask %u raw %u %u\n", gain_mask,
 				    UA_RB_PREAMP_GAINC(rb[3], 0), UA_RB_PREAMP_GAINC(rb[3], 1));
 			snd_iprintf(buf, "relays mask %u\n", relays);
+			snd_iprintf(buf, "link eligible %u\n", link);
 		}
 		snd_iprintf(buf, "direct monitor %s\n", direct == 0 ? "off" : "unknown");
 		snd_iprintf(buf, "monitor raw %u mute %u dim %u mono %u\n",

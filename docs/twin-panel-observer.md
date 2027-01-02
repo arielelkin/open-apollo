@@ -177,3 +177,26 @@ observer never changes another setting to satisfy those conditions.
 Without the driver's relay mask, neither relay action is offered. A
 source change needs new measured readback. A missing confirmation can
 mean that the relay already switched. Inspect the panel before proceeding.
+
+### Stereo LINK
+
+The self-contained panel shows LINK on both physical strips. In the
+artwork layout use the strip name's context menu. Both controls address
+the same pair. In the CLI, address input 1, the leader. A confirmed JSON
+reply includes both physical Stereo values.
+
+```sh
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --set-preamp 1 link on --json
+python3 tools/oa-daemon-client.py --engine-socket "$path" panel --set-preamp 1 link off --json
+```
+
+The [driver's LINK permission](../driver/TWIN-MKII.md#stereo-link)
+requires matched LINE inputs, including gain, stored PAD, low cut and
+polarity. The grant can change as you adjust either input. Independent
+preamp edits are unavailable while linked. MON and headphone levels
+remain independent. Physical movement cancels any queued continuation.
+
+Confirm unlink before stopping either stream. If streaming stops while
+linked, unlink on the Twin itself before reopening PCM. Neither closing
+Console nor stopping the daemon changes the hardware link. This opt-in
+path still needs hardware validation.

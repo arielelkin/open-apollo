@@ -37,6 +37,8 @@ typedef int64_t s64;
 #define dev_dbg(...) ((void)0)
 #define mutex_lock(p) assert(!(*(p))++)
 #define mutex_unlock(p) assert((*(p))-- == 1)
+#define spin_lock(p) mutex_lock(p)
+#define spin_unlock(p) mutex_unlock(p)
 #define spin_lock_irqsave(p, f) do { (f) = 0; mutex_lock(p); } while (0)
 #define spin_unlock_irqrestore(p, f) do { assert(!(f)); mutex_unlock(p); } while (0)
 #define down_read_trylock(p) (*(p) >= 0 && ++*(p))
@@ -44,9 +46,9 @@ typedef int64_t s64;
 #define lockdep_assert_held(p) assert(*(p))
 #define ktime_get_boottime_ns() now
 #define signal_pending(p) cancelled
-#define ua_mkii_admission_ready(u, parked) (admission_ok && inputs_ready((u)->mixer_rb_data))
+#define ua_mkii_cached_ready(u) (admission_ok && inputs_ready((u)->mixer_rb_data))
 #define ua_strips_mkii_monitor(u) mock_direct
-#define ua_mkii_pcm_ready(u) (link_ok && ua_mkii_admission_ready(u, false) && !mock_direct)
+#define ua_mkii_transport_ready(u) (link_ok && !mock_direct)
 #define ua_instances_analog_conflict(u, i, m) stage(u, i)
 #define SNDRV_CTL_ELEM_TYPE_INTEGER64 6
 #define SNDRV_CTL_ELEM_IFACE_CARD 0
@@ -69,7 +71,9 @@ struct ua_audio {
 	u32 sample_rate, rate_acked, clock_source, rate_index;
 	unsigned int num_hiz;
 	void *model;
-	int timer_lock, dma_sem;
+	int lock, timer_lock, dma_sem;
+	bool play_sub, rec_sub;
+	u32 stream_rate[2];
 	bool transport_running, mkii_mute_stopped, dsp_service_running, irq_dead;
 	bool mkii_play_ready, mkii_staging, mkii_play_stopped, period_timer_running;
 	bool rb_synced_valid;
@@ -78,10 +82,12 @@ struct ua_audio {
 	u64 stall_samples, stall_max_ns, stall_hist[5];
 	u32 rb_synced[40];
 };
+static struct ua_plugin_host { unsigned int n_instances; } host;
 struct ua_device {
 	struct ua_audio audio;
 	int lock, ioctl_sem;
-	bool shutdown, removed, mkii_duplex, mkii_pcm_failed, mkii_prepared, host;
+	bool shutdown, removed, mkii_duplex, mkii_pcm_failed, mkii_prepared;
+	struct ua_plugin_host *host;
 	bool mixer_ready, mixer_dirty, mixer_rb_seen;
 	struct ua_mkii_output mkii_output;
 	u32 public_type;
@@ -131,7 +137,8 @@ static enum {
 	TRANSIENT_WR, RETREAT, TRANSIENT_ZERO, STOP_ZERO,
 	CANCEL_STAGE, CANCEL_BEFORE_ZERO, CANCEL_AFTER_ZERO,
 	THIRD, INDEPENDENT, OTHER_RETURN, MUTE_RETURN, BAD_ROUTE, BAD_FOCUS, BAD_ADMISSION,
-	DELAYED_RELAY, PULSE_RELAY, STUCK_RELAY
+	DELAYED_RELAY, PULSE_RELAY, STUCK_RELAY,
+	TURN_AT_UNLINK, TURN_AFTER_UNLINK, TURN_LINKED, SELECT_AFTER, ONE_PROOF, GAP
 } fault;
 
 static u32 ua_read(struct ua_device *dev, u32 reg)
@@ -167,7 +174,8 @@ static void ua_write(struct ua_device *dev, u32 reg, u32 value)
 {
 	assert(dev->lock && writes < 14 && !dev->shutdown);
 	if (dev->mkii_duplex && (mkii_mute_on || mkii_outputs))
-		assert(dev->audio.timer_lock && dev->audio.dma_sem && !dev->audio.mkii_mute_stopped);
+		assert(dev->audio.lock && dev->audio.timer_lock && dev->audio.dma_sem &&
+		       !dev->audio.mkii_mute_stopped);
 	registers[writes] = reg;
 	values[writes++] = value;
 	if (reg == UA_REG_MIXER_SEQ_WR)
@@ -214,7 +222,7 @@ static unsigned int observable_word(void)
 {
 	if (request[0] == 8 || request[0] == 9)
 		return 3;
-	return request[0] >= 12 && request[0] <= 19 ? 0 : 2;
+	return request[0] >= 12 && request[0] <= 20 ? 0 : 2;
 }
 
 /* Apply only the observable setting from the actual posted words. */
@@ -231,13 +239,19 @@ static void consume(void)
 }
 
 /* Transient ownership can change even on a wake with no new panel page. */
-enum { CUSTOM = 40, UNISON, SEND, RATE };
+enum { CUSTOM = 40, UNISON, SEND, RATE, FX, DETACH, HW_FREE };
 static void toggle_motion(void)
 {
 	if (motion.word == CUSTOM)
 		u.audio.preamp[motion.bit].custom ^= true;
 	else if (motion.word == UNISON)
 		u.audio.preamp[motion.bit].unison_owned ^= true;
+	else if (motion.word == FX)
+		host.n_instances ^= 1;
+	else if (motion.word == DETACH)
+		u.audio.rec_sub ^= true;
+	else if (motion.word == HW_FREE)
+		u.audio.stream_rate[motion.bit] ^= 48000;
 	else if (motion.word == SEND)
 		mock_direct ^= 1;
 	else if (motion.word == RATE)
@@ -257,6 +271,7 @@ static void check_row(const char *row)
 	assert(!!strstr(buf.text, "outputs since ") == !!(row && mkii_outputs));
 	assert(!!strstr(buf.text, "gains mask ") == !!(row && mkii_preamps));
 	assert(!!strstr(buf.text, "relays mask ") == !!(row && mkii_preamps));
+	assert(!!strstr(buf.text, "link eligible ") == !!(row && mkii_preamps));
 }
 
 static void msleep(int ms)
@@ -269,8 +284,10 @@ static void msleep(int ms)
 			request[0] = 2;
 		assert(send() == -EBUSY);
 		request[0] = op;
-		if (mkii_preamps)
-			check_row("outputs since 0 manual 10\ngains mask 0 raw 28 29\nrelays mask 0\n");
+		if (op == 20)
+			check_row("outputs since 0 manual 10\ngains mask 0 raw 28 28\nrelays mask 0\nlink eligible 0\n");
+		else if (mkii_preamps)
+			check_row("outputs since 0 manual 10\ngains mask 0 raw 28 29\nrelays mask 0\nlink eligible 0\n");
 		else if (mkii_outputs)
 			check_row("outputs since 0 manual 10\n");
 	}
@@ -293,7 +310,7 @@ static void msleep(int ms)
 		ax_ctrl = UA_AX_CTRL_START;
 		ua_audio_poll_transport(&u);
 	}
-	if (fault == NO_PAGES || (fault == STALL && ticks > 1))
+	if (fault == NO_PAGES || (fault == STALL && ticks > 1) || (fault == ONE_PROOF && ticks > 4))
 		goto out;
 	if (ticks == 1) {
 		if (fault == KNOB) {
@@ -345,6 +362,14 @@ static void msleep(int ms)
 			u.mixer_rb_data[3] = 0;
 		}
 	}
+	if ((fault == TURN_AT_UNLINK && ticks == 2) || (fault == TURN_AFTER_UNLINK && ticks == 4))
+		u.mixer_rb_data[3]++;
+	if (fault == TURN_LINKED && ticks == 2)
+		u.mixer_rb_data[3] += 1 | (1 << 6);
+	if (fault == SELECT_AFTER && ticks == 2)
+		u.mixer_rb_data[3] &= ~BIT(28);
+	if (fault == GAP && ticks == 4)
+		u.mixer_rb_generation++;
 	if ((fault == PULSE_RELAY && ticks >= 3 && ticks <= 5) ||
 	    (fault == STUCK_RELAY && ticks >= 2))
 		u.mixer_rb_data[3] |= BIT(12 + u.mkii_output.channel);
@@ -393,13 +418,15 @@ out:
 
 static void setup_panel(int scenario, bool outputs, bool preamps, u32 word, u32 flags, u32 gain)
 {
+	host.n_instances = 0;
 	u = (struct ua_device) {
-		.audio = { .transport_running = true, .transport_gen = 1, .running_subs = 3,
+		.audio = { .play_sub = true, .rec_sub = true, .stream_rate = {48000, 48000},
+			.transport_running = true, .transport_gen = 1, .running_subs = 3,
 			.connected = true, .mkii_clock_confirmed = true, .sample_rate = 48000,
 			.rate_acked = 48000, .clock_source = 0x0c, .rate_index = 2,
 			.dsp_service_running = true, .dsp_service_count = 30,
 			.mkii_play_ready = true, .period_timer_running = true },
-		.public_type = 0x12, .mkii_duplex = true, .mkii_prepared = true, .mkii_pcm_open = 3, .host = true,
+		.public_type = 0x12, .mkii_duplex = true, .mkii_prepared = true, .mkii_pcm_open = 3, .host = &host,
 		.mixer_ready = true, .mixer_rb_seen = true, .mixer_rb_generation = 9,
 		.mixer_seq_wr = 8, .mixer_rb_data = { [0] = flags, [2] = word, [3] = gain }
 	};
@@ -631,9 +658,15 @@ static void test_outputs(void)
 #define LIVE (192 | (192 << 8) | BIT(17) | BIT(31))
 #define PARKED (BIT(16) | (192 << 8))
 #define GAINS (28 | (29 << 6))
+#define LINE_PAIR (BIT(0) | BIT(6) | BIT(27))
+#define MATCHED (28 | (28 << 6))
+#define LINK_BITS 0x104u
 static void preamp_setup(int scenario, unsigned int op)
 {
-	setup_panel(scenario, true, true, op >= 16 ? PARKED : LIVE, BIT(27), GAINS);
+	if (op == 20)
+		setup_panel(scenario, true, true, LIVE, LINE_PAIR, MATCHED);
+	else
+		setup_panel(scenario, true, true, op >= 16 ? PARKED : LIVE, BIT(27), GAINS);
 	request[0] = op;
 	request[1] = op <= 9 ? 65 : 1;
 }
@@ -646,7 +679,8 @@ static void test_preamp_profile(void)
 		{8, INT64_MIN + 65}, {BIT_ULL(32) + 8, 10}, {INT64_MIN + 9, 10},
 		{3, 1}, {4, 1}, {10, 1}, {11, 0}, {16, -1}, {17, 2}, {18, BIT_ULL(32)}, {19, S64_MAX},
 		{BIT_ULL(32) + 16, 1}, {INT64_MIN + 19, 0},
-		{20, 1}, {21, 0}, {22, 1}, {12, -1}, {13, 2}, {14, BIT_ULL(32) + 1},
+		{20, -1}, {20, 2}, {20, BIT_ULL(32)}, {BIT_ULL(32) + 20, 1},
+		{21, 0}, {22, 1}, {12, -1}, {13, 2}, {14, BIT_ULL(32) + 1},
 		{15, INT64_MIN + 1}, {14, 0xbf800000}, {BIT_ULL(32) + 12, 1}, {INT64_MIN + 15, 0}
 	};
 
@@ -669,7 +703,7 @@ static void test_preamp_profile(void)
 	mkii_outputs = false;
 	assert(!ua_mkii_mute_init(&u) && !added && send() == -EPERM);
 	check_row(NULL);
-	for (int op = 8; op <= 19; op++) {
+	for (int op = 8; op <= 20; op++) {
 		for (int outputs = 0; outputs <= 1; outputs++) {
 			setup(NORMAL, outputs, BASE);
 			request[0] = op;
@@ -1112,6 +1146,8 @@ static void test_preamp_batch(unsigned int first)
 	const u64 corrupt[] = { BIT(0), BIT(3), BIT(16), BIT(17), BIT(2), BIT_ULL(37) };
 	int total = first == 8 ? 14 : 6;
 
+	unsigned int other = first == 20 ? first : first + 1;
+
 	preamp_setup(COMPETING, first);
 	assert(send() == 1 && writes == total && ticks == 5);
 	preamp_setup(LATE_ACK, first);
@@ -1121,7 +1157,7 @@ static void test_preamp_batch(unsigned int first)
 
 		if (first != 8 && (denied[i].index == 17 || denied[i].index == 16))
 			continue;
-		preamp_setup(denied[i].scenario, first + 1);
+		preamp_setup(denied[i].scenario, other);
 		deny_index = denied[i].index;
 		for (unsigned int j = 0; j < ARRAY_SIZE(saved); j++)
 			saved[j] = u.mixer_val[j] = 0xa53c7f00 + j;
@@ -1141,7 +1177,7 @@ static void test_preamp_batch(unsigned int first)
 		assert(send() == -EIO && writes == total / 2 && u.mkii_output.failed);
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(after); i++) {
-		preamp_setup(after[i], first + 1);
+		preamp_setup(after[i], other);
 		assert(send() == -EIO && u.mkii_output.failed);
 		int count = writes;
 		assert(count == total / 2 || count == total);
@@ -1157,7 +1193,7 @@ static void test_preamp_batch(unsigned int first)
 	const int phases[] = { 1, 2, 5 };
 	for (unsigned int i = 0; i < ARRAY_SIZE(phases); i++) {
 		for (int kind = CLOCK_LOSS; kind <= SIGNAL; kind++) {
-			preamp_setup(NORMAL, first + 1);
+			preamp_setup(NORMAL, other);
 			interrupt_tick = phases[i];
 			interrupt_kind = kind;
 			if (!i)
@@ -1171,30 +1207,201 @@ static void test_preamp_batch(unsigned int first)
 	}
 }
 
+/* Keep the same cache, lease, readback and sequence across dissimilar puts. */
+static int edit(int op, int target)
+{
+	ticks = writes = 0;
+	request[0] = op;
+	request[1] = target;
+	request[2] = u.mixer_rb_generation;
+	request[3] = now + 700 * NSEC_PER_MSEC;
+	return send();
+}
+
+static void test_link(void)
+{
+	const int inputs[] = {8, 9, 12, 13, 14, 15, 16, 17, 18, 19};
+	const int outputs[][2] = {{1, 120}, {2, 0}, {5, 120}, {6, 1}, {7, 1}};
+
+	setup_panel(NORMAL, true, true, PARKED, LINE_PAIR ^ BIT(6), MATCHED);
+	assert(edit(17, 1) == 1 && writes == 6);
+	check_row("relays mask 3\nlink eligible 1\n");
+	assert(edit(20, 1) == 1 && ticks == 5 && writes == 6);
+	assert(values[0] == ((LINK_BITS << 16) | LINK_BITS | BIT(6)) && !values[1]);
+	assert(registers[0] == ua_mixer_setting_reg(0) && registers[1] == registers[0] + 4);
+	assert(registers[3] == registers[0] && registers[4] == registers[1]);
+	assert(!values[3] && !values[4] && wr == 12 && rd == wr);
+	assert(u.mixer_rb_data[0] == (LINE_PAIR | LINK_BITS) && u.mixer_rb_data[3] == MATCHED);
+	check_row("outputs since 17 manual 10\ngains mask 0 raw 28 28\nrelays mask 0\nlink eligible 1\n");
+	assert(send() == -ESTALE && writes == 6);
+	assert(edit(20, 1) == -EALREADY && !writes);
+	for (unsigned int i = 0; i < ARRAY_SIZE(inputs); i++) {
+		int op = inputs[i];
+
+		assert(edit(op, op < 10 ? 65 : op < 16) == -ESTALE && !writes);
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(outputs); i++) {
+		assert(edit(outputs[i][0], outputs[i][1]) == 1 && writes == 6);
+		assert(u.mixer_rb_data[0] == (LINE_PAIR | LINK_BITS));
+		check_row("gains mask 0 raw 28 28\nrelays mask 0\nlink eligible 1\n");
+	}
+	assert(edit(20, 0) == 1 && writes == 6 && wr == 24 && rd == wr);
+	assert(values[0] == ((LINK_BITS << 16) | BIT(6)) && !values[1]);
+	assert(u.mixer_rb_data[0] == LINE_PAIR && u.mkii_output.manual == 10);
+	check_row("gains mask 3 raw 28 28\nrelays mask 0\nlink eligible 1\n");
+	assert(edit(8, 65) == 1 && writes == 14);
+	check_row("link eligible 0\n");
+	assert(edit(9, 65) == 1 && writes == 14);
+	check_row("link eligible 1\n");
+	assert(edit(20, 1) == 1 && writes == 6 && u.mkii_output.manual == 10);
+
+	/* An idle physical edge invalidates older gestures even if reversed. */
+	mutex_lock(&u.lock);
+	u.mixer_rb_data[0] ^= LINK_BITS;
+	sample();
+	u.mixer_rb_data[0] ^= LINK_BITS;
+	sample();
+	mutex_unlock(&u.lock);
+	request[1] = 0;
+	assert(send() == -ESTALE && writes == 6);
+	assert(u.mkii_output.manual == u.mixer_rb_generation);
+	check_row("link eligible 1\n");
+	ua_mkii_mute_retire(&u);
+	check_row("relays mask 0\nlink eligible 0\n");
+	assert(edit(20, 0) == -ESTALE && !writes && u.mixer_rb_data[0] == (LINE_PAIR | LINK_BITS));
+}
+
+static void test_link_guards(void)
+{
+	for (int outputs = 0; outputs <= 1; outputs++) {
+		setup_panel(NORMAL, outputs, false, BASE, LINE_PAIR | LINK_BITS, MATCHED);
+		check_row(outputs ? "outputs since 0 manual 10\n" : "mute since 0\n");
+		assert(send() == -ESTALE && !writes);
+	}
+	for (int linked = 0; linked <= 1; linked++) {
+		u32 pair = LINE_PAIR | (linked ? LINK_BITS : 0);
+
+		for (u32 code = 0; code <= 63; code++) {
+			/* Matching nonzero stored flags including PAD on LINE. */
+			setup_panel(NORMAL, true, true, LIVE, pair | 0xcb2, code | (code << 6));
+			if (code && code <= 56) {
+				check_row("link eligible 1\n");
+				assert(edit(20, !linked) == 1 && writes == 6);
+				assert(u.mixer_rb_data[0] == ((pair | 0xcb2) ^ LINK_BITS));
+			} else {
+				check_row("link eligible 0\n");
+				assert(edit(20, !linked) == -ESTALE && !writes);
+			}
+		}
+		for (u32 bit = 0; bit < 12; bit++) {
+			setup_panel(NORMAL, true, true, PARKED, pair ^ BIT(bit), MATCHED);
+			check_row("link eligible 0\n");
+			assert(edit(20, !linked) == -ESTALE && !writes);
+			if (linked || (BIT(bit) & LINK_BITS))
+				assert(edit(2, 0) == -ESTALE && !writes);
+		}
+		setup_panel(NORMAL, true, true, LIVE, pair, GAINS);
+		check_row("link eligible 0\n");
+		assert(edit(20, !linked) == -ESTALE && !writes);
+		setup_panel(NORMAL, true, true, LIVE, pair, MATCHED);
+		u.audio.preamp[1].custom = true;
+		check_row("link eligible 0\n");
+		u.audio.preamp[1].custom = false;
+		check_row("link eligible 0\n");
+		assert(edit(20, !linked) == -ESTALE && !writes);
+	}
+}
+
+static void test_link_motion(void)
+{
+	const struct motion changes[] = {
+		{ .word = 0, .bit = BIT(2) }, { .word = 0, .bit = BIT(8) },
+		{ .word = 0, .bit = BIT(24) }, { .word = 0, .bit = BIT(9) },
+		{ .word = 0, .bit = BIT(6) }, { .word = 0, .bit = BIT(7) },
+		{ .word = 3, .bit = BIT(12) }, { .word = 3, .bit = BIT(13) },
+		{ .word = 3, .bit = BIT(5) }, { .word = 3, .bit = 28 << 6 },
+		{ .word = CUSTOM, .bit = 0 }, { .word = UNISON, .bit = 1 },
+		{ .word = CUSTOM, .bit = 1, .no_page = true },
+		{ .word = UNISON, .bit = 0, .no_page = true },
+		{ .word = FX }, { .word = FX, .no_page = true },
+		{ .word = SEND, .no_page = true }, { .word = RATE, .no_page = true },
+		{ .word = DETACH, .no_page = true }, { .word = HW_FREE, .no_page = true },
+	};
+	for (int linked = 0; linked <= 1; linked++) {
+		u32 pair = LINE_PAIR | (linked ? LINK_BITS : 0);
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(changes); i++) {
+			for (int tick = 1; tick <= 5; tick++) {
+				setup_panel(NORMAL, true, true, LIVE, pair, MATCHED);
+				motion = changes[i];
+				motion.tick = tick;
+				if (tick == 1)
+					assert(edit(20, !linked) == -ESTALE && !writes && !u.mkii_output.failed);
+				else
+					assert(edit(20, !linked) == -EIO && u.mkii_output.failed &&
+					       writes == (tick == 2 ? 3 : 6));
+				assert(ticks == tick);
+			}
+		}
+		/* Even a valid physical pair edge during an output is ambiguous. */
+		setup_panel(NORMAL, true, true, LIVE, pair, MATCHED);
+		motion = (struct motion){ .tick = 4, .word = 0, .bit = LINK_BITS };
+		assert(edit(5, 120) == -EIO && writes == 6 && u.mkii_output.failed);
+		setup_panel(NORMAL, true, true, LIVE, pair, MATCHED);
+		motion = (struct motion){ .tick = 1, .word = 0, .bit = LINK_BITS };
+		assert(edit(20, !linked) == -ESTALE && !writes && u.mkii_output.manual == 12);
+	}
+
+	/* A one-sided gain turn fails up to and including linked pages. */
+	for (int tick = 2; tick <= 4; tick++) {
+		preamp_setup(NORMAL, 20);
+		motion = (struct motion){ .tick = tick, .word = 3, .bit = 1 };
+		assert(send() == -EIO && u.mkii_output.failed && ticks == tick);
+	}
+	for (int scenario = TURN_AT_UNLINK; scenario <= TURN_AFTER_UNLINK; scenario++) {
+		setup_panel(scenario, true, true, LIVE, LINE_PAIR | LINK_BITS, MATCHED);
+		assert(edit(20, 0) == 1 && writes == 6 && u.mkii_output.manual > 10);
+		check_row("gains mask 3 raw 29 28\nrelays mask 0\nlink eligible 0\n");
+		assert(edit(20, 1) == -ESTALE && !writes);
+	}
+	preamp_setup(TURN_LINKED, 20);
+	assert(send() == 1 && u.mkii_output.manual == 12);
+	check_row("gains mask 0 raw 29 29\nrelays mask 0\nlink eligible 1\n");
+	setup_panel(SELECT_AFTER, true, true, LIVE, LINE_PAIR, MATCHED | BIT(28));
+	assert(edit(20, 1) == 1 && u.mkii_output.manual == 12 && u.mixer_rb_data[3] == MATCHED);
+	preamp_setup(OTHER_RETURN, 20);
+	assert(send() == 1 && u.mkii_output.manual == 15);
+	preamp_setup(ONE_PROOF, 20);
+	assert(send() == -EIO && u.mkii_output.failed && writes == 6);
+	preamp_setup(GAP, 20);
+	assert(send() == -EIO && u.mkii_output.failed && writes == 6);
+}
+
 int main(void)
 {
 	struct snd_ctl_elem_info info = {0};
 	u64 since;
 	u32 relays;
+	bool link;
 
 	reset(NORMAL);
 	check_row("mute since 10\n");
 	mutex_lock(&u.lock);
-	assert(ua_mkii_mute_offer(&u, &since, &relays) && since == (u64)request[2]);
+	assert(ua_mkii_mute_offer(&u, &since, &relays, &link) && since == (u64)request[2]);
 	u.audio.running_subs = 1;
-	assert(ua_mkii_mute_offer(&u, &since, &relays) && !since);
+	assert(ua_mkii_mute_offer(&u, &since, &relays, &link) && !since);
 	u.audio.running_subs = 3;
 	u.audio.mkii_mute_stopped = true;
-	assert(ua_mkii_mute_offer(&u, &since, &relays) && !since);
+	assert(ua_mkii_mute_offer(&u, &since, &relays, &link) && !since);
 	u.audio.mkii_mute_stopped = false;
 	u.mkii_output.failed = true;
-	assert(ua_mkii_mute_offer(&u, &since, &relays) && !since);
+	assert(ua_mkii_mute_offer(&u, &since, &relays, &link) && !since);
 	u.mkii_output.failed = false;
 	u.mixer_rb_data[2] |= BIT(16);
-	assert(ua_mkii_mute_offer(&u, &since, &relays) && !since);
+	assert(ua_mkii_mute_offer(&u, &since, &relays, &link) && !since);
 	u.mixer_rb_data[2] &= ~BIT(16);
 	mkii_mute_on = false;
-	assert(!ua_mkii_mute_offer(&u, &since, &relays) && !writes);
+	assert(!ua_mkii_mute_offer(&u, &since, &relays, &link) && !writes);
 	mutex_unlock(&u.lock);
 	assert(!ua_mkii_mute_init(&u) && !added && send() == -EPERM);
 	mkii_mute_on = true;
@@ -1294,6 +1501,10 @@ int main(void)
 	test_relays();
 	test_preamp_batch(16);
 	test_preamp_batch(18);
+	test_preamp_batch(20);
+	test_link();
+	test_link_guards();
+	test_link_motion();
 	const unsigned int preamp_ops[] = { 8, 12, 14 };
 	for (unsigned int i = 0; i < ARRAY_SIZE(preamp_ops); i++) {
 		test_preamp_guards(preamp_ops[i]);

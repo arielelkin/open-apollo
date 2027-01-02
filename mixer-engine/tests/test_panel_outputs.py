@@ -20,7 +20,7 @@ from hardware import preamp_db_to_tapered
 from test_console_gain import MemoryWriter, decode
 from ua_mixer_daemon import MixerClient
 from test_panel_observer import observer  # noqa: F401
-from test_panel_readback import PARKED, RELAY_ROW, TEXT, source  # noqa: F401
+from test_panel_readback import LINKED, LINK_ROW, MATCHED, PARKED, RELAY_ROW, TEXT, source  # noqa: F401
 
 
 BASE = TEXT.replace("phantom 1", "phantom 0").replace("link 1", "link 0")
@@ -32,6 +32,8 @@ LANE1 = " gain1 lowcut1 phase1"
 LANE2 = " gain2 lowcut2 phase2"
 GAIN65 = MIXER.replace("gain 38", "gain 65").replace("raw 29", "raw 56")
 SOURCE1 = "/devices/0/inputs/0/IOType/value"
+LINK1 = SOURCE1.replace("IOType", "Stereo")
+LINK2 = LINK1.replace("inputs/0", "inputs/1")
 PAD1 = GAIN1.replace("Gain", "Pad")
 RELAYS = PARKED + RELAY_ROW
 LINES = RELAYS.replace("line 0", "line 1").replace("mask 7", "mask 3")
@@ -1115,4 +1117,186 @@ def test_expected_relay_mask_boundaries_preserve_ordinary_edits(session, action,
                 assert ctl.offer and reply(client)["parameters"]["next_panel"] == ctl.offer[:32]
                 assert ("source1" in ctl.offer) is (page == parked)
             assert ctl.write.call_count == 2
+    asyncio.run(run())
+
+
+def test_link_requires_preamp_owner(session):
+    async def run():
+        async with session(initial=LINKED) as ctl:
+            assert not ctl.offer
+            assert "panel_action" not in ctl.observer.state.get_prop_dict(LINK1)
+            advance(ctl, MATCHED)
+            assert ctl.offer[32:] == " outputs level mute hp dim mono"
+            client = peer(ctl)
+            send(ctl, client, edit(ctl, LINK1, "false", "true"))
+            assert reply(client)["error"] == "openapollo.panel_declined"
+            ctl.write.assert_not_called()
+    asyncio.run(run())
+
+
+def test_link_one_write_both_physical_lanes_and_linked_output(session, monkeypatch):
+    header = " mixer level mute hp dim mono"
+    independent = header + LANE1 + " source1 link1" + LANE2 + " source2"
+    linked = header + " link1"
+
+    async def run():
+        async with session(initial=MATCHED, preamps=True) as ctl:
+            client = peer(ctl)
+            state = ctl.observer.state
+            for path in (LINK1, LINK2):
+                prop = state.get_prop_dict(path)
+                assert prop["type"] == "bool" and prop["readonly"] and prop["panel_readback"]
+                assert prop.get("panel_action") == ("link1" if path == LINK1 else None)
+            assert ctl.offer[32:] == independent
+            for path, before, target in [(LINK2, "false", "true"), (LINK1, "false", "1"),
+                                         (LINK1, "false", '"true"'), (LINK1, "0", "true")]:
+                send(ctl, client, edit(ctl, path, before, target))
+                assert reply(client)["error"] == "openapollo.panel_declined"
+            ctl.write.assert_not_called()
+            previous = MATCHED
+            for path, before, target, op, raw, page, grant in [
+                (LINK1, "false", "true", 20, 1, LINKED, linked),
+                (None, "-74.0", "0.0", 5, 192, LINKED.replace("raw 44", "raw 192"), linked),
+                (LINK1, "true", "false", 20, 0, MATCHED.replace("raw 44", "raw 192"), independent),
+            ]:
+                async def worker(fn, *args):
+                    result = fn(*args)
+                    for sample in (previous, page):
+                        busy = sample.replace("mask 3", "mask 0").replace("eligible 1", "eligible 0")
+                        advance(ctl, busy, since=0)
+                        assert not ctl.confirmations and not ctl.offer
+                    return result
+
+                monkeypatch.setattr(asyncio, "to_thread", worker)
+                gen = ctl.generation
+                deadline = panel_readback.time.now + 2_000_000_000
+                send(ctl, client, edit(ctl, path, before, target))
+                await wait_pending(ctl)
+                ctl.write.assert_called_once_with(op, raw, gen, deadline)
+                advance(ctl, page, since=gen + 3)
+                assert not ctl.pending.done() and not ctl.offer
+                advance(ctl, page, since=gen + 3)
+                await ctl.task
+                assert ctl.offer[32:] == grant and reply(client)["parameters"]["next_panel"] == ctl.offer[:32]
+                assert state.get_value(LINK1) is state.get_value(LINK2) is (grant == linked)
+                ctl.write.reset_mock()
+                previous = page
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("initial,other", [(LINKED, MATCHED), (MATCHED, LINKED)])
+def test_physical_link_edge_during_output_retires_writes(session, initial, other):
+    async def run():
+        async with session(initial=initial, preamps=True) as ctl:
+            client = peer(ctl)
+            send(ctl, client, edit(ctl))
+            await wait_pending(ctl)
+            for page in (other, initial):
+                advance(ctl, page.replace("raw 44", "raw 192"), since=44, manual=44)
+            await ctl.task
+            assert reply(client)["error"] == "openapollo.panel_unknown" and ctl.invalid
+            assert not ctl.offer and ctl.observer.state.get_value(LINK2) is (initial == LINKED)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("same_page", [True, False])
+def test_link_permission_withdrawn_and_restored_before_write(session, monkeypatch, same_page):
+    async def run():
+        async with session(initial=MATCHED, preamps=True) as ctl:
+            client = peer(ctl)
+            path = ctl.observer.source.path
+
+            def bind(*args):
+                if same_page:
+                    old = path.read_text()
+                    for page in (old.replace(LINK_ROW, ""), old):
+                        path.write_text(page)
+                        assert not ctl.observer.refresh_panel() and not ctl.output_ready()
+                else:
+                    advance(ctl, MATCHED.replace("eligible 1", "eligible 0"))
+                advance(ctl, MATCHED)
+                assert not ctl.output_ready()
+                return False
+
+            async def worker(fn, *args):
+                return fn(*args)
+
+            monkeypatch.setattr(asyncio, "to_thread", worker)
+            ctl.write.side_effect = bind
+            send(ctl, client, edit(ctl, LINK1, "false", "true"))
+            await ctl.task
+            assert reply(client)["error"] == "openapollo.panel_declined" and not ctl.invalid
+            advance(ctl, MATCHED.replace(LINK_ROW, ""))
+            assert "gain1" in ctl.offer and "source2" in ctl.offer and "link1" not in ctl.offer
+            advance(ctl, LINKED.replace(LINK_ROW, ""))
+            assert not ctl.offer and ctl.observer.state.get_value(LINK1) is True
+    asyncio.run(run())
+
+
+UNMATCHED = (MATCHED.replace("gain 38", "gain 37", 1).replace("29 29", "28 29")
+             .replace("eligible 1", "eligible 0"))
+
+
+@pytest.mark.parametrize("old,new", [
+    ("monitor raw 0", "monitor raw 1"), ("mute 1", "mute 0"),
+    ("dim 0", "dim 1"), ("mono 0", "mono 1"),
+])
+def test_link_preserves_independent_monitor_motion(session, old, new):
+    async def run():
+        async with session(initial=MATCHED, preamps=True) as ctl:
+            client = peer(ctl)
+            send(ctl, client, edit(ctl, LINK1, "false", "true"))
+            await wait_pending(ctl)
+            moved = LINKED.replace(old, new)
+            assert moved != LINKED
+            for _ in range(2):
+                advance(ctl, moved, since=44, manual=44)
+            await ctl.task
+            assert reply(client)["error"] == "openapollo.panel_changed"
+            assert not ctl.invalid and not ctl.offer
+            advance(ctl, moved, since=44, manual=44)
+            assert "link1" in ctl.offer
+            ctl.write.assert_called_once()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("first,second,changed", [
+    (UNMATCHED, UNMATCHED, True),
+    (MATCHED.replace("selected_input\t1", "selected_input\t0"), MATCHED, True),
+    (MATCHED, MATCHED, True),  # manual change and return
+    (MATCHED, LINKED, False), (LINKED, MATCHED, False),
+    (MATCHED.replace(LINK_ROW, ""), MATCHED, False),
+    (LINKED.replace("link 1", "link 0", 1).replace("eligible 1", "eligible 0"), MATCHED, False),
+])
+def test_unlink_requires_two_physical_samples_and_remembers_motion(session, first, second, changed):
+    async def run():
+        async with session(initial=LINKED, preamps=True) as ctl:
+            client = peer(ctl)
+            send(ctl, client, edit(ctl, LINK1, "true", "false"))
+            await wait_pending(ctl)
+            for page in (first, second):
+                advance(ctl, page, since=44, manual=44)
+            await ctl.task
+            assert reply(client)["error"] == ("openapollo.panel_changed" if changed else "openapollo.panel_unknown")
+            assert not ctl.offer and ctl.invalid is not changed
+            advance(ctl, UNMATCHED, since=44, manual=44)
+            assert ctl.observer.state.get_value(GAIN1) == 37.0
+            assert bool(ctl.offer) is changed and "link1" not in ctl.offer
+            ctl.write.assert_called_once()
+    asyncio.run(run())
+
+
+def test_gain_change_can_create_and_remove_link_eligibility(session):
+    async def run():
+        async with session(initial=UNMATCHED, preamps=True) as ctl:
+            client = peer(ctl)
+            for before, target, page in [("37.0", "38.0", MATCHED), ("38.0", "37.0", UNMATCHED)]:
+                gen = ctl.generation
+                send(ctl, client, edit(ctl, GAIN1, before, target))
+                await wait_pending(ctl)
+                advance(ctl, page, since=gen + 1)
+                advance(ctl, page, since=gen + 1)
+                await ctl.task
+                assert ctl.offer and reply(client)["parameters"]["next_panel"] == ctl.offer[:32]
+                assert ("link1" in ctl.offer) is (page == MATCHED)
     asyncio.run(run())

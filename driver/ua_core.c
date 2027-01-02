@@ -95,7 +95,7 @@ MODULE_PARM_DESC(mkii_outputs,
 static bool mkii_preamps;
 module_param(mkii_preamps, bool, 0444);
 MODULE_PARM_DESC(mkii_preamps,
-		 "Extend mkii_outputs to Twin MkII DUO gain, low cut, polarity, MIC/LINE and MIC PAD");
+		 "Extend mkii_outputs to Twin MkII DUO gain, low cut, polarity, MIC/LINE, MIC PAD and stereo LINK");
 
 static bool full_shutdown;
 module_param(full_shutdown, bool, 0444);

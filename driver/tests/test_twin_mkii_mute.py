@@ -51,12 +51,11 @@ def test_mkii_mute_on():
         csrc.extract(core, 'static bool ua_preamp_phase_inverted('),
         csrc.extract(core, 'static int ua_preamp_setting('),
     ))
-    admission = csrc.extract(audio, 'bool ua_mkii_admission_ready(')
-    inputs = csrc.between(admission, 'if (rb[0] == U32_MAX', '/* The service cannot refresh')
+    admission = csrc.extract(audio, 'bool ua_mkii_cached_ready(')
+    inputs = csrc.between(admission, 'if (rb[0] == U32_MAX', 'return true;')
     csrc.build_and_run(defines + '\n' + csrc.source('tests/twin_mkii_mute.c').replace(
         '/* definitions */', definitions).replace('/* input guards */', inputs).replace('/* functions */', '\n'.join((
             csrc.extract(header, 'static inline u32 ua_mixer_setting_reg('),
-            csrc.extract(audio, 'bool ua_mkii_mute_pcm_ready('),
             csrc.extract(audio, 'static bool ua_mkii_ax_matches('),
             csrc.extract(audio, 'static void ua_audio_check_ax_faults('),
             csrc.extract(audio, 'static void ua_audio_poll_transport('),

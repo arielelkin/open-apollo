@@ -20,6 +20,7 @@ enum ua_mkii_operation {
 	UA_MKII_MICLINE2 = 17,
 	UA_MKII_MICPAD1 = 18,
 	UA_MKII_MICPAD2 = 19,
+	UA_MKII_LINK = 20,
 };
 
 static enum ua_mkii_offer ua_mkii_profile(struct ua_device *ua)
@@ -60,8 +61,14 @@ static bool ua_mkii_mute_fence(struct ua_device *ua, u64 expires, bool publish)
 
 	if (!down_read_trylock(&a->dma_sem))
 		return false;
-	spin_lock_irqsave(&a->timer_lock, flags);
-	ok = !atomic_read(&ua->shutdown) && !READ_ONCE(ua->mkii_pcm_failed) &&
+	/* close detaches the pointers before clearing the open mask.
+	 * hw_free clears the stream rates under ua->lock.
+	 */
+	spin_lock_irqsave(&a->lock, flags);
+	spin_lock(&a->timer_lock);
+	ok = a->play_sub && a->rec_sub &&
+		a->stream_rate[UA_DIR_PLAY] == 48000 && a->stream_rate[UA_DIR_REC] == 48000 &&
+		!atomic_read(&ua->shutdown) && !READ_ONCE(ua->mkii_pcm_failed) &&
 		a->transport_running && a->transport_gen == 1 && !a->mkii_mute_stopped &&
 		a->running_subs == (BIT(UA_DIR_PLAY) | BIT(UA_DIR_REC)) &&
 		READ_ONCE(a->dsp_service_running) && a->period_timer_running &&
@@ -72,9 +79,65 @@ static bool ua_mkii_mute_fence(struct ua_device *ua, u64 expires, bool publish)
 		ktime_get_boottime_ns() < expires;
 	if (ok && publish)
 		ua_mixer_post_settings(ua, true);
-	spin_unlock_irqrestore(&a->timer_lock, flags);
+	spin_unlock(&a->timer_lock);
+	spin_unlock_irqrestore(&a->lock, flags);
 	up_read(&a->dma_sem);
 	return ok;
+}
+
+#define UA_MKII_TRANSITIONS (BIT(12) | BIT(13))
+#define UA_MKII_LINK_BITS (BIT(2) | BIT(8))
+
+static bool ua_mkii_native_clock(const struct ua_audio *a)
+{
+	return a->connected && a->mkii_clock_confirmed && a->sample_rate == 48000 &&
+		a->rate_acked == 48000 && a->clock_source == 0x0c && a->rate_index == 2;
+}
+
+/* In addition to ua_mkii_cached_ready's phantom and front jack checks.
+ * On the very first clear page of a posted unlink the gains can already
+ * move independently. Never relax the range or ownership checks.
+ */
+static bool ua_mkii_pair_ready(const struct ua_device *ua, bool unlinking)
+{
+	const struct ua_audio *a = &ua->audio;
+	const u32 *rb = ua->mixer_rb_data;
+	u32 flags = rb[0];
+	unsigned int ch;
+
+	if (!ua_mkii_native_clock(a) || !ua->host || ua->host->n_instances ||
+	    (rb[3] & UA_MKII_TRANSITIONS) ||
+	    UA_RB_PREAMP_LINK(flags, 0) != UA_RB_PREAMP_LINK(flags, 1) ||
+	    UA_RB_PREAMP_PAD(flags, 0) != UA_RB_PREAMP_PAD(flags, 1) ||
+	    UA_RB_PREAMP_LOWCUT(flags, 0) != UA_RB_PREAMP_LOWCUT(flags, 1) ||
+	    UA_RB_PREAMP_PHASE(flags, 0) != UA_RB_PREAMP_PHASE(flags, 1))
+		return false;
+	for (ch = 0; ch < 2; ch++) {
+		u32 code = UA_RB_PREAMP_GAINC(rb[3], ch);
+
+		if (!UA_RB_PREAMP_MICLINE(flags, ch) || !code || code > 56 ||
+		    a->preamp[ch].custom || a->preamp[ch].unison_owned)
+			return false;
+	}
+	return (unlinking && !(flags & UA_MKII_LINK_BITS)) ||
+		UA_RB_PREAMP_GAINC(rb[3], 0) == UA_RB_PREAMP_GAINC(rb[3], 1);
+}
+
+/* Only control operations on the running duplex may admit a linked pair.
+ * PCM open, prepare and peer join use ua_mkii_admission_ready instead.
+ */
+static bool ua_mkii_running_panel(struct ua_device *ua)
+{
+	return ua->mkii_prepared && ua->audio.transport_running &&
+		ua->mkii_pcm_open == (BIT(SNDRV_PCM_STREAM_CAPTURE) | BIT(SNDRV_PCM_STREAM_PLAYBACK)) &&
+		ua_mkii_cached_ready(ua) &&
+		(!(ua->mixer_rb_data[0] & UA_MKII_LINK_BITS) ||
+		 (ua_mkii_profile(ua) == UA_MKII_PANEL && ua_mkii_pair_ready(ua, false)));
+}
+
+static bool ua_mkii_mute_pcm_ready(struct ua_device *ua)
+{
+	return ua_mkii_running_panel(ua) && ua_mkii_transport_ready(ua);
 }
 
 /* The full-range profile may accept independent panel motion after a
@@ -83,10 +146,8 @@ static bool ua_mkii_mute_fence(struct ua_device *ua, u64 expires, bool publish)
  */
 static bool ua_mkii_output_ready(struct ua_device *ua)
 {
-	return ua->mkii_prepared &&
-		ua->mkii_pcm_open == (BIT(SNDRV_PCM_STREAM_CAPTURE) | BIT(SNDRV_PCM_STREAM_PLAYBACK)) &&
-		ua->mixer_ready && READ_ONCE(ua->audio.dsp_service_count) >= 5 &&
-		ua_mkii_admission_ready(ua, false) && !ua_strips_mkii_monitor(ua) &&
+	return ua->mixer_ready && READ_ONCE(ua->audio.dsp_service_count) >= 5 &&
+		ua_mkii_running_panel(ua) && !ua_strips_mkii_monitor(ua) &&
 		ua_mkii_mute_fence(ua, S64_MAX, false);
 }
 
@@ -101,13 +162,10 @@ static bool ua_mkii_page_ready(struct ua_device *ua)
 		UA_RB_MON_VOLUME(rb[2]) <= 192 && UA_RB_HP1_VOLUME(rb[2]) <= 192 &&
 		(UA_RB_HP_FOCUS_VALID(rb[0]) || UA_RB_SEL_INPUT(rb[3]) < 2) &&
 		!UA_RB_ALTMON_SEL(rb[6]) && !UA_RB_TALKBACK(rb[6]) &&
-		(!mkii_outputs || ua_mkii_output_ready(ua));
+		(mkii_outputs ? ua_mkii_output_ready(ua) : !(rb[0] & UA_MKII_LINK_BITS));
 }
 
-#define UA_MKII_TRANSITIONS (BIT(12) | BIT(13))
-
-/* Global duplex admission excludes phantom, link and the front jack.
- * Either relay transition withholds both preamps. Check raw GainC before
+/* LINK or either transition withholds both preamps. Check raw GainC before
  * the display decoder clamps reserved codes to 65 dB.
  */
 static u32 ua_mkii_gain_mask(const struct ua_device *ua)
@@ -116,7 +174,7 @@ static u32 ua_mkii_gain_mask(const struct ua_device *ua)
 	unsigned int ch;
 	u32 mask = 0;
 
-	if (!mkii_preamps || (rb[3] & UA_MKII_TRANSITIONS))
+	if (!mkii_preamps || (rb[0] & UA_MKII_LINK_BITS) || (rb[3] & UA_MKII_TRANSITIONS))
 		return 0;
 	for (ch = 0; ch < 2; ch++) {
 		const struct ua_preamp_state *p = &ua->audio.preamp[ch];
@@ -140,8 +198,7 @@ static u32 ua_mkii_relay_mask(const struct ua_device *ua, u32 pulse)
 	u32 mask = BIT(0) | BIT(1); /* both sources */
 	unsigned int ch;
 
-	if (!a->connected || !a->mkii_clock_confirmed || a->sample_rate != 48000 ||
-	    a->rate_acked != 48000 || a->clock_source != 0x0c || a->rate_index != 2 ||
+	if (!ua_mkii_native_clock(a) || (rb[0] & UA_MKII_LINK_BITS) ||
 	    UA_RB_MON_VOLUME(rb[2]) || !UA_RB_MON_MUTE(rb[2]) ||
 	    UA_RB_MON_DIM(rb[2]) || UA_RB_MON_MONO(rb[2]) ||
 	    (rb[3] & UA_MKII_TRANSITIONS & ~pulse))
@@ -161,9 +218,11 @@ static bool ua_mkii_source_ready(const struct ua_device *ua, u32 gain_mask)
 {
 	const struct ua_mkii_output *s = &ua->mkii_output;
 
+	if (s->scope == UA_MKII_PAIR_EDIT)
+		return ua_mkii_pair_ready(ua, s->published && !s->batch[0].value);
 	if (s->relay)
 		return ua_mkii_relay_mask(ua, s->published ? BIT(12 + s->channel) : 0) & s->relay;
-	return !s->preamp || ((gain_mask & BIT(s->channel)) &&
+	return s->scope == UA_MKII_OUTPUT_EDIT || ((gain_mask & BIT(s->channel)) &&
 		UA_RB_PREAMP_MICLINE(ua->mixer_rb_data[0], s->channel) == s->line);
 }
 
@@ -214,7 +273,7 @@ void ua_mkii_mute_observe(struct ua_device *ua)
 	const u32 *old = ua->audio.rb_synced, *rb = ua->mixer_rb_data;
 	u64 gen = ua->mixer_rb_generation;
 	u32 pulse = s->published && s->relay ? BIT(12 + s->channel) : 0;
-	bool continuous, other;
+	bool continuous, other, pair = s->published && s->scope == UA_MKII_PAIR_EDIT;
 	u32 gain_mask, delta, word;
 
 	if (!ua_mkii_profile(ua))
@@ -227,26 +286,28 @@ void ua_mkii_mute_observe(struct ua_device *ua)
 	other = (word != 0 && old[0] != rb[0]) ||
 		(word != 2 && old[2] != rb[2]) ||
 		(word != 3 && ((old[3] ^ rb[3]) & ~pulse)) ||
-		old[6] != rb[6] || (!pulse && gain_mask != s->gain_mask);
+		old[6] != rb[6] || (!pulse && !pair && gain_mask != s->gain_mask);
 	s->gain_mask = gain_mask;
 	delta = old[word] ^ rb[word];
 	if (mkii_outputs) {
 		bool target = s->published && (rb[word] & field->mask) == field->value;
 
 		/* Keep this generation visible even when the offer is zero.
-		 * The commanded relay pulse also withdraws the gain mask.
-		 * Neither edge of that pulse is a manual adjustment.
+		 * A relay pulse or LINK changes the gain mask by design.
+		 * Pair validation still checks ownership of both inputs.
 		 */
 		if (!continuous || other || (delta && (!target || (delta & ~field->mask))))
 			s->manual = gen;
 		/* A third value or a reversal always ends verification. */
 		if (s->published && (!continuous || !ua_mkii_source_ready(ua, gain_mask) ||
+				     (!pair && ((old[0] ^ rb[0]) & UA_MKII_LINK_BITS)) ||
 				     ((delta & field->mask) && !target) ||
 				     (pulse && !ua_mkii_relay_step(field, pulse, old, rb))))
 			ua_mkii_mute_fail(ua);
 	}
 	if (!ua_mkii_page_ready(ua) ||
-	    (s->busy && !s->published && s->relay && !ua_mkii_source_ready(ua, gain_mask))) {
+	    (s->busy && !s->published && (s->relay || s->scope == UA_MKII_PAIR_EDIT) &&
+	     !ua_mkii_source_ready(ua, gain_mask))) {
 		s->since = 0;
 		if (s->published)
 			ua_mkii_mute_fail(ua);
@@ -266,13 +327,14 @@ void ua_mkii_mute_observe(struct ua_device *ua)
 /* Ownership can change without another page. Retire that baseline until
  * the service observes a fresh page. Only put validates link and mailbox.
  */
-enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since, u32 *relays)
+enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since, u32 *relays, bool *link)
 {
 	enum ua_mkii_offer profile = ua_mkii_profile(ua);
 	struct ua_mkii_output *s = &ua->mkii_output;
 
 	lockdep_assert_held(&ua->lock);
 	*relays = 0;
+	*link = false;
 	if (!profile)
 		return UA_MKII_NO_CONTROL;
 	*since = 0;
@@ -287,8 +349,13 @@ enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since, u32 *rel
 	if (mkii_outputs ? ua_mkii_output_ready(ua) :
 	    !UA_RB_MON_MUTE(ua->mixer_rb_data[2]) && ua_mkii_mute_fence(ua, S64_MAX, false))
 		*since = s->since;
-	if (*since && profile == UA_MKII_PANEL)
+	if (*since && profile == UA_MKII_PANEL) {
 		*relays = ua_mkii_relay_mask(ua, 0);
+		*link = ua_mkii_pair_ready(ua, false);
+	} else if (profile == UA_MKII_PANEL && (ua->mixer_rb_data[0] & UA_MKII_LINK_BITS)) {
+		/* The gain mask is already zero while linked. */
+		s->since = 0;
+	}
 	return profile;
 }
 
@@ -386,16 +453,18 @@ static int ua_mkii_mute_request(struct ua_device *ua, u64 generation, u64 expire
 	for (;;) {
 		u32 gain_mask = ua_mkii_gain_mask(ua);
 
-		/* Recheck both inputs, routing and transport for a relay even
-		 * on a wake without a page. Only the observer may advance a
-		 * relay through a pulse or accept a changed field.
+		/* Recheck paired inputs, routing and transport even on a
+		 * wake without a page. Only the observer can accept a change.
 		 */
-		if (s->relay) {
+		if (s->relay || s->scope == UA_MKII_PAIR_EDIT ||
+		    ((ua->mixer_rb_data[0] | ua->audio.rb_synced[0]) & UA_MKII_LINK_BITS)) {
 			const u32 *old = ua->audio.rb_synced, *rb = ua->mixer_rb_data;
 
 			if (!ua_mkii_page_ready(ua) || !ua->audio.rb_synced_valid ||
-			    old[0] != rb[0] || old[2] != rb[2] || old[3] != rb[3] || old[6] != rb[6])
+			    old[0] != rb[0] || old[2] != rb[2] || old[3] != rb[3] || old[6] != rb[6]) {
+				s->since = 0;
 				break;
+			}
 		}
 		if (gain_mask != s->gain_mask) {
 			if (!s->published)
@@ -524,7 +593,7 @@ static int ua_mkii_batch_encode(struct ua_device *ua, s64 op, s64 target)
 	struct ua_mkii_output *s = &ua->mkii_output;
 	unsigned int i;
 
-	s->preamp = true;
+	s->scope = UA_MKII_INPUT_EDIT;
 	s->relay = 0;
 	switch (op) {
 	case UA_MKII_GAIN1:
@@ -569,13 +638,26 @@ static int ua_mkii_batch_encode(struct ua_device *ua, s64 op, s64 target)
 			return -EINVAL;
 		break;
 	}
+	case UA_MKII_LINK: {
+		struct ua_mkii_setting *f = &s->batch[0];
+
+		if (!mkii_preamps || target < 0 || target > 1)
+			return -EINVAL;
+		s->scope = UA_MKII_PAIR_EDIT;
+		s->count = 1;
+		if (ua_preamp_setting(ua, 0, UA_PREAMP_PARAM_LINK, target,
+				      &f->index, &f->mask, &f->value) ||
+		    f->index != 0 || f->mask != UA_MKII_LINK_BITS)
+			return -EINVAL;
+		break;
+	}
 	default:
-		s->preamp = false;
+		s->scope = UA_MKII_OUTPUT_EDIT;
 		s->count = 1;
 		if (ua_mkii_output_encode(ua, op, target, s->batch))
 			return -EINVAL;
 	}
-	if (s->preamp)
+	if (s->scope == UA_MKII_INPUT_EDIT)
 		s->line = UA_RB_PREAMP_MICLINE(ua->mixer_rb_data[0], s->channel);
 	s->pending = 0;
 	for (i = 0; i < s->count; i++) {
