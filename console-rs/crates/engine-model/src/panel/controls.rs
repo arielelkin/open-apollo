@@ -11,6 +11,8 @@ use ua_engine::{ConnectionState, Store, Value, tapers::monitor};
 
 use PanelControl::*;
 
+const NOTICE_TIME: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 pub(crate) struct SurfaceEdits {
     selection: u64,
@@ -18,6 +20,26 @@ pub(crate) struct SurfaceEdits {
     // A normal release closes the undo group immediately. Retain only the
     // last linked turn so echoes cannot invalidate a quick re-grab.
     released: Option<Turn>,
+    feedback: Feedback,
+}
+
+// Paint only. A refusal may arrive after release or during a different
+// gesture. Keep no hit IDs or values, at most one entry per recent path.
+#[derive(Default)]
+struct Feedback {
+    owner: (u64, u64),
+    submitted: VecDeque<(Instant, String)>,
+    notice: Option<(Instant, &'static str)>,
+}
+
+impl Feedback {
+    fn record(&mut self, turn: &Turn) {
+        self.owner = (turn.tree, turn.generation);
+        self.submitted.retain(|(_, path)| *path != turn.path);
+        // Match the store's bounded refusal history.
+        if self.submitted.len() == 16 { self.submitted.pop_front(); }
+        self.submitted.push_back((Instant::now(), turn.path.clone()));
+    }
 }
 
 struct Turn {
@@ -29,6 +51,7 @@ struct Turn {
     generation: u64,
     tree: u64,
     started: Instant,
+    edited: bool,
     path: String,
     peer: Option<[Echo; 2]>,
 }
@@ -422,6 +445,53 @@ impl EngineMixer {
         Some((Control::Preamp(name.into()), path))
     }
 
+    pub(crate) fn stock_turning(&self, kind: PanelControl) -> bool {
+        self.surface_edits.turn.as_ref().is_some_and(|t| t.kind == kind && t.edited)
+    }
+
+    // The writer already updates the tapered value and its dB companion
+    // together. Tint that reading during the edit without caching a goal.
+    pub(crate) fn stock_preview(&self, kind: PanelControl) -> Option<f64> {
+        if !self.stock_turning(kind) { return None; }
+        Some(self.stock_encoder(kind)?.db)
+    }
+
+    fn feedback_owner(&self) -> Option<(u64, u64)> {
+        let Source::Engine(_) = self.panel_surface.source else { return None };
+        let conn = self.store.connection()?;
+        (self.surface_live() && conn.status() == ConnectionState::Ready)
+            .then(|| (self.store.tree_revision(), conn.generation()))
+    }
+
+    pub(crate) fn stock_notice(&self) -> Option<&'static str> {
+        let feedback = &self.surface_edits.feedback;
+        let (at, message) = feedback.notice?;
+        (at.elapsed() < NOTICE_TIME && self.feedback_owner() == Some(feedback.owner)).then_some(message)
+    }
+
+    fn poll_stock_feedback(&mut self) -> bool {
+        let feedback = &self.surface_edits.feedback;
+        if feedback.submitted.is_empty() && feedback.notice.is_none() { return false; }
+        if self.feedback_owner() != Some(feedback.owner) {
+            let changed = feedback.notice.is_some();
+            self.surface_edits.feedback = Feedback::default();
+            return changed;
+        }
+        let feedback = &mut self.surface_edits.feedback;
+        let expired = feedback.notice.take_if(|(at, _)| at.elapsed() >= NOTICE_TIME).is_some();
+        let mut refused = false;
+        feedback.submitted.retain(|(at, path)| {
+            if at.elapsed() >= NOTICE_TIME { return false; }
+            if self.store.refusals().any(|r| r.at >= *at && r.path == *path) {
+                refused = true;
+                return false;
+            }
+            true
+        });
+        if refused { feedback.notice = Some((Instant::now(), "Change refused")); }
+        refused || expired
+    }
+
     pub(crate) fn apply_surface_control(&mut self, action: &Action) {
         if self.panel_only || !matches!(self.panel_surface.source, Source::Engine(_)) { return; }
         // Re-read queued changes before accepting an old hit, including a
@@ -446,7 +516,7 @@ impl EngineMixer {
                 self.surface_edits.turn = Some(Turn {
                     kind, initial: id.clone(), expected: binding.hit,
                     generation: conn.generation(), tree: self.store.tree_revision(),
-                    started: Instant::now(), path: binding.path, peer,
+                    started: Instant::now(), edited: false, path: binding.path, peer,
                 });
                 self.apply(&Action::GestureBegin(binding.target));
             }
@@ -458,8 +528,12 @@ impl EngineMixer {
                 self.apply(&Action::Set(binding.target, position));
                 // No panel value may remain queued for a replacement owner.
                 self.store.flush();
+                if let Some(turn) = &self.surface_edits.turn {
+                    self.surface_edits.feedback.record(turn);
+                }
                 if let Some(next) = self.stock_binding(kind) {
                     if let Some(turn) = &mut self.surface_edits.turn {
+                        turn.edited = true;
                         turn.expected = next.hit;
                         if let Some([gain, db]) = &mut turn.peer {
                             gain.expect(position);
@@ -480,23 +554,29 @@ impl EngineMixer {
     pub(crate) fn reset_surface_edits(&mut self) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.end_surface_turn();
+        self.surface_edits.feedback = Feedback::default();
         self.surface_edits.selection = NEXT.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn invalidate_surface_turn(&mut self) -> bool {
+        let changed = self.poll_stock_feedback();
         let edits = &mut self.surface_edits;
-        if let Some(peer) = edits.turn.as_mut().or(edits.released.as_mut()).and_then(|t| t.peer.as_mut())
-            && !peer.iter_mut().all(|echo| echo.accepts(&self.store))
-        {
-            return self.end_surface_turn();
+        let linked_conflict = edits.turn.as_mut().or(edits.released.as_mut())
+            .and_then(|t| t.peer.as_mut())
+            .is_some_and(|peer| !peer.iter_mut().all(|echo| echo.accepts(&self.store)));
+        let Some(turn) = self.surface_edits.turn.as_ref().or(self.surface_edits.released.as_ref())
+            else { return changed };
+        let refused = self.store.refusals().any(|r| r.at >= turn.started && r.path == turn.path);
+        if refused || linked_conflict || self.stock_binding(turn.kind).is_none_or(|b| b.hit != turn.expected) {
+            if self.surface_edits.turn.is_some() && turn.edited
+                && self.feedback_owner() == Some((turn.tree, turn.generation))
+            {
+                let message = if refused { "Change refused" } else { "Adjustment interrupted" };
+                self.surface_edits.feedback.notice.get_or_insert((Instant::now(), message));
+            }
+            return self.end_surface_turn() || changed;
         }
-        if let Some(turn) = self.surface_edits.turn.as_ref().or(self.surface_edits.released.as_ref())
-            && (self.stock_binding(turn.kind).is_none_or(|b| b.hit != turn.expected)
-                || self.store.refusals().any(|r| r.at >= turn.started && r.path == turn.path))
-        {
-            return self.end_surface_turn();
-        }
-        false
+        changed
     }
 
     pub fn cancel_surface_drag(&mut self) -> bool {

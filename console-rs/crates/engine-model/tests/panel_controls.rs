@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 use engine_model::{EngineMixer, PanelControl, PanelControl::*};
 use rack::{Action, Control, ControlId, MixerModel};
-use ua_engine::{ConnectionState, MockEngine, MockOptions, Property, Status, Tree, Value};
+use ua_engine::{Command, CommandSink, ConnectionState, MockEngine, MockOptions, Property, Status, Tree, Value};
 use serde_json::json;
 
 fn tree() -> Tree {
@@ -253,10 +253,16 @@ fn held_turn_survives_own_edits_but_expires_on_source_change_or_owner_change() {
     m.apply(&Action::GestureBegin(hit.clone()));
     m.apply(&Action::Set(hit.clone(), 0.2));
     assert_eq!(m.surface_control(Gain(0)).as_ref(), Some(&hit));
+    assert!(m.panel_turning(Gain(0)));
     m.store_mut().apply([("/devices/0/inputs/0/preamps/0/HiZ".into(), true.into())]);
     m.apply(&Action::Set(hit.clone(), 1.0));
     assert_eq!(m.store().writer().gesture_depth(), 0);
     assert_eq!(m.surface_number("/devices/0/inputs/0/preamps/0/GainTapered"), Some(0.2));
+    assert!(!m.panel_turning(Gain(0)));
+    assert_eq!(m.panel_preview(Gain(0)), None);
+    assert_eq!(m.panel_monitor_status(), Some("Adjustment interrupted"));
+    m.select_panel_device(3);
+    assert_eq!(m.panel_monitor_status(), None);
     let mut other = live(&server);
     gesture(&mut other, hit, 1.0);
     assert_eq!(other.store().writer().gesture_depth(), 0);
@@ -276,6 +282,115 @@ fn refresh_other_input(m: &mut EngineMixer) {
         assert!(Instant::now() < deadline);
         m.pump();
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn stock_turn_tints_only_the_edited_knob_while_echoes_are_delayed() {
+    let server = MockEngine::start(tree(), MockOptions { withhold_echoes: true, ..MockOptions::default() }).unwrap();
+    let mut m = live(&server);
+    refresh_other_input(&mut m);
+    for (kind, other, targets) in [(Gain(0), Gain(1), [21.0, 32.0]), (Level, Gain(0), [-18.0, -18.5])] {
+        let id = m.surface_control(kind).unwrap();
+        m.apply(&Action::GestureBegin(id.clone()));
+        assert!(!m.panel_turning(kind));
+        for db in targets {
+            m.apply(&Action::Set(id.clone(), kind.encoder(db).0));
+            assert!(m.panel_turning(kind));
+            assert_eq!(m.panel_preview(kind), Some(db));
+            assert!(!m.panel_turning(other));
+            assert_eq!(m.panel_preview(other), None);
+            assert_eq!(m.surface_control(kind).as_ref(), Some(&id));
+            assert!(!m.panel_change_pending());
+        }
+        m.apply(&Action::GestureEnd(id));
+        assert!(!m.panel_turning(kind));
+        assert_eq!(m.panel_preview(kind), None);
+        assert_eq!(m.panel_monitor_status(), None);
+        assert_eq!(m.store().writer().gesture_depth(), 0);
+    }
+}
+
+struct Queue(std::sync::mpsc::Sender<Command>);
+impl CommandSink for Queue {
+    fn send_command(&self, command: Command) -> bool { self.0.send(command).is_ok() }
+}
+
+#[test]
+fn refused_gain_is_visible_across_release_and_unrelated_actions() {
+    // Defer delivery to the mock so even the pump inside GestureEnd
+    // cannot see the refusal until the next action is in place.
+    let gain = "/devices/0/inputs/0/preamps/0/GainTapered";
+    let db = "/devices/0/inputs/0/preamps/0/Gain";
+    for case in ["held", "released", "before MON", "during MON", "tap", "cancel", "regrab", "selection", "tree"] {
+        let server = MockEngine::start(tree(), MockOptions::default()).unwrap();
+        server.refuse(gain, 0.2);
+        let mut m = live(&server);
+        refresh_other_input(&mut m);
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.store_mut().set_sink(Queue(tx));
+        let id = m.surface_control(Gain(0)).unwrap();
+        m.apply(&Action::GestureBegin(id.clone()));
+        m.apply(&Action::Set(id.clone(), 0.2));
+        assert_eq!(m.panel_preview(Gain(0)), Some(21.0));
+        if case != "held" {
+            m.apply(&Action::GestureEnd(id.clone()));
+            assert_eq!(m.store().writer().gesture_depth(), 0);
+            assert!(!m.panel_turning(Gain(0)));
+            assert!(!m.panel_change_pending());
+            assert_eq!(m.panel_preview(Gain(0)), None);
+            assert_eq!(m.panel_monitor_status(), None);
+        }
+        let mon = m.surface_control(Level).unwrap();
+        let start_mon = |m: &mut EngineMixer| {
+            m.apply(&Action::GestureBegin(mon.clone()));
+            m.apply(&Action::Set(mon.clone(), Level.encoder(-18.0).0));
+        };
+        match case {
+            "during MON" => start_mon(&mut m),
+            "tap" => m.apply(&Action::Tap(m.surface_control(Mute).unwrap())),
+            "cancel" => { m.cancel_surface_drag(); }
+            "regrab" => m.apply(&Action::GestureBegin(m.surface_control(Gain(0)).unwrap())),
+            "selection" => { m.select_panel_device(3); m.select_panel_device(0); }
+            "tree" => {
+                let before = m.store().tree_revision();
+                m.store_mut().connect(server.endpoint(), ua_engine::Options {
+                    allow_writes: true, ..Default::default()
+                });
+                wait_live(&mut m);
+                assert!(m.store().tree_revision() > before);
+            }
+            _ => (),
+        }
+        let set = rx.try_iter().find(|c| matches!(c, Command::Set { path, .. } if path.starts_with(gain))).unwrap();
+        m.store().connection().unwrap().send(set).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while m.store().refusals().next().is_none() || m.surface_number(db) != Some(10.0) {
+            assert!(Instant::now() < deadline, "{case}");
+            m.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if matches!(case, "selection" | "tree") {
+            assert_eq!(m.panel_monitor_status(), None);
+            continue;
+        }
+        if case == "before MON" { start_mon(&mut m); }
+        assert_eq!(m.panel_monitor_status(), Some("Change refused"), "{case}");
+        assert!(!m.panel_turning(Gain(0)));
+        assert_eq!(m.panel_preview(Gain(0)), None);
+        let monitor = case.ends_with("MON");
+        assert_eq!(m.panel_turning(Level), monitor);
+        assert_eq!(m.store().writer().gesture_depth(), if monitor { 1 } else { 0 });
+        let sent = m.store().writer().sent_count();
+        m.apply(&Action::Set(id, 1.0));
+        assert_eq!(m.surface_encoder(Gain(0), 21.0), Gain(0).encoder(10.0));
+        assert_eq!(m.store().writer().sent_count(), sent);
+        if monitor { m.apply(&Action::GestureEnd(mon)); }
+        if case == "released" {
+            std::thread::sleep(Duration::from_secs(2));
+            m.pump();
+            assert_eq!(m.panel_monitor_status(), None);
+        }
     }
 }
 
@@ -517,17 +632,34 @@ fn linked_echoes_expire_on_owner_tree_or_link_change_even_with_identical_paths()
 
 #[test]
 fn conflicting_push_after_echo_cancels_before_hold_release() {
-    let server = MockEngine::start(tree(), MockOptions { withhold_echoes: true, ..MockOptions::default() }).unwrap();
+    let server = MockEngine::start(tree(), MockOptions::default()).unwrap();
     let mut m = live(&server);
     refresh_other_input(&mut m);
-    m.store_mut().set_echo_hold(Duration::from_secs(10));
+    // Record the cut locally. The mock must still report the restored
+    // pair when the store rereads both properties after the hold.
+    let (tx, rx) = std::sync::mpsc::channel();
+    m.store_mut().set_sink(Queue(tx));
+    m.store_mut().set_echo_hold(Duration::from_millis(150));
     let id = m.surface_control(Level).unwrap();
     m.apply(&Action::GestureBegin(id.clone()));
     m.apply(&Action::Set(id.clone(), 0.0));
-    m.store_mut().apply([(TAPERED.into(), 0.0.into()), (TAPERED.into(), 0.5.into())]);
+    m.store_mut().apply([
+        (TAPERED.into(), 0.0.into()), (LEVEL.into(), (-96.0).into()),
+        (TAPERED.into(), 0.5.into()), (LEVEL.into(), (-13.5).into()),
+    ]);
     m.apply(&Action::Set(id, 1.0));
     assert_eq!(m.store().writer().gesture_depth(), 0);
     assert_eq!(m.surface_number(TAPERED), Some(0.0));
+    assert_eq!(m.panel_monitor_status(), Some("Adjustment interrupted"));
+    assert!(!m.panel_turning(Level));
+    assert_eq!(m.panel_preview(Level), None);
+    std::thread::sleep(Duration::from_millis(160));
+    m.pump();
+    refresh_other_input(&mut m);
+    let writes = rx.try_iter().filter(|c| matches!(c, Command::Set { path, .. } if path.starts_with(TAPERED)));
+    assert_eq!(writes.count(), 1);
+    assert_eq!(m.surface_number(TAPERED), Some(0.5));
+    assert_eq!(m.surface_number(LEVEL), Some(-13.5));
 }
 
 #[test]

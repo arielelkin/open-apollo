@@ -223,12 +223,12 @@ impl EngineMixer {
 
     pub fn panel_preview(&self, kind: PanelControl) -> Option<f64> {
         if let Some(peer) = &self.local_panel { return peer.preview(kind); }
-        self.desktop_preview(kind)
+        self.stock_preview(kind).or_else(|| self.desktop_preview(kind))
     }
 
     pub fn panel_turning(&self, kind: PanelControl) -> bool {
         if let Some(peer) = &self.local_panel { return peer.turning(kind); }
-        self.desktop_turning(kind)
+        self.stock_turning(kind) || self.desktop_turning(kind)
     }
 
     pub fn panel_change_pending(&self) -> bool {
@@ -258,6 +258,7 @@ impl EngineMixer {
     }
 
     pub fn panel_monitor_status(&self) -> Option<&'static str> {
+        if let Some(message) = self.stock_notice() { return Some(message); }
         let client = self.monitor_client.as_ref()?;
         if !client.failed && !client.ended && (!self.panel_live() || !self.monitor_capable()) {
             return None;
