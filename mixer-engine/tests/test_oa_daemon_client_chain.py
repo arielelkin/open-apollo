@@ -5,7 +5,7 @@ import json
 import pytest
 
 from protocol import parse_command
-from test_oa_daemon_client import Server, client, run
+from test_oa_daemon_client import Server, client, dispatch, run
 
 
 SLOT = "/devices/0/inputs/2/effects/0"
@@ -13,11 +13,14 @@ PATH = SLOT + "/EffectName/value"
 BEFORE = "a" * 32
 AFTER = "b" * 32
 LOAD = "c" * 32
+NEW_LOAD = "d" * 32
+REPLACE = ("set", "--if-chain", BEFORE, "--replace-load", LOAD)
 TITLE = 'Stereo "Wide" \\ versión\n2'
 
 
 def tree_reply(command, *, token=BEFORE, name="", load="", status="", supported=True,
-               online=True, readonly=True, instance=None, maximum=4, record_pre=True):
+               online=True, readonly=True, instance=None, maximum=4, record_pre=True,
+               replacement=None):
     def node(values=None, **children):
         return dict(properties={key: {"value": value} for key, value in (values or {}).items()},
                     children=children)
@@ -32,6 +35,8 @@ def tree_reply(command, *, token=BEFORE, name="", load="", status="", supported=
     device = node(dict(DeviceOnline=online), inputs=node(**{"2": row}))
     root = node(dict(NativeChainSupported=supported, NativePluginHosting=True,
                      NativeMaxInserts=maximum), devices=node(**{"0": device}))
+    if replacement is not None:
+        root["properties"]["NativeReplacementSupported"] = dict(value=replacement)
     return {"path": "/", "parameters": {"func_id": int(command.raw_params["func_id"])},
             "data": root}
 
@@ -96,6 +101,7 @@ def test_chain_preflight_requires_current_identity(client, capsys, view, value):
     ("untagged refusal", False, True),
     ("disconnected", False, True),
     ("wrong guard", False, True),
+    ("unsolicited guard", False, True),
     ("wrong echo", False, True),
     ("contradictory reply", False, True),
     ("unchanged ID", True, True),
@@ -125,6 +131,8 @@ def test_chain_set_failure_never_resends(client, capsys, reply_kind, get_after, 
             response["data"] = "wrong" if reply_kind == "wrong echo" else TITLE
             if reply_kind == "wrong guard":
                 response["parameters"]["if_chain"] = AFTER
+            elif reply_kind == "unsolicited guard":
+                response["parameters"]["if_plugin"] = LOAD
             elif reply_kind == "contradictory reply":
                 response["error"] = "openapollo.stale_chain"
         return [response]
@@ -140,7 +148,79 @@ def test_chain_set_failure_never_resends(client, capsys, reply_kind, get_after, 
         assert "openapollo.stale_chain" in result.err
 
 
+def test_replace_synthetic_chain(client, monkeypatch, capsys):
+    from test_plugin_chain_guard import ID, LOAD as load_path, edit, fixture
+
+    state, helper, _, _, _, daemon, peer = fixture(maximum=1)
+    assert edit(daemon, peer, state.get_value(ID)) is None
+    chain, load = state.get_value(ID), state.get_value(load_path)
+    sent = []
+    assert dispatch(client, monkeypatch, daemon, "set", "--if-chain", chain, "--replace-load",
+                    load, f"{SLOT}?func_id=7", "second", after_send=sent.append) == 0
+    assert len(sent) == 3 and "NativeReplacementSupported" in sent[0]
+    assert sent[1] == f'set {PATH}?if_chain={chain}&if_plugin={load}&func_id=7 "second"'
+    result = json.loads(capsys.readouterr().out)
+    assert result["NativeChainId"] == state.get_value(ID) != chain
+    assert result["PluginLoadId"] == state.get_value(load_path) == helper.get_value(load_path) != load
+    assert result["EffectName"] == state.get_value(PATH) == helper.get_value(PATH) == "second"
+
+
+@pytest.mark.parametrize("override", [
+    dict(token=AFTER), dict(load=NEW_LOAD), dict(name="", load=""), dict(name=TITLE),
+    dict(replacement=None), dict(replacement=False), dict(replacement=1),
+])
+def test_replace_requires_current_load_and_capability(client, capsys, override):
+    view = dict(name="first", load=LOAD, replacement=True)
+    view.update(override)
+    srv = Server(lambda text: [tree_reply(parse_command(text), **view)])
+    assert run(client, srv, *REPLACE, SLOT, TITLE) == 1
+    assert len(srv.commands) == 1 and srv.commands[0].startswith("get /?")
+    assert "inspection failed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("fault", [
+    "missing load echo", "wrong load echo", "wrong chain echo", "wrong title echo",
+    "same chain", "same load", "missing load", "wrong title",
+])
+def test_replace_rejects_bad_echo_or_readback(client, capsys, fault):
+    def reply(text):
+        command = parse_command(text)
+        if command.verb == "set":
+            params = dict(func_id=1, if_chain=BEFORE, if_plugin=LOAD)
+            if fault == "missing load echo":
+                del params["if_plugin"]
+            elif fault == "wrong load echo":
+                params["if_plugin"] = NEW_LOAD
+            elif fault == "wrong chain echo":
+                params["if_chain"] = AFTER
+            return [dict(path=PATH, parameters=params,
+                         data="other" if fault == "wrong title echo" else TITLE)]
+        if command.raw_params["func_id"] == "2":
+            return [tree_reply(command, name="first", load=LOAD, replacement=True)]
+        return [tree_reply(command, replacement=True, token=BEFORE if fault == "same chain" else AFTER,
+                           load={"same load": LOAD, "missing load": ""}.get(fault, NEW_LOAD),
+                           name="other" if fault == "wrong title" else TITLE)]
+
+    srv = Server(reply)
+    assert run(client, srv, *REPLACE, SLOT, TITLE) == 1
+    assert len(srv.commands) == (2 if fault.endswith("echo") else 3)
+    assert sum(cmd.startswith("set ") for cmd in srv.commands) == 1
+    result = capsys.readouterr()
+    assert not result.out and "outcome unknown" in result.err
+
+
 @pytest.mark.parametrize("argv", [
+    ("set", "--replace-load", LOAD, SLOT, TITLE),
+    ("set", f"{PATH}?replace_load={LOAD}", TITLE),
+    ("set", f"{PATH}?replace-load={LOAD}", TITLE),
+    ("set", "--if-chain", BEFORE, "--replace-load", LOAD.upper(), SLOT, TITLE),
+    ("set", "--if-chain", BEFORE, "--if-plugin", LOAD, SLOT, TITLE),
+    ("set", f"{PATH}?if_chain={BEFORE}&if_plugin={LOAD}", TITLE),
+    (*REPLACE, SLOT, ""),
+    (*REPLACE, "--replace-load", LOAD, SLOT, TITLE),
+    (*REPLACE, f"{SLOT}?if_plugin={LOAD}", TITLE),
+    (*REPLACE, f"{SLOT}?if_chain={BEFORE}", TITLE),
+    (*REPLACE, f"{SLOT}/parameters/0/NormalizedValue", "0.5"),
     ("get", f"{PATH}?if_chain={BEFORE}"),
     ("get", "--plugin", "--chain", SLOT),
     ("set", "--if-chain", BEFORE, f"{PATH}?if_chain={BEFORE}", ""),

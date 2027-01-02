@@ -6,6 +6,7 @@
     oa-daemon-client.py get --plugin PATH  inspect a live input NormalizedValue
     oa-daemon-client.py set --if-plugin ID PATH VALUE  edit that load and print readback
     oa-daemon-client.py get --chain SLOT_PATH  inspect a live native input insert
+    oa-daemon-client.py set --if-chain ID --replace-load LOAD SLOT_PATH NAME
     oa-daemon-client.py set --if-chain ID SLOT_PATH NAME  add to an empty slot or remove with ''
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
     oa-daemon-client.py --engine-socket /absolute/engine.sock panel [--mute | --set-output FIELD VALUE | --set-gain CHANNEL DB | --set-preamp CHANNEL FIELD VALUE | --watch] [--json]
@@ -53,7 +54,9 @@ fresh parameter snapshot after the echo. A failed readback cannot undo a SET.
 For chain edits, use the NativeChainId from get --chain on an input insert
 such as /devices/0/inputs/2/effects/0. Pass the exact plug-in title to add
 to a vacant slot, or pass an empty argument ('') to remove an existing
-load. The client prints fresh chain readback after a confirmed edit. Use
+load. To replace a loaded plug-in, also pass --replace-load with the
+PluginLoadId from the same snapshot and supply a different exact title.
+The client prints fresh chain readback after a confirmed edit. Use
 --timeout to allow extra time for the owner to prepare a plug-in.
 
 For ordinary SET, VALUE is sent as given: true/false, a number, or a string (quote a string
@@ -197,7 +200,8 @@ def cmd_request(conn: Conn, args) -> int:
 
 PLUGIN_FILTER = ("NativePluginHosting,DeviceOnline,Power,PluginLoadId,EffectName,"
                  "Name,NormalizedValue,StringValue,StepValue")
-CHAIN_FILTER = ("NativePluginHosting,NativeChainSupported,NativeMaxInserts,DeviceOnline,"
+CHAIN_FILTER = ("NativePluginHosting,NativeChainSupported,NativeReplacementSupported,"
+                "NativeMaxInserts,DeviceOnline,"
                 "NativeChainId,RecordPreEffects,EffectName,EffectInstance,PluginLoadId,Status")
 NATIVE_ID = re.compile(r"[0-9a-f]{32}")
 
@@ -283,6 +287,9 @@ def chain_snapshot(conn, args, tag):
     if (root["properties"]["NativeChainSupported"]["value"] is not True
             or type(maximum) is not int or int(args.chain_indices[2]) >= maximum):
         raise ValueError("native chain editing unavailable for this insert")
+    if (args.replace_load is not None
+            and root["properties"].get("NativeReplacementSupported", {}).get("value") is not True):
+        raise ValueError("native replacement unavailable")
     chain = row["properties"]["NativeChainId"]
     token = chain["value"]
     if (chain.get("type") != "string" or chain.get("readonly") is not True
@@ -318,18 +325,27 @@ def cmd_chain(conn, args):
                 raise ValueError("stale NativeChainId")
             if snapshot["Status"]:
                 raise ValueError("native chain slot is busy")
-            if args.value and snapshot["EffectName"]:
+            guards = f"if_chain={args.if_chain}"
+            if args.replace_load is not None:
+                if snapshot["PluginLoadId"] != args.replace_load:
+                    raise ValueError("replacement requires the current PluginLoadId")
+                if snapshot["EffectName"] == args.value:
+                    raise ValueError("replacement requires a different title")
+                guards += f"&if_plugin={args.replace_load}"
+            elif args.value and snapshot["EffectName"]:
                 raise ValueError("adding requires a vacant insert")
             if not args.value and not snapshot["PluginLoadId"]:
                 raise ValueError("removal requires a known plug-in load")
-            target = f"{args.path}/EffectName/value?if_chain={args.if_chain}&func_id={args.tag}"
+            target = f"{args.path}/EffectName/value?{guards}&func_id={args.tag}"
             conn.sock.settimeout(args.timeout)
             stage = "confirmation after SET (outcome unknown)"
             reply = request(conn, "set", target, args.timeout, json.dumps(args.value),
                             tagged_errors_only=True)
             if reply is None:
                 return 1
-            if reply["parameters"].get("if_chain") != args.if_chain:
+            if (reply["parameters"].get("if_chain") != args.if_chain
+                    or ("if_plugin" in reply["parameters"]) != (args.replace_load is not None)
+                    or reply["parameters"].get("if_plugin") != args.replace_load):
                 raise ValueError("invalid chain SET reply")
             if "error" in reply:
                 error = reply["error"]
@@ -345,6 +361,7 @@ def cmd_chain(conn, args):
                 raise ValueError("invalid chain SET echo")
             after = chain_snapshot(conn, args, args.tag + 2)
             if (after["NativeChainId"] == args.if_chain or after["EffectName"] != args.value
+                    or after["PluginLoadId"] == args.replace_load
                     or after["RecordPreEffects"] != snapshot["RecordPreEffects"] or after["Status"]):
                 raise ValueError("chain readback did not confirm the requested edit")
             snapshot = after
@@ -1148,7 +1165,7 @@ def main(argv=None) -> int:
                    help="daemon port (client default 4711, stock mixer 4710)")
     p.add_argument("--timeout", type=float,
                    help="reply timeout in seconds (default 1, 2 for engine edits)")
-    p.set_defaults(plugin=False, if_plugin=None, chain=False, if_chain=None)
+    p.set_defaults(plugin=False, if_plugin=None, chain=False, if_chain=None, replace_load=None)
     sub = p.add_subparsers(dest="verb", required=True)
     s = sub.add_parser("set", allow_abbrev=False, help="set PATH VALUE")
     set_guard = s.add_mutually_exclusive_group()
@@ -1156,6 +1173,8 @@ def main(argv=None) -> int:
                            help="require this PluginLoadId for an input NormalizedValue and print readback")
     set_guard.add_argument("--if-chain", action="append", metavar="ID",
                            help="use this NativeChainId to add an exact title or remove with an empty value")
+    s.add_argument("--replace-load", action="append", metavar="ID",
+                   help="with --if-chain, replace this PluginLoadId with a different title")
     s.add_argument("path")
     s.add_argument("value")
     g = sub.add_parser("get", allow_abbrev=False, help="get PATH")
@@ -1283,9 +1302,17 @@ def main(argv=None) -> int:
         except ValueError:
             p.error("expected one integer func_id")
 
+        if any(key.lower().replace("-", "_") == "replace_load" for key in params):
+            p.error("replacement requires --if-chain and --replace-load")
         if any(key.lower().startswith("if_chain") and key != "if_chain" for key in params):
             p.error("expected if_chain for a native chain SET")
         if args.verb == "set":
+            if args.replace_load is not None:
+                if not args.if_chain or len(args.replace_load) != 1 or not args.value:
+                    p.error("replacement requires --if-chain, one --replace-load and a new title")
+                args.replace_load, = args.replace_load
+                if not NATIVE_ID.fullmatch(args.replace_load):
+                    p.error("expected a PluginLoadId of 32 lowercase hex digits")
             guards = [(key, value) for key in ("if_plugin", "if_chain")
                       for value in (getattr(args, key) or []) + params.get(key, [])]
             if len(guards) > 1:
