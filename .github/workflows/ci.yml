@@ -65,11 +65,12 @@ jobs:
               - 'console-rs/**'
               # ua-engine's tests load the shipped device maps
               - 'mixer-engine/device_maps/**'
-              # Monitor encoders use the daemon's model descriptors and
-              # round-trip commands through its Python converter.
+              # Monitor encoders use the daemon's model descriptors.
               - 'devices/*.json'
-              - 'mixer-engine/hardware.py'
-              - 'mixer-engine/model_features.py'
+              # Paired Console checks include the CLI and the Python mixer.
+              - 'tools/oa-daemon-client.py'
+              - 'mixer-engine/*.py'
+              - 'mixer-engine/tests/{fake_hw_daemon,synthetic_native*}.py'
             webview:
               - *workflow
               - 'console-rs/Cargo.lock'
@@ -215,6 +216,11 @@ jobs:
         run: cargo build --workspace --all-targets --locked
       - name: Test
         run: cargo test --workspace --locked
+      - name: Paired Console layouts and original mixer shortcuts
+        run: |
+          CONSOLE_RESOURCES="$PWD/tools/drive/fixtures/panel" \
+            tools/drive/suite.sh "$PWD/target/debug/uaconsole" \
+            tools/drive/scripts/shared-*.txt tools/drive/scripts/interaction.txt
       - name: clippy -D warnings (oa-assets, oa-setup)
         run: cargo clippy -p oa-assets -p oa-setup --all-targets --locked -- -D warnings
       - name: webview feature (plugin-ui, uaconsole)

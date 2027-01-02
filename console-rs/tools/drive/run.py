@@ -6,7 +6,8 @@
                       [--native-slots] [--specs] [--pipewire-fixture] [--keep]
                       [--layout LAYOUT] [--device-index INDEX] [--panel-fixture | --front-panel]
 
-`tools/drive/suite.sh [BIN]` runs every script in scripts/, with the flags of its `#: ` line.
+`tools/drive/suite.sh [BIN [SCRIPT ...]]` uses each script's `#: ` flags.
+Without SCRIPT it runs every script in scripts/.
 
 SCRIPT is a `uaconsole --drive` script (crates/uaconsole/src/drive.rs). Lines starting with
 `#! ` are assertions on the daemon log, run after the script:
@@ -29,6 +30,7 @@ Exit 0 when the script ran and every assertion held. The daemon log is printed o
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -88,8 +90,14 @@ def main():
                     help="give uaconsole the synthetic panel specs (fixtures/specs), drawn as wireframes")
     ap.add_argument("--pipewire-fixture", action="store_true",
                     help="the daemon serves the synthetic pw-dump (mixer-engine/tests/fixtures) as PipeWire")
+    ap.add_argument("--script-options", action="store_true",
+                    help="include the options in the first #: directive")
     a = ap.parse_args()
-    checks = [l[3:].split() for l in a.script.read_text().splitlines() if l.startswith("#! ")]
+    lines = a.script.read_text().splitlines()
+    if a.script_options:
+        options = next((line[3:] for line in lines if line.startswith("#: ")), "")
+        a = ap.parse_args([*shlex.split(options), *sys.argv[1:]])
+    checks = [l[3:].split() for l in lines if l.startswith("#! ")]
     native = [(float(c[1]), float(c[2])) for c in checks if c[0] == "native"]
     checks = [c for c in checks if c[0] != "native"]
     if bool(a.native_edit) != bool(native):

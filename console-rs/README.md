@@ -208,9 +208,20 @@ python3 tools/oa-daemon-client.py --port 4710 set --if-chain '<fresh NativeChain
     /devices/0/inputs/0/RecordPreEffects/value true
 ```
 
-The paired [chain test](tools/drive/scripts/shared-chain.txt) runs both
-layouts on one simulated x4. It checks changes in both directions,
-parameter edits on the same load and release. It does not measure audio.
+The [paired checks](tools/drive/scripts/shared-chain.txt) run both layouts
+on the same simulated x4. The panel runs without imported assets. The other
+window uses a synthetic resource set. CI checks monitor state, CLI edits,
+changes from each window on the same plug-in and its removal. These tests
+exercise interaction and state updates. They do not measure audio.
+
+Run them alongside the original mixer's [shortcut checks](tools/drive/scripts/interaction.txt)
+after building `uaconsole` in this directory.
+
+```sh
+CONSOLE_RESOURCES="$PWD/tools/drive/fixtures/panel" \
+  tools/drive/suite.sh "$PWD/target/debug/uaconsole" \
+  tools/drive/scripts/shared-*.txt tools/drive/scripts/interaction.txt
+```
 
 The [Twin MkII DUO observer](../docs/twin-panel-observer.md) is read-only
 over TCP in both layouts, even with `--writes`. The optional Linux
@@ -348,12 +359,15 @@ a spare port, never a daemon or engine that drives real hardware.
 
 ### Tests in CI
 
-The `console-rs` job of `.github/workflows/ci.yml` (see `.github/CI.md`) runs on every change
-under `console-rs/` or `mixer-engine/device_maps/`:
+The [Console job](../.github/workflows/ci.yml) runs for Console changes,
+device maps and descriptors, the daemon CLI, mixer Python modules and the
+simulated mixer used by the paired checks.
 
 - `cargo build --workspace --all-targets --locked` and `cargo test --workspace --locked` on
   Ubuntu. These must pass. Keep `Cargo.lock` committed and current. The default build needs no
   system packages.
+- The paired layouts and mixer shortcuts run the built Console headlessly with
+  Python 3 and synthetic resources. No graphical session or hardware is required.
 - `cargo fmt --check` for the crates that follow `rustfmt.toml` (today `oa-assets`) and
   `cargo clippy -- -D warnings` for `oa-assets` and `oa-setup`. The rest of the workspace is not
   rustfmt- or clippy-clean yet; format a crate with `cargo fmt -p <crate>` before adding it.
