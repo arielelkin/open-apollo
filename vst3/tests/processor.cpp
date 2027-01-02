@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "../channel.h"
 #include "base/source/fstreamer.h"
+#include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "pluginterfaces/vst/ivstprefetchablesupport.h"
 #include "pluginterfaces/vst/vstpresetkeys.h"
@@ -21,12 +23,16 @@
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
-static void check(bool ok, int line = __builtin_LINE()) {
+static void check(bool ok, int line = __builtin_LINE(), const char* file = __builtin_FILE()) {
     if (!ok) {
-        std::fprintf(stderr, "processor.cpp:%d failed\n", line);
+        std::fprintf(stderr, "%s:%d failed\n", file, line);
         std::abort();
     }
 }
+
+#ifdef OA_EDITOR
+#include "editor.h"
+#endif
 
 constexpr ParamID outputPath = 0x1000, dspLimit = 0x1001;
 
@@ -226,6 +232,29 @@ static int run(const char* path, const std::string& name, int listener) {
     check(VST3::UID(cid) == VST3::UID(0x608F6773, 0x17E346A1, 0xACBC85EE, 0x504DDD89));
     auto controller = factory.createInstance<IEditController>(cid);
     check(controller && controller->initialize(nullptr) == kResultOk);
+#ifdef OA_EDITOR
+    // A host may set its DPI before attaching an X11 window or supplying a frame.
+    {
+        auto view = owned(controller->createView(ViewType::kEditor));
+        FUnknownPtr<IPlugViewContentScaleSupport> scale(view);
+        check(view && scale);
+        auto dimensions = [&](int width, int height) {
+            ViewRect size;
+            check(view->getSize(&size) == kResultOk && size.getWidth() == width && size.getHeight() == height);
+        };
+        dimensions(820, 304);
+        check(scale->setContentScaleFactor(2.f) == kResultTrue);
+        dimensions(1640, 608);
+        check(scale->setContentScaleFactor(0.f) != kResultTrue);
+        dimensions(1640, 608);
+        check(scale->setContentScaleFactor(4.f) == kResultTrue);
+        dimensions(2460, 912);
+        check(scale->setContentScaleFactor(1.25f) == kResultTrue);
+        dimensions(1025, 380);
+        check(scale->setContentScaleFactor(1.f) == kResultTrue);
+        dimensions(820, 304);
+    }
+#endif
     FUnknownPtr<IAudioProcessor> processor(component);
     FUnknownPtr<IPrefetchableSupport> prefetch(component);
     PrefetchableSupport preference = kIsYetPrefetchable;
@@ -233,6 +262,10 @@ static int run(const char* path, const std::string& name, int listener) {
     check(preference == kIsNeverPrefetchable);
     for (unsigned i = 0; i < initial.size(); ++i)
         check(controller->getParamNormalized(ids[i]) == initial[i]);
+#ifdef OA_EDITOR
+    if (const char* display = std::getenv("OA_EDITOR_TEST_DISPLAY"))
+        testEditor(*controller, display);
+#endif
     verify(*component, *controller, initial);
     for (int32 i : {12, 13}) {
         ParameterInfo info{};

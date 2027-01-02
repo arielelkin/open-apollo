@@ -58,10 +58,19 @@ static bool readSettings(IBStream* stream, Settings& state, bool& released) {
     return true;
 }
 
+#if OA_EDITOR
+IPlugView* makePanel(EditController*);
+#endif
+
 class Controls final : public EditController {
 public:
     bool suspended = false;
     static FUnknown* make(void*) { return static_cast<IEditController*>(new Controls); }
+#if OA_EDITOR
+    IPlugView* PLUGIN_API createView(FIDString name) override {
+        return name && std::strcmp(name, ViewType::kEditor) == 0 ? makePanel(this) : nullptr;
+    }
+#endif
     tresult PLUGIN_API initialize(FUnknown* context) override {
         auto result = EditController::initialize(context);
         if (result != kResultOk)

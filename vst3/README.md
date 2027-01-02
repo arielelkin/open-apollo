@@ -30,10 +30,9 @@ That requires a matching owner, an authorized processor and a measured return.
 
 ## Build the optional 1176LN VST3 client
 
-The Linux target builds a mono processor and controller for the host's
+The Linux target builds a mono processor and controller with the host's
 generic parameter view. It uses the shared queue and the existing 1176
-session protocol. It includes no device owner, DSP implementation or
-custom editor.
+session protocol. It includes no device owner or DSP implementation.
 
 At 48 kHz, activating the real-time client can connect to a running
 compatible owner in the user's session. Bypass keeps the stream connected
@@ -60,6 +59,25 @@ It disables SDK plug-in links and post-build module loading. The
 home and runtime directory. It reserves a unique synthetic peer before
 enabling connections and checks automation, latency, queue traffic,
 project recall and two inserts in series. It does not test hardware.
+
+For the Open Apollo graphical editor, add `-DOPEN_APOLLO_EDITOR=ON`.
+It needs a host with X11 embedding and a VST3 Linux run loop,
+Cairo and XCB development files,
+and Rust with the locked `console-rs` dependencies cached for offline
+builds. To reuse an existing release build, set `OA_PANEL_ARCHIVE` to
+the absolute path of its `liblegacy_panel_ffi.a`. The bridge uses the
+same panel library as Console. With matching local artwork, the editor
+opens in Original. Otherwise it opens in Open Apollo. Switch views in
+Options → Appearance. Both use the same device and DSP owner.
+
+The editor build adds scaling checks to `processor-state`. For the X11
+interaction checks, run the following with a disposable display. This
+uses the built-in panel regardless of installed artwork.
+
+```sh
+xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp' \
+    sh -c 'OA_EDITOR_TEST_DISPLAY="$DISPLAY" ctest --test-dir build/1176 -R processor-state --output-on-failure'
+```
 
 The client sources are GPL-2.0-only. The pinned Steinberg SDK components
 use the MIT license. Keep [the SDK notice](VST3-SDK-LICENSE.txt) in the
