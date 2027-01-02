@@ -1,4 +1,4 @@
-"""Strip construction requires an actual rate acknowledgement and settled clock."""
+"""Strip construction requires a queued rate acknowledgement and a locked clock."""
 import csrc
 import khost
 
@@ -9,14 +9,17 @@ def test_rate_gate_matches_clock_ack_and_avoids_reads_when_disconnected():
 #define ua_write(ua, reg, val) ((void)0)
 #define ua_audio_clock_written(ua, idx) ((void)0)
 static bool post_start_clock = true, rate_ack_real = true;
-struct ua_audio { bool connected; u32 sample_rate, rate_acked, rate_ack_sent, rate_index; };
+struct ua_audio {
+    bool connected, mkii_clock_confirmed;
+    u32 sample_rate, rate_acked, rate_ack_sent, rate_index;
+};
 struct pci_dev { int dev; };
 struct ua_device {
     struct mutex lock;
     atomic_t shutdown;
     struct ua_audio audio;
     struct pci_dev *pdev;
-    bool aceface_done;
+    bool aceface_done, mkii_duplex, mkii_pcm_failed;
     unsigned int num_dsps;
     struct { bool rings_allocated; } dsp[2];
 };
@@ -37,6 +40,7 @@ static int ua_dsp_ring_send_raw(struct ua_device *ua, unsigned int dsp,
     code += csrc.extract(audio, 'static unsigned int ua_rate_hz(')
     code += csrc.extract(audio, 'static int ua_audio_rate_ack_send(')
     code += csrc.extract(audio, 'static void ua_audio_post_start_clock(')
+    code += csrc.extract(audio, 'bool ua_mkii_clock_sample(')
     code += csrc.extract(audio, 'bool ua_audio_plugin_rate_ready(') + r'''
 int main(void)
 {
@@ -70,6 +74,33 @@ int main(void)
         ua_audio_post_start_clock(&ua); /* already sent, no duplicate */
     }
     assert(ua.audio.rate_ack_sent == 5 && sends == 10);
+    /* A queued DUO ACK does not establish lock. */
+    ua.mkii_duplex = true;
+    assert(!ua_audio_rate_ack_send(&ua, 48000, "cold"));
+    rate_info = 0x200;
+    assert(!ua_audio_plugin_rate_ready(&ua) && !ua.mkii_pcm_failed);
+    full = BIT(1);
+    assert(ua_audio_rate_ack_send(&ua, 48000, "before lock") == -ENOSPC);
+    assert(!ua.audio.mkii_clock_confirmed && !ua_audio_plugin_rate_ready(&ua));
+    full = 0;
+    assert(!ua_audio_rate_ack_send(&ua, 48000, "new"));
+    rate_info = 0x200;
+    assert(!ua_audio_plugin_rate_ready(&ua) && !ua.mkii_pcm_failed);
+    rate_info = 0x201;
+    assert(ua_audio_plugin_rate_ready(&ua) && ua.audio.mkii_clock_confirmed);
+    /* Repeat the same ACK via the mixer while a prepared stream can start. */
+    assert(!ua_audio_rate_ack_send(&ua, 48000, "repeat"));
+    assert(ua.audio.mkii_clock_confirmed && !ua.mkii_pcm_failed);
+    rate_info = 0x200;
+    assert(!ua_audio_plugin_rate_ready(&ua) && ua.mkii_pcm_failed);
+    /* A partial repeat blocks START even before the next clock sample. */
+    ua.mkii_pcm_failed = false;
+    full = BIT(1);
+    assert(ua_audio_rate_ack_send(&ua, 48000, "after lock") == -ENOSPC);
+    assert(ua.mkii_pcm_failed && !ua.audio.rate_acked);
+    full = 0;
+    assert(!ua_audio_rate_ack_send(&ua, 48000, "new"));
+    assert(ua.mkii_pcm_failed);
     unsigned int before=reads;
     ua.shutdown.counter=1;
     assert(!ua_audio_plugin_rate_ready(&ua) && reads==before);

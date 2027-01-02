@@ -44,6 +44,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   inputs have a live Input Strip in `dsp_state`; `--virtual` still forces every pair,
   `--no-virtual` none, `--dsp-state FILE` reads a saved copy. On the x4 both pairs pass audio
   at unity, left and right apart.
+- Driver support for [Twin MkII DUO analog duplex](driver/TWIN-MKII.md)
+  at 48 kHz on a selected native Thunderbolt 2 endpoint. Capture and playback
+  have independent ALSA start positions on the shared transport.
 
 ### Changed
 - Plug-in mapper: a map's latency is what the plug-in reports at mapping time (UA's host asks

@@ -131,6 +131,7 @@ Talkback audio routing, virtual/monitor loopback, parts of the console (see [con
 | Apollo x16 / Gen 2 | Needs Testing |
 | Apollo x16D | Needs Testing |
 | Apollo Twin X / Gen 2 | **Gen 2 Duo partially verified** — playback, Mic 1 capture and direct monitoring at 48 kHz with `input_strips=1` (after a power cycle with the driver loaded). Gen 1, other rates and digital I/O untested. |
+| Apollo Twin MkII DUO | [Opt-in ALSA profile](driver/TWIN-MKII.md) for a device already enumerated over native Thunderbolt 2. One DUO passed a capture-first 48 kHz analog duplex check on a related build. The current admission checks have host coverage only. |
 | Apollo Solo (Thunderbolt) | Needs Testing |
 | Apollo 8P (original) | Needs Testing |
 | Arrow | Needs Testing |
