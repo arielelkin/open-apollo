@@ -71,7 +71,7 @@ def session(client, observer, local, monkeypatch):
             return [dict(path=PATH, data=True), receipt]
 
         server = Server.__new__(Server)
-        server.sock, server.commands, server.reply = local, [], reply
+        server.sock, server.commands, server.reply = local.dup(), [], reply  # Server closes its listener.
         argv = ["--engine-socket", local.getsockname(), "panel", "--json", *options]
         with ThreadPoolExecutor(1) as pool:
             worker = pool.submit(server.run)
@@ -957,3 +957,179 @@ def test_link_confirmation(session, pair, observer, capsys, case):
     assert code == int(result != "confirmed")
     snapshot = dict.fromkeys(STEREO, target) if not code else {}
     assert json.loads(capsys.readouterr().out) == dict(device="0", result=result, snapshot=snapshot)
+
+
+MONITOR = "/devices/0/inputs/0/InputMonitoring/value"
+INPUT_MUTE = "/devices/0/inputs/0/MonitorMute/value"
+DIRECT = "/devices/0/inputs/0/DirectMonitor/value"
+SENDS = " gain1 lowcut1 phase1 monitor1 imute1 gain2 lowcut2 phase2 monitor2 imute2"
+IDLE = SENDS.replace(" monitor1", " source1 link1 monitor1").replace(" monitor2", " source2 monitor2")
+
+
+@pytest.fixture
+def sends(pair, observer):
+    state = observer.state
+    for i in range(2):
+        for name, key in (("InputMonitoring", "monitor"), ("MonitorMute", "imute")):
+            path = f"/devices/0/inputs/{i}/{name}"
+            state.add_runtime_property(path, dict(type="bool", readonly=True, value=False))
+            state.get_prop_dict(path).update(panel_session=True, panel_action=f"{key}{i + 1}")
+    pair["value"] = NONCE + MIXER + IDLE
+    return pair
+
+
+def test_engine_monitoring_passive(session, sends, observer, capsys):
+    sends["value"] = ""
+
+    def change(tag):
+        if tag == 1 and observer.state.get_prop_dict(PATH)["value"] is True:
+            observer.state.get_prop_dict(INPUT_MUTE)["value"] = True
+        return []
+
+    code, commands = session("--watch", after_get=change)
+    assert code == 1  # EOF
+    snapshot, update = map(json.loads, capsys.readouterr().out.splitlines())
+    assert snapshot["snapshot"][DIRECT] == "off"
+    assert MONITOR not in snapshot["snapshot"] and INPUT_MUTE not in snapshot["snapshot"]
+    assert snapshot["session"][MONITOR] is snapshot["session"][INPUT_MUTE] is False
+    assert update["session"] == {INPUT_MUTE: True}
+    assert all(c.startswith(("get ", "subscribe ")) for c in commands)
+
+
+@pytest.mark.parametrize("path,update", [
+    (MONITOR, {"panel_readback": True}), (INPUT_MUTE, {"panel_session": 1}),
+    (INPUT_MUTE, {"panel_session": False}), (INPUT_MUTE, {"readonly": 1}),
+    (MONITOR, {"type": "string"}), (INPUT_MUTE, {"value": 0}),
+    (MONITOR, {"panel_action": "monitor2"}), (DIRECT, {"panel_session": True}),
+    (DIRECT, {"value": "unknown"}), (DIRECT, {"value": "on"}),
+    (DIRECT, {"panel_readback": False}), (DIRECT, {"readonly": False}),
+    ("/devices/0/PanelControls", {"value": NONCE + MIXER + IDLE.replace(" imute1", "")}),
+    ("/devices/0/PanelControls", {"value": NONCE + MIXER + IDLE.replace(" phase1", "")}),
+    ("/devices/0/PanelControls", {"value": NONCE + MIXER + IDLE.replace("monitor1 imute1", "imute1 monitor1")}),
+])
+def test_engine_monitoring_rejects_bad_offer(session, sends, observer, capsys, path, update):
+    observer.state.get_prop_dict(path).update(update)
+    code, commands = session("--set-preamp", "1", "monitoring", "on")
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+def remove_peer_session(observer, sends):
+    device = observer.state.root["children"]["devices"]["children"]["0"]
+    props = device["children"]["inputs"]["children"]["1"]["properties"]
+    del props["InputMonitoring"], props["MonitorMute"]
+    sends["value"] = sends["value"].replace(" monitor2 imute2", "")
+
+
+@pytest.mark.parametrize("case", ["on", "unknown", "alias", "child", "marker"])
+def test_engine_monitoring_mixed_routes(session, sends, observer, capsys, case):
+    remove_peer_session(observer, sends)
+    device = observer.state.root["children"]["devices"]["children"]["0"]
+    if case == "alias":
+        device["properties"]["inputs/0/DirectMonitor"] = dict(type="string", readonly=True,
+                                                              panel_readback=True, value="on")
+    elif case == "child":
+        device["children"]["inputs/0"] = {}
+    elif case == "marker":
+        device["properties"]["Other"] = dict(panel_readback=1)
+    else:
+        observer.state.get_prop_dict("/devices/0/inputs/1/DirectMonitor")["value"] = case
+    code, commands = session("--set-preamp", "1", "monitoring", "on")
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("field", ["monitoring", "mute"])
+def test_legacy_has_no_monitoring_action(session, pair, capsys, field):
+    code, commands = session("--set-preamp", "1", field, "on")
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("case", [
+    "enable", "disable", "mute", "unmute", "silent", "muted", "wrong", "peer", "lost", "relay", "late",
+    "silent-link", "muted-source", "mixed-peer",
+])
+def test_engine_monitoring_confirmation(session, sends, observer, capsys, case):
+    state = observer.state
+    if case == "mixed-peer":
+        remove_peer_session(observer, sends)
+    mute = case in ("mute", "unmute", "silent", "silent-link")
+    path = INPUT_MUTE if mute else MONITOR
+    target = case not in ("disable", "unmute")
+    if case in ("disable", "mute", "unmute"):
+        state.get_prop_dict(MONITOR)["value"] = True
+    if case in ("disable", "mute"):
+        state.get_prop_dict(DIRECT)["value"] = "on"
+        sends["value"] = NONCE + MIXER + SENDS
+    if case in ("muted", "unmute", "muted-source"):
+        state.get_prop_dict(INPUT_MUTE)["value"] = True
+    direct = "off" if case in ("disable", "mute", "silent", "muted", "silent-link", "muted-source") else "on"
+    params = dict(PARAMS, expected=json.dumps(not target), next_panel=NEXT)
+
+    def pulse(tick):
+        state.get_prop_dict("/MeterPulse")["value"] = tick
+        return [dict(path="/MeterPulse/value", data=tick)]
+
+    def applied():
+        state.get_prop_dict(path)["value"] = target
+        state.get_prop_dict(DIRECT)["value"] = direct
+        sends["value"] = NEXT + MIXER + (IDLE if direct == "off" or case == "relay" else SENDS)
+        if case == "wrong":
+            state.get_prop_dict(DIRECT)["value"] = "off"
+        elif case == "peer":
+            state.get_prop_dict("/devices/0/inputs/1/MonitorMute")["value"] = True
+        elif case == "silent-link":
+            sends["value"] = sends["value"].replace(" link1", "")
+        elif case == "muted-source":
+            sends["value"] = sends["value"].replace(" source2", "")
+        elif case == "mixed-peer":
+            state.get_prop_dict("/devices/0/inputs/1/DirectMonitor")["value"] = "on"
+            sends["value"] = sends["value"].replace(" monitor2 imute2", "")
+        elif case == "lost":
+            sends["value"] = sends["value"].replace(" monitor2 imute2", "")
+        return [dict(path=path, data=target, parameters=params), *pulse(2)]
+
+    success = case in ("enable", "disable", "mute", "unmute", "silent", "muted")
+
+    def after_get(tag):
+        if tag == 3 and (success or case == "late"):
+            if case == "late":
+                state.get_prop_dict(DIRECT)["value"] = "unknown"
+            return pulse(3)
+        return []
+
+    code, commands = session("--set-preamp", "1", "mute" if mute else "monitoring", "on" if target else "off",
+                             receipt=applied, after_get=after_get)
+    assert [c for c in commands if c.startswith("set ")] == [
+        f"set {path}?if_panel={NONCE}&expected={params['expected']}&until_ns=125000000000&func_id=2 {json.dumps(target)}"]
+    result = "confirmed" if success else "unknown"
+    assert code == int(result != "confirmed")
+    snapshot = {path: target, DIRECT: direct} if not code else {}
+    captured = capsys.readouterr()
+    assert "heartbeat stopped" not in captured.err
+    assert json.loads(captured.out) == dict(device="0", result=result, snapshot=snapshot)
+
+
+def test_engine_monitoring_link_roundtrip(session, sends, observer, capsys):
+    state = observer.state
+    for path in (MONITOR, INPUT_MUTE):
+        state.get_prop_dict(path)["value"] = True
+
+    def pulse():
+        prop = state.get_prop_dict("/MeterPulse")
+        prop["value"] += 1
+        return [dict(path="/MeterPulse/value", data=prop["value"])]
+
+    def applied():
+        for path in STEREO:
+            state.get_prop_dict(path)["value"] = linked
+        sends["value"] = successor + MIXER + (" link1" if linked else IDLE)
+        params = dict(PARAMS, if_panel=nonce, expected=json.dumps(not linked), next_panel=successor)
+        return [dict(path=STEREO[0], data=linked, parameters=params), *pulse()]
+
+    for linked, nonce, successor in ((True, NONCE, NEXT), (False, NEXT, "c" * 32)):
+        code, commands = session("--set-preamp", "1", "link", "on" if linked else "off",
+                                 receipt=applied, after_get=lambda tag: pulse() if tag == 3 else [])
+        assert code == 0 and sum(c.startswith("set ") for c in commands) == 1
+        assert json.loads(capsys.readouterr().out)["snapshot"] == dict.fromkeys(STEREO, linked)

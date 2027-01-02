@@ -34,6 +34,9 @@ from 10 to 65 dB in whole-dB steps on the channel's current source. Use
 --set-preamp CHANNEL lowcut|phase|pad on|off for a switch setting or
 --set-preamp CHANNEL source mic|line for the rear input source.
 Use --set-preamp CHANNEL link on|off on the first input of an offered pair.
+Use --set-preamp CHANNEL monitoring|mute on|off for direct monitoring.
+Input mute affects only the direct monitor path and never the recording.
+Panel JSON separates session choices in "session" from measured DirectMonitor.
 
 The daemon speaks NUL-terminated messages: commands are text
 ("set <path> <value>"), replies and pushes are JSON {"path":..., "data":...}.
@@ -367,7 +370,9 @@ PREAMP = ("Gain", "48V", "Pad", "LowCut", "Phase", "HiZ")
 OUTPUT = ("CRMonitorLevel", "Mute", "DimOn", "MixToMono", "SelectedOnFront")
 METER = ("MeterLevel", "MeterPeakLevel", "MeterClip", "Clip")
 PANEL_DEVICE = ("FrontPanelFocus", "AltMonSelection", "DirectMonitor")
-PANEL_INPUT = ("DirectMonitor",)
+SESSION_FIELDS = {"monitoring": ("InputMonitoring", "monitor"), "mute": ("MonitorMute", "imute")}
+SESSION_PROPS = tuple(name for name, _ in SESSION_FIELDS.values())
+PANEL_INPUT = ("DirectMonitor",) + SESSION_PROPS
 PANEL_PREAMP = ("GainTapered",)
 PANEL_OUTPUT = ("CRMonitorLevelTapered",)
 PANEL_TIMEOUT = 1.0
@@ -430,6 +435,15 @@ def panel_values(tree, base, meters, *, root=None):
                 continue
             prop = props[key]
             if observer:
+                if key in SESSION_PROPS:
+                    if "panel_session" not in prop:
+                        continue
+                    if (prop["panel_session"] is not True or "panel_readback" in prop
+                            or prop.get("type") != "bool" or prop.get("readonly") is not True
+                            or type(prop.get("value")) is not bool):
+                        raise ValueError(f"invalid input monitoring setting at {prefix}/{key}")
+                    values[f"{prefix}/{key}/value"] = prop["value"]
+                    continue
                 marker = prop.get("panel_readback", False)
                 if type(marker) is not bool:
                     raise ValueError(f"invalid panel_readback marker at {prefix}/{key}")
@@ -568,19 +582,26 @@ def engine_actions(root):
     outputs = root["children"]["devices"]["children"]["0"]["children"]["outputs"]["children"]
     if any(not re.fullmatch(r"0|[1-9][0-9]*", index) for index in outputs):
         raise ValueError("invalid output index")
-    # Check every returned action tag, including aliases outside the expected
-    # preamp paths.
+    # Flattened aliases can shadow a measurement even without an action tag.
+    def entries(group):
+        for name, entry in group.items():
+            if not name or "/" in name:
+                raise ValueError("invalid mixer path")
+            yield name, entry
+
     def marked(node, prefix):
-        for name, prop in node.get("properties", {}).items():
+        for name, prop in entries(node.get("properties", {})):
+            if type(prop.get("panel_readback", False)) is not bool:
+                raise ValueError("invalid panel_readback marker")
+            if "panel_session" in prop and (name not in SESSION_PROPS or "panel_action" not in prop):
+                raise ValueError("invalid input session marker")
             if "panel_action" in prop:
                 yield (*prefix, name), prop["panel_action"]
-        for name, child in node.get("children", {}).items():
+        for name, child in entries(node.get("children", {})):
             yield from marked(child, (*prefix, name))
 
     actions = {}
     for path, action in marked(root, ()):
-        if any(not part or "/" in part for part in path):
-            raise ValueError("invalid mixer action path")
         actions["/" + "/".join(path) + "/value"] = action
     return actions
 
@@ -628,7 +649,11 @@ def cmd_engine_output(conn, args):
         label = f"Input {key[4:]} gain"
     elif args.set_preamp:
         channel, field, _ = args.set_preamp[0]
-        label = f"Input {channel} {PREAMP_FIELDS[field][1]}"
+        if field in SESSION_FIELDS:
+            setting = "direct monitor mute" if field == "mute" else "direct monitoring"
+        else:
+            setting = PREAMP_FIELDS[field][1]
+        label = f"Input {channel} {setting}"
     else:
         label = OUTPUT_FIELDS[key][0]
     result = "unavailable"
@@ -645,7 +670,7 @@ def cmd_engine_output(conn, args):
             nonce, path, before = mute_snapshot(root, values)
         else:
             offer = output_snapshot(snapshot)
-            nonce, readings, _, eligible_preamps = offer
+            nonce, readings, _, eligible_preamps, _ = offer
             if preamp_edit and key not in eligible_preamps:
                 raise ValueError("no current offer for the requested preamp")
             path, before = readings[key]
@@ -707,6 +732,52 @@ def link_key(channel):
 
 def stereo_path(channel):
     return f"/devices/0/inputs/{channel - 1}/Stereo/value"
+
+
+def monitor_routes(inputs, channels, values, readings, eligible_keys):
+    sessions = {index for index, row in inputs.items()
+                if any("panel_session" in row.get("properties", {}).get(name, {}) for name in SESSION_PROPS)}
+    if not sessions:
+        return {}
+
+    routes = {}
+    # A reported route on a peer without session controls also blocks relays.
+    for index, row in inputs.items():
+        direct = row.get("properties", {}).get("DirectMonitor", {})
+        if not direct.get("panel_readback"):
+            continue
+        path = f"/devices/0/inputs/{index}/DirectMonitor/value"
+        if (not re.fullmatch(r"0|[1-9][0-9]*", index) or direct.get("type") != "string"
+                or direct.get("readonly") is not True or values.get(path) not in ("on", "off")):
+            raise ValueError("invalid physical direct monitoring route")
+        routes[path] = values[path]
+    if "on" in routes.values() and any(k.startswith(("source", "pad", "link")) for k in eligible_keys):
+        raise ValueError("relay offered during direct monitoring")
+
+    # Session choices survive withdrawn grants. Derive and verify the
+    # measured route on every snapshot, even for an unrelated edit.
+    for channel, lane in channels.items():
+        base = f"/devices/0/inputs/{channel - 1}"
+        props = inputs[str(channel - 1)]["properties"]
+        if str(channel - 1) not in sessions:
+            continue
+        for name, prefix in SESSION_FIELDS.values():
+            key = f"{prefix}{channel}"
+            path = f"{base}/{name}/value"
+            readings[key] = (path, values[path])
+            lane.append(key)
+        monitor = f"monitor{channel}"
+        mute = f"imute{channel}"
+        active = readings[monitor][1] and not readings[mute][1]
+        if routes.get(base + "/DirectMonitor/value") != ("on" if active else "off"):
+            raise ValueError("unconfirmed direct monitoring")
+        if monitor in eligible_keys or mute in eligible_keys:
+            required = {monitor, mute, f"gain{channel}", f"lowcut{channel}", f"phase{channel}"}
+            stereo = props["Stereo"]
+            if (not required <= eligible_keys or stereo.get("type") != "bool"
+                    or stereo.get("readonly") is not True or values.get(stereo_path(channel)) is not False):
+                raise ValueError("invalid input monitoring offer")
+    return routes
 
 
 def preamp_snapshot(tree, values, eligible):
@@ -784,10 +855,11 @@ def preamp_snapshot(tree, values, eligible):
                 raise ValueError("invalid physical LINK pair")
         readings[key] = (stereo_path(leader), linked)
         lane.append(key)
+    routes = monitor_routes(inputs, channels, values, readings, eligible_keys)
     offered = [key for channel in sorted(channels) for key in channels[channel] if key in eligible_keys]
     if not readings or list(eligible) != offered:
         raise ValueError("invalid mixer preamp offer")
-    return readings, sources
+    return readings, sources, routes
 
 
 def output_snapshot(snapshot):
@@ -799,7 +871,7 @@ def output_snapshot(snapshot):
             or grant.get("panel_backend") != "engine-v1"
             or grant.get("panel_control") is not True or grant.get("readonly") is not True
             or not re.fullmatch(r"(?:[0-9a-f]{32}(?:" + OUTPUT_GRANT + "|" + MIXER_GRANT
-                                + r"(?: (?:gain|lowcut|phase|source|pad|link)[1-9][0-9]*)*))?", grant["value"])):
+                                + r"(?: (?:gain|lowcut|phase|source|pad|link|monitor|imute)[1-9][0-9]*)*))?", grant["value"])):
         raise ValueError("invalid output offer")
     nonce, _, offer = grant["value"].partition(" ")
     profile, *keys = offer.split(" ")
@@ -836,21 +908,22 @@ def output_snapshot(snapshot):
             raise ValueError(f"invalid {role} {name} readback")
         readings[key] = (path, output_level(value) if kind == "float" else value)
     sources = None
+    routes = {}
     eligible_preamps = ()
     if mixer:
         eligible_preamps = tuple(keys[len(OUTPUT_FIELDS):])
-        preamps, sources = preamp_snapshot(tree, values, eligible_preamps)
+        preamps, sources, routes = preamp_snapshot(tree, values, eligible_preamps)
         readings.update(preamps)
     expected_actions = {path: key for key, (path, _) in readings.items()}
     if actions != expected_actions:
         raise ValueError("invalid engine output actions")
-    return nonce, readings, sources, eligible_preamps
+    return nonce, readings, sources, eligible_preamps, routes
 
 
 def confirm_output(snapshots, offer, key, target, successor):
     # The receipt is not a measurement. Re-read all measured paths, then
     # require the same grant and readings across a later pulse.
-    _, before, sources, eligible_preamps = offer
+    _, before, sources, eligible_preamps, routes = offer
     expected = before.copy()
     expected[key] = (before[key][0], target)
     snapshot = next(snapshots)
@@ -866,17 +939,24 @@ def confirm_output(snapshots, offer, key, target, successor):
         # A gain or MON edit can cross the owner's relay eligibility boundary.
         changed = {action for action in changed if not action.startswith(("source", "pad"))}
     observed = {}
-    if key.startswith("link"):
+    if key.startswith(("monitor", "imute")):
+        if ("on" in routes.values()) != ("on" in confirmation[4].values()):
+            changed = {action for action in changed if not action.startswith(("source", "pad", "link"))}
+        direct = before[key][0].rsplit("/", 2)[0] + "/DirectMonitor/value"
+        observed[direct] = confirmation[4][direct]
+        routes = {**routes, **observed}
+    elif key.startswith("link"):
         leader = int(key[4:])
         # Both snapshots require equal measured Stereo flags on the same pair.
         peer = stereo_path(leader + 1)
         observed[peer] = snapshot[1][peer]
         for channel in (leader, leader + 1):
-            changed.difference_update(f"{field}{channel}" for field in ("gain", *PREAMP_FIELDS) if field != "link")
+            changed.difference_update(f"{field}{channel}" for field in ("gain", "monitor", "imute", *PREAMP_FIELDS)
+                                      if field != "link")
     elif key not in OUTPUT_FIELDS:
         channel = int(re.search(r"[0-9]+$", key).group())
         changed.discard(link_key(channel))
-    if (changed or confirmation[:3] != (successor, expected, sources)
+    if (changed or confirmation[:3] != (successor, expected, sources) or confirmation[4] != routes
             or output_snapshot(next(snapshots)) != confirmation):
         raise ValueError("output readback changed or did not match the receipt")
     path, value = confirmation[1][key]
@@ -975,11 +1055,14 @@ def cmd_panel(conn: Conn, args) -> int:
         return 1
 
     def display(event, data):
+        session = {path: value for path, value in data.items() if path.rsplit("/", 2)[1] in SESSION_PROPS}
         if args.json:
-            print(json.dumps({"device": index,
-                              "source": "panel-readback" if observer else "daemon-cache",
-                              "hardware_observed": True if observer else None, event: data},
-                             allow_nan=False), flush=True)
+            report = {"device": index, "source": "panel-readback" if observer else "daemon-cache",
+                      "hardware_observed": True if observer else None, event: data}
+            if session:
+                report[event] = {path: value for path, value in data.items() if path not in session}
+                report["session"] = session
+            print(json.dumps(report, allow_nan=False), flush=True)
             return
         if event == "snapshot":
             title = ("Read-only hardware panel" if observer else
@@ -989,6 +1072,8 @@ def cmd_panel(conn: Conn, args) -> int:
         for path, value in data.items():
             parent, key, _ = path.rsplit("/", 2)
             shown = "?" if value is None else json.dumps(value, allow_nan=False)
+            if path in session:
+                key = "session " + key
             rows.setdefault(parent, []).append(f"{key}={shown}")
         for parent, items in rows.items():
             print(parent or "/", *items, flush=True)
@@ -1072,7 +1157,9 @@ def main(argv=None) -> int:
     action.add_argument("--set-gain", action="append", nargs=2, metavar=("CHANNEL", "DB"),
                         help="set the numbered input on its current source from 10 to 65 dB in whole-dB steps")
     action.add_argument("--set-preamp", action="append", nargs=3, metavar=("CHANNEL", "FIELD", "VALUE"),
-                        help="set source mic/line or lowcut, phase, pad or link on/off (link uses the first input of a pair)")
+                        help="set source mic/line or lowcut, phase, pad, link, monitoring or mute on/off "
+                             "(link uses the first input of a pair). Input mute affects only the direct "
+                             "monitor path and never the recording.")
     args = p.parse_args(argv)
     args.engine_edit = args.verb == "panel" and bool(args.mute or args.set_output or args.set_gain or args.set_preamp)
     if args.engine_socket is not None:
@@ -1120,8 +1207,8 @@ def main(argv=None) -> int:
         channel, field, value = args.set_preamp[0]
         if not re.fullmatch(r"[1-9][0-9]*", channel):
             p.error("expected a positive channel number")
-        if field not in PREAMP_FIELDS:
-            p.error("expected lowcut, phase, source, pad or link")
+        if field not in PREAMP_FIELDS and field not in SESSION_FIELDS:
+            p.error("expected lowcut, phase, source, pad, link, monitoring or mute")
         if field == "link" and channel[-1] in "02468":
             p.error("LINK requires the first input of a pair")
         if field == "source":
@@ -1132,7 +1219,7 @@ def main(argv=None) -> int:
             if value not in ("on", "off"):
                 p.error("expected on or off")
             args.panel_target = value == "on"
-        args.panel_key = field + channel
+        args.panel_key = (SESSION_FIELDS[field][1] if field in SESSION_FIELDS else field) + channel
     if args.verb == "panel" and args.set_output:
         if len(args.set_output) != 1:
             p.error("expected a single --set-output action")
