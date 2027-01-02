@@ -8,6 +8,7 @@
 # launcher files, and a USB
 # install's pieces; then checks that nothing is left. Running it twice, or
 # with nothing installed, is fine.
+# A managed desktop audio Console is kept, including its launcher and binary.
 #
 # Usage:
 #   sudo bash scripts/uninstall.sh [OPTIONS]
@@ -28,7 +29,7 @@
 #   --list        Print what is installed, one "KIND<TAB>ITEM" line each, and exit.
 #   -h, --help    Show this help.
 #
-# Exit status: 0 when no installed file is left (kept data aside), 1 when
+# Exit status: 0 when only intentionally kept files remain, 1 when
 # something is left (each is listed under "Check"), 2 for a bad option.
 
 set -uo pipefail
@@ -115,6 +116,12 @@ as_user() {
 user_systemctl() { as_user systemctl --user "$@" >/dev/null 2>&1; }
 
 # --- What an install leaves behind ---
+
+DESKTOP_AUDIO_RUNTIME=".local/lib/open-apollo/console"
+
+managed_desktop_console() {
+    [ -n "$USER_HOME" ] && [ -f "$USER_HOME/$DESKTOP_AUDIO_RUNTIME/.installed-by-uaconsole" ]
+}
 
 # paths_of KIND: set PATHS to the files and folders of KIND (globs expand
 # now; one that matches nothing stays literal and doesn't exist).
@@ -243,6 +250,9 @@ take_inventory() {
             fi
         done
     done
+    if managed_desktop_console; then
+        inv_add console "${USER_HOME#"$ROOT"}/$DESKTOP_AUDIO_RUNTIME"
+    fi
     return 0
 }
 
@@ -251,6 +261,7 @@ something_to_remove() {
     local k
     for k in "${INV_KIND[@]}"; do
         case "$k" in
+            console) managed_desktop_console || return 0 ;;
             firmware|data) [ "$PURGE" = 1 ] && return 0 ;;
             maps) [ "$PURGE_MAPS" = 1 ] && return 0 ;;
             dkms) [ "$KEEP_DKMS" = 1 ] || return 0 ;;
@@ -265,6 +276,9 @@ something_to_remove() {
 REMOVED=()
 remove_paths() {
     local p shown n=0
+    if [ "$1" = console ] && managed_desktop_console; then
+        return 1
+    fi
     paths_of "$1"
     for p in "${PATHS[@]}"; do
         [ -e "$p" ] || [ -L "$p" ] || continue
@@ -330,6 +344,10 @@ unload_driver() {
 # stays theirs; whatever it leaves is removed directly.
 remove_console() {
     header "Console"
+    if managed_desktop_console; then
+        info "Keeping the managed desktop audio Console"
+        return 0
+    fi
     local p present=0
     paths_of console
     for p in "${PATHS[@]}"; do
@@ -342,7 +360,7 @@ remove_console() {
     if [ -n "$DESKTOP_USER" ] && [ -f "$UACONSOLE_SH" ]; then
         as_user bash "$UACONSOLE_SH" --uninstall --prefix "$USER_HOME/.local" 2>&1 \
             | sed -e '/^$/d' -e '/── Removing uaconsole ──/d' -e '/Kept your copied Console resources/d' \
-            || warn "install-uaconsole.sh --uninstall failed; removing its files directly"
+            || warn "install-uaconsole.sh --uninstall failed"
     fi
     remove_paths console || true
     return 0
@@ -498,14 +516,19 @@ remove_firmware_and_data() {
 
 # --- Check ---
 
-# List what is still installed; 0 when no file is left (kept data aside).
+# List what is still installed; 0 when only intentionally kept files remain.
 verify() {
     header "Check"
     take_inventory
-    local i kind item left=0
+    local i kind item left=0 kept_console=0
     for i in "${!INV_KIND[@]}"; do
         kind="${INV_KIND[$i]}"
         item="${INV_ITEM[$i]}"
+        if [ "$kind" = console ] && managed_desktop_console; then
+            info "Kept (managed desktop audio Console): $item"
+            kept_console=1
+            continue
+        fi
         case "$kind" in
             maps)
                 if [ "$PURGE_MAPS" = 1 ]; then
@@ -536,7 +559,11 @@ verify() {
         esac
     done
     if [ "$left" -eq 0 ]; then
-        ok "Nothing from open-apollo is left"
+        if [ "$kept_console" = 1 ]; then
+            ok "The managed desktop audio Console remains installed"
+        else
+            ok "Nothing from open-apollo is left"
+        fi
         return 0
     fi
     fail "$left item(s) could not be removed"
@@ -598,7 +625,7 @@ main() {
     if [ "${#INV_KIND[@]}" -eq 0 ]; then
         ok "Nothing from open-apollo is installed"
     elif ! something_to_remove; then
-        ok "Nothing to remove (extracted firmware and imported art stay; --purge removes them)"
+        ok "Nothing to remove with the selected options"
     elif ! confirm; then
         info "Nothing was changed."
         return 0

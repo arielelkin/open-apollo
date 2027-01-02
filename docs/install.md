@@ -108,6 +108,15 @@ default answer and skips the power-cycle pause and the test tone. `--skip-init` 
 hardware initialization and `--no-dkms` skips the DKMS setup. Each script leaves a log of
 its run and says where at the end (see below).
 
+### Choosing the Open Apollo panel
+
+Run `bash scripts/install-uaconsole.sh --layout panel` in place of the
+ordinary Console installation command to use the self-contained panel
+from the desktop menu. It needs no UA artwork. Either view connects to
+the existing mixer. See [Choose the mixer layout](../console-rs/README.md#choose-the-mixer-layout)
+for the controls available in each view. A separately managed desktop
+installation keeps its existing launcher and update path.
+
 ### When a Thunderbolt Apollo is powered on or replaced
 
 The mixer waits for the device to finish initialization before sending saved

@@ -8,8 +8,10 @@ protocol UA's own Mixer Engine speaks.
 > **Experimental.** The mixer window and engine connection are under active development.
 > Expect missing features and rough edges.
 
-The console uses UA's art, but **open-apollo does not ship it**. uaconsole reads the art at
-run time from your own UAD Console install. See [Where the art comes from](#where-the-art-comes-from).
+Choose the built-in Open Apollo panel or the artwork layout. Both connect to
+the same mixer. The built-in panel needs no UA artwork. The artwork layout
+reads assets from your own UAD Console installation at run time.
+See [Where the art comes from](#where-the-art-comes-from).
 
 ## Install
 
@@ -33,6 +35,7 @@ The script:
 | Option | Effect |
 |---|---|
 | `--prefix DIR` | install into `DIR/bin` and `DIR/share` instead of `~/.local` |
+| `--layout panel` | make the menu entry open the built-in Open Apollo panel |
 | `--no-build` | install the binary already built in `console-rs/target/release` |
 | `--resources DIR` | copy a Console `Resources` folder to `~/.local/share/open-apollo/console-resources` |
 | `--check` | only look for the art, fonts and GPU driver; install nothing |
@@ -64,11 +67,9 @@ bash scripts/setup.sh          # from the repository root; --demo: simulated ins
    python3 mixer-engine/ua_mixer_daemon.py
    ```
 
-2. Open the console in any of these ways:
-   - the **Open Apollo Console** menu entry, which runs `uaconsole --writes`: the console
-     controls your Apollo;
-   - the `uaconsole` command, which shows the mixer and changes nothing until you turn on
-     Settings › WRITES (or start it with `--writes`).
+2. Open **Open Apollo Console** from the menu to control the mixer.
+   Run `uaconsole` to start with engine writes disabled. The menu entry
+   passes `--writes` and remembers the panel choice made during installation.
 
 uaconsole connects to the local daemon on `127.0.0.1:4710` by default. To use an engine on
 another machine, pass `--engine`:
@@ -77,6 +78,45 @@ another machine, pass `--engine`:
 uaconsole --engine 192.0.2.20        # port 4710
 uaconsole --engine studio-pc.local:4710
 ```
+
+### Choose the mixer layout
+
+Run either command against an existing mixer. You can have both windows
+open on the same daemon. Opening another view needs no additional driver,
+DSP host or audio session.
+
+```bash
+uaconsole --layout panel --writes
+uaconsole --layout console
+```
+
+With no explicit choice, an ordinary window uses the artwork layout when
+its resources are available and the built-in panel otherwise. To make
+the panel the everyday view, run `bash scripts/install-uaconsole.sh --layout panel`
+from the repository root. Existing managed desktop bundles have their
+own launcher and update path. This installer leaves them intact.
+
+The panel follows the selected device's physical preamps and outputs.
+It starts on engine device 0. Use `--device-index N` to choose another
+device. A missing unit stays disconnected. Click an input to select it,
+drag or scroll a knob, or use Tab and the arrow keys. Selection inside
+the window does not send a physical focus command. A change to a knob's
+target during a gesture can end that gesture.
+
+On an ordinary mixer, the panel uses the same engine controls for monitor
+level, mute, dim, mono, strip mute and supported preamp edits as the
+artwork layout. Availability depends on the active device and its reported
+state. Inspect saved inserts in the panel. Use the artwork layout for
+ordinary mixer plug-in editing. A visible insert name alone cannot establish
+DSP processing. A headphone cue selection and a headphone volume are
+different settings. The panel only shows a level when the device reports one.
+
+The [Twin MkII DUO observer](../docs/twin-panel-observer.md) is read-only
+in both layouts, even with `--writes`. The optional Linux `panel-compat`
+build retains the existing managed Twin launch protocol and its local
+input FX editor. It requires the matching session owner. Ordinary installations
+need neither that feature nor a Twin service. Other models have been checked
+with synthetic and recorded device maps. The maps do not verify physical I/O.
 
 ## Where the art comes from
 
@@ -178,6 +218,9 @@ cargo test --workspace
 | Flag | Purpose |
 |---|---|
 | `--engine HOST[:PORT]` | Engine to connect to. The default is `127.0.0.1:4710`, the local open-apollo daemon; the port defaults to 4710. |
+| `--layout panel` | Use the self-contained controls without the Console Resources folder. |
+| `--layout console` | Request the original artwork layout explicitly. |
+| `--device-index N` | Select a device by its mixer index in the built-in panel. |
 | `--writes` | Let the console change the engine (`set`/`post`) from the start; otherwise it only reads until you turn on Settings › WRITES. The menu entry passes it. |
 | `--compact`, `--fit`, `--1to1` | Start in the compact view, or fitted / at 1:1 scale. |
 | `--mock snapshot.json`, `--preview` | Run without an engine, from a saved snapshot or the built-in preview mixer, for UI work. |

@@ -3,15 +3,17 @@
 # the current user. No root needed.
 #
 # Nothing from Universal Audio is downloaded or installed. uaconsole reads the
-# Console art at run time from your own UAD Console install; see console-rs/README.md.
+# Console art at run time from your own UAD Console install. The panel layout
+# needs no imported artwork. See console-rs/README.md.
 #
 # Usage: bash scripts/install-uaconsole.sh [options]
 #
 #   --prefix DIR      install into DIR/bin and DIR/share (default: ~/.local)
 #   --no-build        install the binary already built in console-rs/target/release
+#   --layout panel    open the artwork-free mixer from the console menu entry
 #   --resources DIR   copy a UAD Console "Resources" folder to
 #                     ~/.local/share/open-apollo/console-resources, then continue
-#   --check           only look for Console resources, fonts and a GPU driver
+#   --check           check fonts, GPU driver and, for the default layout, resources
 #   --smoke-test      after installing, render one frame offscreen (needs a GPU)
 #   --uninstall       remove what this script installed (keeps copied resources)
 #   -h, --help        show this help
@@ -47,6 +49,7 @@ CHECK_ONLY=0
 SMOKE=0
 UNINSTALL=0
 COPY_FROM=""
+PANEL_LAYOUT=0
 
 ARGS=("$@")
 while [[ $# -gt 0 ]]; do
@@ -56,6 +59,11 @@ while [[ $# -gt 0 ]]; do
             PREFIX="$2"; shift 2 ;;
         --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
         --no-build) BUILD=0; shift ;;
+        --layout)
+            [[ "${2:-}" == panel ]] || { fail "--layout needs panel"; exit 2; }
+            PANEL_LAYOUT=1; shift 2 ;;
+        --layout=panel) PANEL_LAYOUT=1; shift ;;
+        --layout=*) fail "--layout needs panel"; exit 2 ;;
         --resources)
             [[ $# -ge 2 && -n "$2" ]] || { fail "--resources needs a directory"; exit 2; }
             COPY_FROM="$2"; shift 2 ;;
@@ -78,6 +86,7 @@ else
 fi
 APPS_DIR="$DATADIR/applications"
 ICON_DIR="$DATADIR/icons/hicolor/scalable/apps"
+TWIN_MARKER="${PREFIX:-$HOME/.local}/lib/open-apollo/console/.installed-by-uaconsole"
 
 # ── Console resources ─────────────────────────────────────────────────────────
 
@@ -175,8 +184,10 @@ report_resources() {
 
     cat <<EOF
 
-      uaconsole draws the mixer with the art from UA's own UAD Console.
-      open-apollo does not include or download it. Get it from your own install:
+      With no resources, uaconsole opens the artwork-free panel. To select the
+      panel directly, run uaconsole --layout panel.
+
+      To use the Console artwork layout, get the art from your own install:
 
       1. Run the setup wizard (open-apollo-setup), or import it yourself from the
          folder that holds Windows' C:\ (a Windows partition, a VM disk) or a Wine prefix:
@@ -316,6 +327,11 @@ install_files() {
         fail "No built binary at $bin. Run without --no-build."
         exit 1
     fi
+    if [[ "$PANEL_LAYOUT" == 1 && "$BUILD" == 0 ]] &&
+        ! "$bin" --layout panel --help >/dev/null 2>&1; then
+        fail "The existing binary cannot open --layout panel. Run without --no-build."
+        exit 1
+    fi
 
     header "Installing"
     install -Dm755 -- "$bin" "$BINDIR/uaconsole"
@@ -330,6 +346,8 @@ install_files() {
 
     install -Dm644 -- "$CRATES/packaging/uaconsole.svg" "$ICON_DIR/uaconsole.svg"
     local exec_value icon_value line
+    local layout_args=""
+    if [[ "$PANEL_LAYOUT" == 1 ]]; then layout_args=" --layout panel"; fi
     if ! exec_value="$(desktop_exec "$BINDIR/uaconsole")"; then
         warn "Install path has characters a desktop entry cannot quote; the menu entry runs 'uaconsole' from PATH."
         exec_value=uaconsole
@@ -341,7 +359,7 @@ install_files() {
         case "$line" in
             # The menu entry is the user's mixer: it controls the Apollo.  Plain
             # uaconsole (scripts, tests) stays read-only.
-            Exec=*) printf 'Exec=%s --writes\n' "$exec_value" ;;
+            Exec=*) printf 'Exec=%s%s --writes\n' "$exec_value" "$layout_args" ;;
             Icon=*) printf 'Icon=%s\n' "$icon_value" ;;
             *) printf '%s\n' "$line" ;;
         esac
@@ -363,16 +381,27 @@ install_files() {
 smoke_test() {
     header "Smoke test"
     local out="${XDG_CACHE_HOME:-$HOME/.cache}/open-apollo/uaconsole-smoke.png"
+    local requirements="Needs Console resources and a GPU; see console-rs/README.md, Troubleshooting."
+    local -a view=()
+    if [[ "$PANEL_LAYOUT" == 1 ]]; then
+        view=(--layout panel --mock "$REPO/mixer-engine/device_maps/device_map_apollo_x4.json")
+        requirements="Needs a GPU; see console-rs/README.md, Troubleshooting."
+    fi
     mkdir -p -- "$(dirname -- "$out")"
-    if timeout 120 "$BINDIR/uaconsole" --render "$out" --scale 1; then
+    if timeout 120 "$BINDIR/uaconsole" "${view[@]}" --render "$out" --scale 1; then
         ok "Rendered a frame offscreen: $out"
     else
-        warn "Offscreen render failed (exit $?). Needs Console resources and a GPU; see console-rs/README.md, Troubleshooting."
+        warn "Offscreen render failed (exit $?). $requirements"
         return 1
     fi
 }
 
 main() {
+    # The desktop audio wrapper and the regular mixer share the binary and menu ID.
+    if [[ -f "$TWIN_MARKER" && ( "$CHECK_ONLY" != 1 || "$UNINSTALL" == 1 || -n "$COPY_FROM" ) ]]; then
+        fail "This prefix contains a managed desktop audio Console. Use --prefix to choose a separate installation."
+        exit 1
+    fi
     if [[ "$CHECK_ONLY" != 1 ]]; then
         # shellcheck source=scripts/oa-log.sh
         . "$REPO/scripts/oa-log.sh"
@@ -392,7 +421,7 @@ main() {
     fi
     if [[ "$CHECK_ONLY" == 1 ]]; then
         local rc=0
-        report_resources || rc=1
+        if [[ "$PANEL_LAYOUT" == 0 ]]; then report_resources || rc=1; fi
         report_fonts || true
         report_gpu || true
         exit "$rc"
@@ -404,7 +433,7 @@ main() {
     install_files
 
     local have_resources=1
-    report_resources || have_resources=0
+    if [[ "$PANEL_LAYOUT" == 0 ]]; then report_resources || have_resources=0; fi
     report_fonts || true
     report_gpu || true
     if [[ "$SMOKE" == 1 ]]; then
@@ -422,7 +451,11 @@ main() {
 
     header "Done"
     echo "  Start the mixer daemon:  python3 $REPO/mixer-engine/ua_mixer_daemon.py"
-    echo "  Open the console:        uaconsole   (or 'Open Apollo Console' in your menu)"
+    if [[ "$PANEL_LAYOUT" == 1 ]]; then
+        echo "  Open the console:        uaconsole --layout panel   (or 'Open Apollo Console' in your menu)"
+    else
+        echo "  Open the console:        uaconsole   (or 'Open Apollo Console' in your menu)"
+    fi
     echo "  It connects to the daemon on 127.0.0.1:4710; another engine: uaconsole --engine HOST[:PORT]"
     echo "  Remove it:               bash $REPO/scripts/install-uaconsole.sh --uninstall"
 }

@@ -177,6 +177,7 @@ run() {
         [ "${#envs[@]}" -gt 0 ] && export "${envs[@]}"
         ROOT="$R"
         USB_UNINSTALL_SH="$usb_stub"
+        UACONSOLE_SH="${CONSOLE_UNINSTALL_SH:-$UACONSOLE_SH}"
         main "$@"
     ) < /dev/null > "$tmp_dir/out" 2>&1
 }
@@ -351,6 +352,117 @@ rm -f "$state/rm_fails"
 check "a leftover makes the run exit 1" test "$rc" = 1
 check "the leftover is listed" has "$tmp_dir/out" "Still here: /etc/udev/rules.d/91-ua-apollo.rules"
 check "the rest is still removed" missing "$R/usr/src/ua_apollo-0.1.0"
+
+# ---- the full uninstaller keeps the managed desktop audio Console ----
+
+console_stub="$tmp_dir/uninstall-console.sh"
+managed_runtime="$H/.local/lib/open-apollo/console"
+managed_launcher="$H/.local/share/applications/uaconsole.desktop"
+cat > "$console_stub" <<'SH'
+#!/bin/bash
+printf 'attempted console uninstall\n'
+mkdir -p "$HOME/.local/lib/open-apollo/console"
+: > "$HOME/.local/lib/open-apollo/console/.installed-by-uaconsole"
+exit 1
+SH
+
+populate
+mkdir -p "$managed_runtime"
+touch "$managed_runtime/.installed-by-uaconsole"
+run STUB_UID=1000 -- --list
+check "inventory lists the managed desktop audio runtime" has "$tmp_dir/out" \
+    "$(printf 'console\t/home/tester/.local/lib/open-apollo/console')"
+check "inventory lists its menu entry" has "$tmp_dir/out" \
+    "$(printf 'console\t/home/tester/.local/share/applications/uaconsole.desktop')"
+check "full purge succeeds while keeping the managed Console" run CONSOLE_UNINSTALL_SH="$console_stub" -- --yes --purge
+check "the managed Console uninstaller is not invoked" hasnt "$tmp_dir/out" "attempted console uninstall"
+check "the runtime marker survives full purge" exists "$managed_runtime/.installed-by-uaconsole"
+check "the managed binary survives full purge" exists "$H/.local/bin/uaconsole"
+check "the managed menu entry survives full purge" exists "$managed_launcher"
+check "other requested files are still removed" missing "$R/usr/src/ua_apollo-0.1.0"
+check "verification reports the preserved menu entry" has "$tmp_dir/out" \
+    'Kept (managed desktop audio Console): /home/tester/.local/share/applications/uaconsole.desktop'
+check "verification acknowledges the remaining Console" has "$tmp_dir/out" \
+    'The managed desktop audio Console remains installed'
+check "verification reports the managed menu entry only as kept" hasnt "$tmp_dir/out" \
+    'Removed /home/tester/.local/share/applications/uaconsole.desktop'
+
+populate
+check "full uninstall succeeds when the Console becomes managed before fallback" \
+    run CONSOLE_UNINSTALL_SH="$console_stub" -- --yes
+check "the delegated uninstall failed" has "$tmp_dir/out" 'install-uaconsole.sh --uninstall failed'
+check "fallback keeps the managed binary" exists "$H/.local/bin/uaconsole"
+check "fallback keeps the managed menu entry" exists "$managed_launcher"
+
+# ---- regular console install and uninstall, with a stub release binary ----
+
+console="$tmp_dir/console"
+prefix="$console/user prefix"
+entry="$prefix/share/applications/uaconsole.desktop"
+resources="$console/home/.local/share/open-apollo/console-resources"
+mkdir -p "$console"/{bin,home,target/release,art/appearance}
+touch "$console/art/appearance/Appearance.json"
+for tool in bash chmod cp cut dirname du install mkdir mv rm sed timeout; do
+    ln -s "$(command -v "$tool")" "$console/bin/$tool"
+done
+cat > "$console/bin/cargo" <<'SH'
+#!/bin/bash
+[[ "$1" == metadata ]] || exit 1
+printf '{"target_directory":"%s/target"}\n' "$CONSOLE_FIXTURE"
+SH
+cat > "$console/target/release/uaconsole" <<'SH'
+#!/bin/bash
+if [[ "$*" == "--layout panel --help" ]]; then
+    [[ ! -e "$CONSOLE_FIXTURE/legacy" ]]
+    exit $?
+fi
+printf '%s\n' "$@" > "$CONSOLE_FIXTURE/smoke-args"
+SH
+chmod +x "$console/bin/cargo" "$console/target/release/uaconsole"
+
+run_console() {
+    env -i PATH="$console/bin" HOME="$console/home" USER=tester OA_NO_LOG=1 \
+        CONSOLE_FIXTURE="$console" bash "$PROJECT_DIR/scripts/install-uaconsole.sh" \
+        --no-build --prefix "$prefix" "$@" > "$console/out" 2>&1
+}
+
+check "panel check passes without imported artwork" run_console --check --layout panel
+check "panel check leaves the prefix alone" missing "$prefix"
+touch "$console/legacy"
+legacy_console() {
+    ! run_console --layout panel && has "$console/out" 'Run without --no-build'
+}
+check "an old --no-build binary cannot install a broken panel launcher" legacy_console
+check "failed layout preflight preserves the prefix" missing "$prefix"
+rm "$console/legacy"
+check "panel installs and smoke-tests without imported artwork" run_console --layout=panel --smoke-test
+check "panel uses the ordinary executable and menu entry" \
+    grep -Fxq "Exec=\"$prefix/bin/uaconsole\" --layout panel --writes" "$entry"
+check "panel smoke test uses the offline X4 snapshot" cmp -s "$console/smoke-args" <(printf '%s\n' \
+    --layout panel --mock "$PROJECT_DIR/mixer-engine/device_maps/device_map_apollo_x4.json" \
+    --render "$console/home/.cache/open-apollo/uaconsole-smoke.png" --scale 1)
+check "a normal reinstall can still import artwork" run_console --resources "$console/art"
+check "a normal reinstall restores the original launch command" \
+    grep -Fxq "Exec=\"$prefix/bin/uaconsole\" --writes" "$entry"
+check "console uninstall succeeds" run_console --uninstall
+check "console uninstall removes the shared menu entry" missing "$entry"
+check "console uninstall removes the executable" missing "$prefix/bin/uaconsole"
+check "console uninstall keeps copied artwork" exists "$resources/appearance/Appearance.json"
+
+check "panel reinstall succeeds" run_console --layout panel
+marker="$prefix/lib/open-apollo/console/.installed-by-uaconsole"
+mkdir -p "$(dirname "$marker")"
+touch "$marker" "$console/art/new-file"
+printf 'twin menu\n' > "$entry"
+printf 'twin binary\n' > "$prefix/bin/uaconsole"
+blocked_console() {
+    ! run_console "$@" && has "$console/out" 'managed desktop audio Console'
+}
+check "panel install refuses a managed desktop audio prefix" blocked_console --layout panel --resources "$console/art"
+check "resource copy is skipped for a managed desktop audio prefix" missing "$resources/new-file"
+check "console uninstall refuses a managed desktop audio prefix" blocked_console --uninstall
+check "the desktop audio menu is preserved" grep -Fxq 'twin menu' "$entry"
+check "the desktop audio binary is preserved" grep -Fxq 'twin binary' "$prefix/bin/uaconsole"
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures check(s) failed"
