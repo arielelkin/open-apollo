@@ -530,7 +530,7 @@ def test_plain_input_rejoins_its_configured_group_when_last_effect_removed():
 
 
 
-def staged_model(start_staged, compensation=False):
+def staged_model(start_staged, compensation=False, *, inline_stage=None):
     from native_chain_composer import ComposedChain
 
     state, helper, driver, backend, tx = delay_model() if compensation else model()
@@ -540,9 +540,12 @@ def staged_model(start_staged, compensation=False):
         composed = original(providers, **kwargs)
         if not any(p.name == 'second' for p in providers):
             return composed
+        arguments = composed.create_arguments()
+        if inline_stage is not None:
+            arguments['stage'] = inline_stage
+            return ComposedChain(arguments, composed.effects, (), composed.observations)
         # Exercise the real page splitter. CREATE and the first SERVICE each fill
         # a page, with the retained controls and delays only in the final SERVICE.
-        arguments = composed.create_arguments()
         pages = tuple(word for value in (1, 2) for _ in range(254)
                       for word in (0x00140004, 10 << 24 | 7, 0, value))
         arguments['commands'] = pages + arguments['commands']
@@ -657,12 +660,71 @@ def test_a_staged_chain_on_an_empty_input_is_started_by_the_driver(monkeypatch, 
 
 
 @pytest.mark.parametrize('compensation', [False, True])
-def test_an_old_driver_refuses_a_staged_load_instead_of_a_silent_plugin(compensation):
-    state, helper, driver, backend, tx = staged_model(False, compensation)
+def test_inline_stage_starts_once_between_startup_and_live_readback(compensation):
+    _, _, driver, backend, tx = staged_model(True, compensation, inline_stage=True)
+    assert tx.load(slot(0), 'second').committed
+    native = backend._leases[slot(0)].native.handle
+    assert driver.active == {native}
+    calls = [c[0] for c in driver.calls if c[0] != 'strips']
+    assert calls[:3] == ['create', 'write', 'read']
+    assert calls.count('write') == calls.count('start') == 1
+    assert calls[calls.index('start') + 1] == 'read'
+
+
+@pytest.mark.parametrize('compensation', [False, True])
+@pytest.mark.parametrize('fault', ['refused', 'lost_reply'])
+def test_inline_start_error_rolls_back_or_quarantines(compensation, fault):
+    state, helper, driver, backend, tx = staged_model(True, compensation, inline_stage=True)
+    before = copy.deepcopy((state.root, helper.root))
+    start, attempts = driver.start, []
+
+    def fail_start(native):
+        attempts.append(native.handle)
+        if fault == 'refused':
+            raise OSError(errno.EBUSY, 'START refused')
+        start(native)
+        raise OSError(errno.EIO, 'START reply lost')
+
+    driver.start = fail_start
+    result = tx.load(slot(0), 'second')
+    assert not result.committed and not result.events and not backend._leases
+    assert (state.root, helper.root) == before
+    assert attempts == [driver.sequence]
+    if fault == 'refused':
+        assert not result.quarantined and not backend._pending and driver.valid
+        assert not driver.memory and not driver.active
+        assert driver.calls[-1] == ('destroy', driver.sequence)
+        if compensation:
+            strips = [c for c in driver.calls if c[0] == 'strips']
+            assert len(strips) == 3 and driver.strips == strips[0][2]
+        assert tx.load(slot(0), 'first').committed
+    else:
+        assert result.quarantined and tx.unresolved and not driver.valid
+        assert set(driver.memory) == driver.active == {driver.sequence}
+        calls = list(driver.calls)
+        assert tx.load(slot(0), 'second').quarantined and driver.calls == calls
+        assert attempts == [driver.sequence]
+
+
+@pytest.mark.parametrize('compensation', [False, True])
+def test_inline_stage_requires_boolean_before_allocation(compensation):
+    _, _, driver, _, tx = staged_model(True, compensation, inline_stage=1)
+    result = tx.load(slot(0), 'second')
+    assert not result.committed and not result.quarantined
+    assert not driver.calls
+
+
+@pytest.mark.parametrize('compensation', [False, True])
+@pytest.mark.parametrize('inline_stage', [None, True])
+def test_an_old_driver_refuses_a_staged_load_instead_of_a_silent_plugin(compensation, inline_stage):
+    state, helper, driver, backend, tx = staged_model(False, compensation, inline_stage=inline_stage)
     result = tx.load(slot(0), 'second')
     assert not result.committed and not result.quarantined and 'update the driver' in result.detail
     assert not driver.active and not any(c[0] == 'create' for c in driver.calls)
-    assert tx.load(slot(0), 'first').committed                 # nothing else is affected
+    assert tx.load(slot(0), 'first').committed
+    assert tx.load(slot(1), 'second').committed
+    assert driver.active == {backend._leases[slot(1)].native.handle}
+    assert [c[0] for c in driver.calls if c[0] in ('swap', 'start')] == ['swap']
 
 
 def test_a_swap_the_driver_refuses_rolls_back_without_quarantine():

@@ -48,6 +48,7 @@ class _Chain:
 class _Startup:
     arguments: dict
     chunks: tuple
+    start_staged: bool
 
 
 @dataclass
@@ -397,7 +398,7 @@ class NativeChainBackend(NativePluginBackend):
                 if previous:
                     self._swap(previous.native, candidate.native)
                     change.swapped.append(key)
-                elif change.recipes[key][1].needs_staging:
+                elif change.recipes[key][2].start_staged:
                     # Nothing to swap from: route the staged chain itself.
                     self._start(candidate.native)
             for candidate in change.candidates.values():
@@ -745,9 +746,6 @@ class NativeChainBackend(NativePluginBackend):
         # startup before any chain in a batch can reach the driver.
         chunks = ()
         if composed.needs_staging:
-            if channels not in self._chains and not self.start_staged:
-                raise ValueError('this chain needs a driver that can start a staged chain '
-                                 '(UA_FEAT2_PLUGIN_START_STAGED): update the driver')
             stage = composed.stage_bundle()
             arguments = dict(stage['create_arguments'])
             if arguments.get('stage') is not True:
@@ -761,8 +759,15 @@ class NativeChainBackend(NativePluginBackend):
                     raise ValueError('bounded staged WRITE page required')
         else:
             arguments = composed.create_arguments()
+            if type(arguments.get('stage', False)) is not bool:
+                raise ValueError('boolean CREATE stage flag required')
             if channels in self._chains:
                 arguments['stage'] = True
+        # A single CREATE can also request inactive allocation.
+        start_staged = arguments.get('stage', False) and channels not in self._chains
+        if start_staged and not self.start_staged:
+            raise ValueError('this chain needs a driver that can start a staged chain '
+                             '(UA_FEAT2_PLUGIN_START_STAGED): update the driver')
         if (tuple(arguments.get('input_pair', ())) != input_pair(channels)
                 or type(arguments.get('dsp')) is not int or not 0 <= arguments['dsp'] < 8):
             raise ValueError('composer physical layout differs')
@@ -771,7 +776,7 @@ class NativeChainBackend(NativePluginBackend):
             if not self.unison:
                 raise ValueError('Unison header is unsupported')
             arguments['unison'] = True
-        return composed, _Startup(arguments, chunks), ordered
+        return composed, _Startup(arguments, chunks, start_staged), ordered
 
     def _retained(self, composed, ordered, previous, changed_slot):
         """Check regenerated encoder metadata against both current public views."""
@@ -888,7 +893,7 @@ class NativeChainBackend(NativePluginBackend):
         except Exception:
             self.invalidate()
             return PrepareOutcome(Outcome.INDETERMINATE, detail='Native chain CREATE unconfirmed')
-        change = _Change(slot, previous, candidate, start_staged=composed.needs_staging and not previous)
+        change = _Change(slot, previous, candidate, start_staged=startup.start_staged)
         self._pending[channels] = change
         prepared = PreparedPlugin(change, candidate.leases[slot].loaded,
                                   old.loaded.handle if old else None)
