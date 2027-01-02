@@ -57,6 +57,11 @@ def test_a_module_the_plug_in_filled_is_the_stored_module_and_an_overwrite(tmp_p
     store = store_with(tmp_path, stored, other, record(0x27b, 0x00000002, 2, 10))
     table = list(range(100, 110))
     in_memory = stored[:8] + struct.pack('<I', 0x00300001) + stored[12:52] + struct.pack('<10I', *table)
+    # The SDK clears the rate byte on upload. Swapping the mapped table into
+    # the store still cannot yield the filler the host sends before that table.
+    upload = descriptor.host_filled(stored)
+    assert upload == descriptor.host_filled(in_memory)
+    assert upload[52:] not in (stored[52:], in_memory[52:])
     r = descriptor.pool_patched_resource(store, in_memory)
     assert r['sha256'] == hashlib.sha256(stored).hexdigest() and r['module_store_verified']
     assert (r['id'], r['kind'], r['architecture'], r['words']) == (0x27a, 1, 0, 10)
@@ -72,6 +77,19 @@ def test_a_module_the_plug_in_filled_is_the_stored_module_and_an_overwrite(tmp_p
 def test_the_native_carrier_refuses_a_module_it_would_upload_as_stored():
     with pytest.raises(ValueError, match='host-filled'):
         native_carrier.resource(dict(id=0x27a, architecture=0, sha256='0' * 64, host_overwrite=dict(words=[1, 2])))
+
+
+@pytest.mark.parametrize('metadata', [
+    {'host_overwrite': None}, {'host_overwrite': {}}, {'pool_patched': {}},
+    {'pool_patched': {'in_memory_sha256': '0' * 64}},
+])
+def test_incomplete_pool_metadata_cannot_fall_back_to_an_ordinary_upload(tmp_path, metadata):
+    stored = record(0x27a, 1, 2, 10)
+    store_with(tmp_path, stored)
+    module = dict(id=0x27a, architecture=0, sha256=hashlib.sha256(stored).hexdigest())
+    assert native_carrier.resource(module, tmp_path)['words'] == 2
+    with pytest.raises(ValueError, match='host-filled'):
+        native_carrier.resource({**module, **metadata}, tmp_path)
 
 
 def test_softube_plug_ins_take_the_softube_family(monkeypatch):
