@@ -27,6 +27,9 @@ loads stereo only and "UAD Test EQ" mono only, on inputs 1-4; the rest none.
 --loaded-native starts with a synthetic insert on input 1. Gain (parameter 0)
 rounds to hundredths and moves Echo (parameter 1). The log includes completed
 native SET transactions, their if_plugin guard and published readback.
+--native-chain offers a vacant x4 input 1 and UAD Test EQ from the synthetic
+catalogue through NativeChainBackend. Completed SET logs include both guards,
+logical leases and the fake driver's active and allocated instance handles.
 --pipewire-fixture FILE serves that pw-dump JSON as the PipeWire the daemon
 polls (Settings › PIPEWIRE; tests/fixtures/pipewire_dump.json is a synthetic
 one); its pw-metadata writes are logged as {"hw": "pw-metadata", ...} and
@@ -273,6 +276,40 @@ def native_fixture(state):
     return helper, PluginTransactions(publisher, backend)
 
 
+def native_chain_fixture(state):
+    """Offer one synthetic mono provider through the real chain transactions."""
+    from helper_tree import HelperTree
+    from plugin_native_chain import NativeChainBackend
+    from plugin_publication import Publisher
+    from plugin_transactions import PluginTransactions
+    from synthetic_native_chain import Driver, Source, compose
+
+    source = Source("UAD Test EQ", first=0)
+    # The catalogue describes titles only. Grant just our in-memory provider.
+    [base] = [path.rsplit("/", 1)[0] for path in state.all_paths()
+              if re.fullmatch(r"/plugins/\d+/Name", path) and state.get_value(path) == source.name]
+    state.add_runtime_property(base + "/Authorized", {"type": "bool", "value": True})
+    helper = HelperTree()
+    publisher = Publisher(state, helper, owner="synthetic")
+    backend = NativeChainBackend(publisher, Driver(), [source], composer=compose)
+    return helper, PluginTransactions(publisher, backend)
+
+
+def log_chain(daemon, log):
+    backend = daemon.plugin_lifecycle.transactions.backend
+    finish = daemon._finish_plugin_set
+
+    def record(client, path, cmd, params, result):
+        finish(client, path, cmd, params, result)
+        log({"native": "set", "path": path, "if_chain": params.get("if_chain"),
+             "if_plugin": params.get("if_plugin"), "value": cmd.value,
+             "actual": daemon.state.get_value(path), "committed": result.committed,
+             "leases": sorted(backend._leases), "active": sorted(backend.driver.active),
+             "allocated": sorted(backend.driver.memory)})
+
+    daemon._finish_plugin_set = record
+
+
 def load_native(daemon, log):
     slot = NATIVE_SLOT
     daemon._publish_native_capabilities()
@@ -345,6 +382,8 @@ def main():
                              "one for browser tests; see ua_catalogue.py)")
     parser.add_argument("--loaded-native", action="store_true",
                         help="host a synthetic coupled insert on input 1")
+    parser.add_argument("--native-chain", action="store_true",
+                        help="offer UAD Test EQ on a vacant native input 1 chain")
     parser.add_argument("--native-slots", action="store_true",
                         help="publish native slot lists for the synthetic "
                              "catalogue (stereo-only and mono-only bundles)")
@@ -370,6 +409,10 @@ def main():
                              "(after --load-delay) with a reason")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
+    if args.native_chain:
+        if args.panel_fixture or args.loaded_native or args.native_slots:
+            parser.error("--native-chain needs its own x4 hosting fixture")
+        args.catalogue = args.catalogue or ENGINE_DIR.parent / "console-rs/tools/drive/fixtures/catalogue"
     if args.port in FORBIDDEN_PORTS:
         parser.error(f"port {args.port} belongs to a real daemon")
     logging.basicConfig(
@@ -409,7 +452,11 @@ def main():
         "fake-hw-log", lambda path, value: log({"tree": path, "value": value}))
 
     scratch = tempfile.TemporaryDirectory(prefix="fake-hw-daemon-")
-    helper, transactions = native_fixture(state) if args.loaded_native else (None, None)
+    helper = transactions = None
+    if args.native_chain:
+        helper, transactions = native_chain_fixture(state)
+    elif args.loaded_native:
+        helper, transactions = native_fixture(state)
     daemon = MixerDaemon(state, router, "127.0.0.1", args.port, helper_port=0,
                          sessions_dir=Path(scratch.name) / "sessions",
                          presets_dir=Path(scratch.name) / "presets",
@@ -426,7 +473,9 @@ def main():
         run=pw.run if pw else lambda cmd, env: None,
         locate=lambda card: ({}, "pipewire (4242)" if pw else ""))
     daemon._publish_pipewire(daemon.pipewire.poll())
-    if args.loaded_native:
+    if args.native_chain:
+        log_chain(daemon, log)
+    elif args.loaded_native:
         load_native(daemon, log)
     else:
         plugin_loads(daemon, args.load_delay, args.refuse_load, args.loading_status)

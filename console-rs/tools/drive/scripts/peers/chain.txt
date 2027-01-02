@@ -1,0 +1,6 @@
+await text Test EQ
+click /devices/0/inputs/0:Insert(0)
+await text Synthetic 60
+drag /devices/0/inputs/0/effects/0:PluginParam(0) 0 -20 1
+await hits /devices/0/inputs/0/effects/0:PluginParam(0) 0
+nolayer plugin:/devices/0/inputs/0:0

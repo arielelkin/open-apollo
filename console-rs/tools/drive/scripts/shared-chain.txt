@@ -1,0 +1,23 @@
+#: --layout panel --console-peer peers/chain.txt --daemon-arg=--native-chain
+await hits /devices/0/inputs/0:Desktop("input-menu0chain") 1
+click /devices/0/inputs/0:Desktop("input-menu0chain")
+click /devices/0/inputs/0:Desktop("input-menu00")
+await hits /devices/0/inputs/0/effects/0:add(0,UAD%20Test%20EQ) 1
+hits /devices/0/inputs/0/effects/0:remove 0
+click /devices/0/inputs/0/effects/0:add(0,UAD%20Test%20EQ)
+await hits /devices/0/inputs/0/effects/0:remove(0,UAD%20Test%20EQ) 1
+hits /devices/0/inputs/0/effects/0:add 0
+click /devices/0/inputs/0:Desktop("input-menu0chain")
+click /devices/0/inputs/0/effects/0:Inspect
+await text Synthetic 50
+drag /devices/0/inputs/0/effects/0:PluginParam(0) 0 -20 1
+# Only the console peer can return 70.
+await text Synthetic 70
+click /devices/0/inputs/0/effects/0:PluginWindow(Close)
+click /devices/0/inputs/0:Desktop("input-menu0chain")
+click /devices/0/inputs/0:Desktop("input-menu00")
+await hits /devices/0/inputs/0/effects/0:remove(0,UAD%20Test%20EQ) 1
+click /devices/0/inputs/0/effects/0:remove(0,UAD%20Test%20EQ)
+await hits /devices/0/inputs/0/effects/0:add(0,UAD%20Test%20EQ) 1
+hits /devices/0/inputs/0/effects/0:remove 0
+#! chain /devices/0/inputs/0/effects/0 0.6 0.7 UAD Test EQ

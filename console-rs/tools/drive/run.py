@@ -14,6 +14,7 @@ SCRIPT is a `uaconsole --drive` script (crates/uaconsole/src/drive.rs). Lines st
     #! hw set_mixer_param 1 0 2 1          a hardware write (name then args; `*` matches any)
     #! tree /devices/0/inputs/0/Stereo/value true      a value the daemon published
     #! no hw set_driver_param 0 *          the opposite
+    #! chain /devices/0/inputs/0/effects/0 0.6 0.7 UAD Test EQ    guarded add, edits and removal
 
 With --native-edit PATH VALUE, seed the loaded synthetic insert with the CLI.
 List every expected committed Gain/Echo pair in order, including the CLI edit:
@@ -177,6 +178,20 @@ def main():
             if snapshot["PluginLoadId"] != load or snapshot["NormalizedValue"] != expected:
                 failed.append(f"expected CLI readback {expected} on {load}, got {snapshot}")
     for c in checks:
+        if c[0] == "chain":
+            _, slot, first, second, *title = c
+            edits = [e for e in entries if e.get("native") == "set"]
+            name = slot + "/EffectName/value"
+            param = slot + "/parameters/0/NormalizedValue/value"
+            expected = [(name, " ".join(title)), (param, float(first)), (param, float(second)), (name, "")]
+            if ([(e["path"], e["actual"]) for e in edits] != expected
+                    or not all(e["committed"] for e in edits)
+                    or not (edits[0]["if_chain"] and edits[3]["if_chain"]
+                            and edits[0]["if_chain"] != edits[3]["if_chain"])
+                    or not (edits[1]["if_plugin"] and edits[1]["if_plugin"] == edits[2]["if_plugin"])
+                    or any(edits[-1][k] for k in ("leases", "active", "allocated"))):
+                failed.append(" ".join(c))
+            continue
         negate = c[0] == "no"
         pat = c[1:] if negate else c
         hit = any(matches(pat, e) for e in entries)

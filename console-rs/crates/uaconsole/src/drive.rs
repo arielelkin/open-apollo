@@ -86,8 +86,21 @@ pub fn name(id: &ControlId) -> String {
     {
         return format!("panel:{kind:?}");
     }
+    // Expose stable names while dispatch still uses the full revision-bound hit.
+    if let Some(key) = crate::panel::inserts::change_key(id)
+        && let Some((fields, title)) = key.split_once('"')
+    {
+        let mut words = fields.split_whitespace();
+        if let (Some(op), Some(input), Some(slot)) = (words.next(), words.next(), words.next()) {
+            let title = title.trim_end_matches('"').replace('%', "%25").replace(' ', "%20");
+            return format!("{slot}:{op}({input},{title})");
+        }
+    }
+    let strip = id.strip.strip_prefix("engine-fx ")
+        .and_then(|key| key.split_once("/effects/"))
+        .map_or(id.strip.as_ref(), |(strip, _)| strip);
     let c = format!("{:?}", id.control);
-    format!("{}:{}", id.strip, c.split_whitespace().collect::<String>())
+    format!("{}:{}", strip, c.split_whitespace().collect::<String>())
 }
 
 /// A command's modifier words (`alt`, `cmd`, `shift`/`fine`, or joined: `cmd+alt`).
