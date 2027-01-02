@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc as tmpsc;
+use tokio::sync::{Notify, mpsc as tmpsc};
 
 use crate::command::Command;
 use crate::error::{Error, Result};
@@ -284,6 +284,7 @@ struct Shared {
     state: Mutex<ConnectionState>,
     generation: AtomicU64,
     closed: AtomicBool,
+    cancel_write: Notify,
     /// The write gate: [`Options::allow_writes`] at connect, then
     /// [`EngineHandle::set_allow_writes`].
     allow_writes: AtomicBool,
@@ -400,6 +401,7 @@ impl Engine {
             state: Mutex::new(ConnectionState::Idle),
             generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            cancel_write: Notify::new(),
             allow_writes: AtomicBool::new(options.allow_writes),
             next_func_id: AtomicU64::new(1),
             counters: AtomicCounters::default(),
@@ -534,10 +536,14 @@ impl EngineHandle {
         if self.shared.closed.load(Relaxed) {
             return Err(Error::Closed);
         }
-        if !self.shared.state().is_connected() {
-            return Err(Error::NotConnected);
-        }
-        let generation = self.shared.generation.load(Relaxed);
+        // The worker must publish Connecting before it can advance the generation.
+        let generation = {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.is_connected() {
+                return Err(Error::NotConnected);
+            }
+            self.generation()
+        };
         self.tx
             .send(Request::Send {
                 command,
@@ -663,6 +669,9 @@ impl EngineHandle {
     pub fn close(&mut self) {
         self.shared.closed.store(true, Relaxed);
         let _ = self.tx.send(Request::Close);
+        // A blocked writer cannot drain the request queue. Keep a permit even if
+        // close races the start of the write.
+        self.shared.cancel_write.notify_one();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -945,8 +954,8 @@ impl Task {
         } else {
             self.set_state(ConnectionState::Ready);
         }
-        if let Err(e) = wr.write_all(&out).await {
-            return End::Lost(e.to_string());
+        if let Err(end) = Self::write_batch(&mut wr, &out, &self.shared.cancel_write, &mut pending).await {
+            return end;
         }
         self.shared
             .counters
@@ -967,26 +976,26 @@ impl Task {
             tokio::select! {
                 read = rd.read(&mut buf) => {
                     let n = match read {
-                        Ok(0) => return self.lost(&mut pending, "closed by engine".into()),
+                        Ok(0) => return Self::lost(&mut pending, "closed by engine".into()),
                         Ok(n) => n,
-                        Err(e) => return self.lost(&mut pending, e.to_string()),
+                        Err(e) => return Self::lost(&mut pending, e.to_string()),
                     };
                     self.shared.counters.bytes_in.fetch_add(n as u64, Relaxed);
                     let frames = framer.push(&buf[..n]);
                     self.ingest(frames, &mut pending, &mut load, &mut out);
                     if let Some(reason) = load.as_ref().and_then(|l| l.failed.clone()) {
-                        return self.lost(&mut pending, reason);
+                        return Self::lost(&mut pending, reason);
                     }
                 }
                 req = rx.recv() => {
                     let Some(req) = req else { return End::Closed };
                     if !self.handle_request(req, generation, &mut pending, &mut out) {
-                        return self.close_session(&mut pending);
+                        return Self::close_session(&mut pending);
                     }
                     // Drain whatever else is queued so a burst goes out in one write.
                     while let Ok(req) = rx.try_recv() {
                         if !self.handle_request(req, generation, &mut pending, &mut out) {
-                            return self.close_session(&mut pending);
+                            return Self::close_session(&mut pending);
                         }
                     }
                 }
@@ -1004,26 +1013,41 @@ impl Task {
                                     let _ = tx.send(Err(Error::Timeout));
                                     self.shared.wake();
                                 }
-                                PendingKind::Tree | PendingKind::Stub(_) => return self.lost(&mut pending, "tree request timed out".into()),
+                                PendingKind::Tree | PendingKind::Stub(_) => return Self::lost(&mut pending, "tree request timed out".into()),
                             }
                         }
                     }
                 }
             }
             if !out.is_empty()
-                && let Err(e) = wr.write_all(&out).await
+                && let Err(end) = Self::write_batch(&mut wr, &out, &self.shared.cancel_write, &mut pending).await
             {
-                return self.lost(&mut pending, e.to_string());
+                return end;
             }
         }
     }
 
-    fn close_session(&self, pending: &mut HashMap<u64, Pending>) -> End {
+    async fn write_batch(
+        wr: &mut (impl AsyncWrite + Unpin),
+        out: &[u8],
+        cancel: &Notify,
+        pending: &mut HashMap<u64, Pending>,
+    ) -> std::result::Result<(), End> {
+        // Finish a writable batch even if close is already queued. Cancellation
+        // can leave a partial frame, so always discard the session in that case.
+        tokio::select! {
+            biased;
+            result = wr.write_all(out) => result.map_err(|e| Self::lost(pending, e.to_string())),
+            _ = cancel.notified() => Err(Self::close_session(pending)),
+        }
+    }
+
+    fn close_session(pending: &mut HashMap<u64, Pending>) -> End {
         Self::fail_pending(pending, || Error::Closed);
         End::Closed
     }
 
-    fn lost(&self, pending: &mut HashMap<u64, Pending>, reason: String) -> End {
+    fn lost(pending: &mut HashMap<u64, Pending>, reason: String) -> End {
         Self::fail_pending(pending, || Error::Disconnected);
         End::Lost(reason)
     }
@@ -1442,6 +1466,42 @@ mod tests {
         }
         listener.set_nonblocking(true).unwrap();
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_allows_ready_writes_but_cancels_a_blocked_batch() {
+        let (mut writer, mut peer) = tokio::io::duplex(2);
+        let cancel = Notify::new();
+        let (reply, rx) = mpsc::channel();
+        let mut pending = HashMap::from([(1, Pending {
+            kind: PendingKind::Reply(reply),
+            deadline: Instant::now() + WAIT,
+            fallback_path: None,
+        })]);
+
+        cancel.notify_one();
+        assert!(Task::write_batch(&mut writer, b"a\0", &cancel, &mut pending).await.is_ok());
+        let mut frame = [0; 2];
+        peer.read_exact(&mut frame).await.unwrap();
+        assert_eq!(&frame, b"a\0");
+        // This frame cannot fit. The earlier close permit must still be available.
+        let blocked = Task::write_batch(&mut writer, b"abc\0", &cancel, &mut pending);
+        assert!(matches!(tokio::time::timeout(WAIT, blocked).await, Ok(Err(End::Closed))));
+        assert!(pending.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(Err(Error::Closed))));
+    }
+
+    #[test]
+    fn stale_send_is_dropped_before_a_current_command() {
+        let (handle, mut peer) = ready_peer();
+        handle.set_allow_writes(true);
+        handle.tx.send(Request::Send {
+            command: Command::set_raw("/stale/value", "true"),
+            generation: handle.generation() - 1,
+        }).unwrap();
+        handle.send(Command::Subscribe("/current/value".into())).unwrap();
+        assert_eq!(command(&mut peer), "subscribe /current/value");
+        assert_eq!(handle.counters().dropped, 1);
     }
 
     #[test]
