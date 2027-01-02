@@ -100,7 +100,7 @@ fn strip_controls(panel: &PluginPanel, legacy: bool) -> Option<Vec<StripControl>
         maxima: Vec<u32>,
         labels: Vec<String>,
     }
-    let catalog: serde_json::Value = serde_json::from_str(include_str!("../../../../vst3/classics.json")).ok()?;
+    let catalog = ua_engine::insert_catalog();
     let (mono, stereo) = if legacy { ("neve88legacy", "neve88legst") } else { ("neve88", "neve88st") };
     let bank: Bank = serde_json::from_value(catalog[mono].clone()).ok()?;
     let spec = &panel.spec;

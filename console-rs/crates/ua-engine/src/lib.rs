@@ -79,6 +79,15 @@ pub use writer::{UNDO_RECORDING_PATH, Writer};
 /// The Bonjour service type UA Mixer Engines (and open-apollo daemons) advertise.
 pub const SERVICE_TYPE: &str = "_uamixer._tcp";
 
+/// Shared parameter order, display labels and stable class codes for the
+/// Console and DAW editors. Availability comes from the current mixer owner.
+pub fn insert_catalog() -> &'static Json {
+    static CATALOG: std::sync::LazyLock<Json> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../classics.json")).expect("embedded insert catalog")
+    });
+    &CATALOG
+}
+
 /// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn iso8601_now() -> String {
     let secs = std::time::SystemTime::now()

@@ -137,7 +137,7 @@ fn no_five_control_face_with_missing_art_or_incompatible_bindings() {
 #[test]
 #[ignore = "requires both 88RS specs and their imported artwork"]
 fn installed_neve_full_strip_console_and_host_agree_on_every_control() {
-    let catalog: serde_json::Value = serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap();
+    let catalog = ua_engine::insert_catalog();
     let resources = Resources { root: "/nonexistent".into(), console_version: None };
     let assets = Assets::from_parts(resources.clone(), Appearance::default(), Arc::new(ImageCache::new(resources)));
     for (legacy, key, size, count) in [(false, "neve88", (451, 700), 39), (true, "neve88legacy", (450, 545), 38)] {

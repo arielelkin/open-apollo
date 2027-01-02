@@ -22,6 +22,10 @@ separate left and right streams, timing, bypass, mix, controls, missing
 returns and state identifiers. No SDK, audio service or hardware is needed.
 The default configuration installs nothing.
 
+Console and CMake read the same [insert catalogue](../console-rs/crates/ua-engine/classics.json).
+Include this JSON file when packaging the VST3 sources separately. Reading
+the catalogue requires no Rust compiler or desktop service.
+
 Keep the class codes and parameter order in `classics.json` stable across
 sessions. Titles can share a render ID and still require different controls.
 The catalogue describes client identities. It grants no licences and makes
@@ -86,7 +90,7 @@ bundle's `Contents/Resources` when distributing builds.
 ## Select additional clients
 
 The same build can select mono and stereo layouts by their permanent
-keys in [classics.json](classics.json). For example, the following
+keys in [classics.json](../console-rs/crates/ua-engine/classics.json). For example, the following
 builds the mono Gray compressor, stereo 1176 and mono 88RS with their
 graphical editors. The mono 1176 target above is independent.
 

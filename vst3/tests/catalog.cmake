@@ -2,7 +2,7 @@
 cmake_minimum_required(VERSION 3.19)
 
 # These codes identify saved sessions and the order in each request.
-file(READ "${CMAKE_CURRENT_LIST_DIR}/../classics.json" catalog)
+file(READ "${CMAKE_CURRENT_LIST_DIR}/../../console-rs/crates/ua-engine/classics.json" catalog)
 string(JSON count LENGTH "${catalog}")
 math(EXPR last "${count} - 1")
 set(codes)

@@ -4,7 +4,8 @@ use std::cell::Cell;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use serde_json::Value;
-use super::{EngineMixer, input_fx::{CLASSICS, InputEditor, InputEffect, InputFx, InputFxState, InputPositions, InputSlot}};
+use ua_engine::insert_catalog;
+use super::{EngineMixer, input_fx::{InputEditor, InputEffect, InputFx, InputFxState, InputPositions, InputSlot}};
 
 /// System capture volume, independent of the hardware preamps and meters.
 #[derive(Debug, PartialEq, Eq)]
@@ -278,7 +279,7 @@ impl Desktop {
         match self.status["daw"].as_str()? {
             "off" if self.phase() == "absent" => Some("Tracking only"),
             "1176" => Some("1176LN Legacy"),
-            key => CLASSICS.get(key)?["title"].as_str()?.strip_prefix("UAD "),
+            key => insert_catalog().get(key)?["title"].as_str()?.strip_prefix("UAD "),
         }
     }
 
@@ -568,7 +569,7 @@ mod tests {
     #[test]
     fn catalog_banks_require_exact_route_and_all_confirmed_cells() {
         let mut choices = Vec::new();
-        for (key, entry) in CLASSICS.as_object().unwrap() {
+        for (key, entry) in insert_catalog().as_object().unwrap() {
             let effect = InputEffect::lookup(key).unwrap();
             let editor = json!({"generation":9,"positions":entry["defaults"],"pending":false,"reason":null});
             for route in ["mon", "rec"] {
@@ -612,7 +613,7 @@ mod tests {
     fn extended_banks_accept_only_complete_confirmed_catalog_cells() {
         for (key, count) in [("neve88", 39), ("neve88legacy", 38)] {
             let route = format!("{key}-mon");
-            let editor = json!({"generation":9,"positions":CLASSICS[key]["defaults"],"pending":false,"reason":null});
+            let editor = json!({"generation":9,"positions":insert_catalog()[key]["defaults"],"pending":false,"reason":null});
             let fx = InputEditor::parse(&editor, &route, "MON").unwrap();
             assert_eq!(fx.positions.len(), count);
             assert!(fx.command(0, None).is_none());

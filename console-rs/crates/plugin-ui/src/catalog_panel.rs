@@ -58,7 +58,7 @@ struct HostBank {
 // Read the same host order used by the desktop and DAW editors.
 fn host_bank(effect: &str) -> Option<&'static HostBank> {
     static BANKS: LazyLock<Vec<HostBank>> = LazyLock::new(|| {
-        let catalog: serde_json::Value = serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap();
+        let catalog = ua_engine::insert_catalog();
         [
             "eqp",
             "pultecpro",

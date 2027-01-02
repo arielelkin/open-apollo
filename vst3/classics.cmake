@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS classics.json)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/classics.json" catalog)
+set(classic_catalog "${CMAKE_CURRENT_LIST_DIR}/../console-rs/crates/ua-engine/classics.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${classic_catalog}")
+file(READ "${classic_catalog}" catalog)
 string(JSON count LENGTH "${catalog}")
 math(EXPR last "${count} - 1")
 set(keys)

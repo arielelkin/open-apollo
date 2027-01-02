@@ -1,5 +1,6 @@
 //! Shared insert and editor data, including the catalog's parameter grid.
 use serde_json::Value;
+use ua_engine::insert_catalog;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputFxState {
@@ -7,10 +8,6 @@ pub enum InputFxState {
     Pending,
     Declined,
 }
-
-pub(super) static CLASSICS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../../../vst3/classics.json")).unwrap()
-});
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InputSlot<'a> {
@@ -62,7 +59,7 @@ impl InputEffect {
             "neve88legacy" => Self::Neve88Legacy,
             "neve88" => Self::Neve88,
             _ => {
-                let (name, entry) = CLASSICS.as_object()?.get_key_value(key)?;
+                let (name, entry) = insert_catalog().as_object()?.get_key_value(key)?;
                 if !(1..=64).contains(&entry["ids"].as_array()?.len()) { return None; }
                 Self::Catalog(name)
             }
@@ -85,9 +82,9 @@ impl InputEffect {
     pub fn catalog(self) -> &'static Value {
         match self {
             Self::Legacy1176 => &Value::Null,
-            Self::Neve88Legacy => &CLASSICS["neve88legacy"],
-            Self::Neve88 => &CLASSICS["neve88"],
-            Self::Catalog(key) => &CLASSICS[key],
+            Self::Neve88Legacy => &insert_catalog()["neve88legacy"],
+            Self::Neve88 => &insert_catalog()["neve88"],
+            Self::Catalog(key) => &insert_catalog()[key],
         }
     }
 
