@@ -22,33 +22,69 @@ fn action(revision: &str, name: &str) -> ControlId {
     ControlId { strip: revision.into(), control: Control::Desktop(name.into()) }
 }
 
+// The instance check rejects stale handles, saved settings and incomplete
+// publications. A power flag alone cannot establish that a load is off.
+fn chain_status(first: &SurfaceInsert, slots: &[SurfaceInsert]) -> (String, Rgba) {
+    let mut off = Vec::new();
+    let mut unknown = Vec::new();
+    for fx in slots {
+        if fx.name == Some("") && !fx.loading { continue; }
+        let number = || fx.slot.index.saturating_add(1).to_string();
+        match (fx.instance, fx.power) {
+            (Some(_), Some(false)) => off.push(number()),
+            (Some(_), Some(true)) => (),
+            _ => unknown.push(number()),
+        }
+    }
+    let mut text = policy(first).to_owned();
+    if !off.is_empty() { text.push_str(&format!(" · Off {}", off.join(","))); }
+    if !unknown.is_empty() {
+        if off.is_empty() { text.push_str(" · FX unknown"); }
+        else { text.push_str(&format!(" · ? {}", unknown.join(","))); }
+    }
+    let tint = if first.record_pre_effects == Some(false) { RED }
+        else if first.record_pre_effects.is_none() || !unknown.is_empty() || !off.is_empty() { AMBER }
+        else { DIM };
+    (text, tint)
+}
+
 // Keep the menu local. A saved name, power flag or MON/REC selection is
 // not evidence for a running processor or a particular recording tap.
 pub(super) fn engine_chain(ui: &mut Ui, row: Rect, mixer: &EngineMixer, strip: &InputStrip) {
     let slots = mixer.surface_inserts(strip.index);
     let Some(first) = slots.first() else { return };
-    let caption = if slots.iter().any(|s| s.loading) {
-        "Loading FX…".into()
+    let face = row.inset(6., 0., 6., 0.);
+    let (caption, more) = if slots.iter().any(|s| s.loading) {
+        ("Loading FX…".into(), 0)
     } else {
         let mut names = slots.iter().filter_map(|s| s.name.filter(|n| !n.is_empty()));
         match (names.next(), names.count()) {
-            (None, _) if slots.iter().all(|s| s.name == Some("")) => "FX  ·  Empty  ▾".into(),
-            (None, _) => "FX  ·  Settings  ▾".into(),
-            (Some(first), 0) => format!("FX  ·  {first}"),
-            (Some(first), n) => format!("FX  ·  {first}  +{n}"),
+            (None, _) if slots.iter().all(|s| s.name == Some("")) => ("FX  ·  Empty  ▾".into(), 0),
+            (None, _) => ("FX  ·  Settings  ▾".into(), 0),
+            (Some(first), n) => (format!("FX  ·  {}", first.split_whitespace().collect::<Vec<_>>().join(" ")), n),
         }
     };
     ui.fill(row, BASE);
-    let face = row.inset(6., 0., 6., 0.);
-    let face = if let Some(message) = input_change(mixer, first) {
-        let half = Rect { h: face.h / 2., ..face };
+    let half = Rect { h: face.h / 2., ..face };
+    if let Some(message) = input_change(mixer, first) {
         let short = if message.starts_with("Insert result unknown") { "Insert result unknown" }
             else if message.chars().count() > 32 { "Check insert change  ▾" }
             else { message };
         fit_label(ui, half, short, 12., AMBER, Align::Center);
-        Rect { y: half.max_y(), ..half }
-    } else { face };
-    fit_label(ui, face, &caption, 13., TEXT, Align::Center);
+    } else {
+        let (status, tint) = chain_status(first, &slots);
+        fit_label(ui, half, &status, 12., tint, Align::Center);
+    }
+    // Let the renderer elide the actual glyphs. A long or wide title
+    // must not push the count or policy out of view.
+    let title = Rect { y: half.max_y(), ..half };
+    if more == 0 {
+        label(ui, title, &caption, 12., TEXT, Align::Center);
+    } else {
+        let w = (title.w / 4.).min(28.);
+        label(ui, title.inset(0., 0., w, 0.), &caption, 12., TEXT, Align::Left);
+        fit_label(ui, title.inset(title.w - w, 0., 0., 0.), &format!("+{more}"), 12., TEXT, Align::Right);
+    }
     ui.hit(row, chain_anchor(mixer, strip.index, first), HitKind::Tap);
 }
 
@@ -800,6 +836,7 @@ mod tests {
         tree.set_value(&format!("{strip}/IOType"), "Mic".into());
         tree.set_value(&format!("{strip}/preamps/0/Gain"), 12.0.into());
         tree.set_value(&format!("{strip}/RecordPreEffects"), false.into());
+        tree.set_value(&format!("{strip}/effects/2/Power"), false.into());
         for (i, title) in [(0, "Compressor"), (2, "EQ")] {
             tree.set_value(&format!("{strip}/effects/{i}/EffectName"), title.into());
         }
@@ -808,6 +845,7 @@ mod tests {
         let assets = assets();
         let mut ui = Ui::new(&assets);
         engine_chain(&mut ui, SLOT, &m, &m.panel_surface().inputs[0]);
+        assert_eq!(labels(&ui), ["REC selected · FX unknown", "FX  ·  Compressor", "+1"]);
         let id = chain_anchor(&m, 2, &m.surface_inserts(2)[0]);
         assert_eq!(ui.hit_rect(&id), Some(SLOT));
         let mut view = ViewState::default();
@@ -850,7 +888,7 @@ mod tests {
             ui
         };
         let row = render(&mut pages, &m, &view);
-        assert!(labels(&row).contains(&"FX  ·  Empty  ▾"));
+        assert_eq!(labels(&row), ["MON selected", "FX  ·  Empty  ▾"]);
         let chain = row.hits[0].id.clone();
         assert!(view.route(Action::Tap(chain.clone()), &m).is_empty());
         let slots = render(&mut pages, &m, &view);
@@ -1026,7 +1064,9 @@ mod tests {
                 Pages::default().build(&mut ui, m, &view, AREA);
                 ui
             };
-            assert!(labels(&closed(&m)).contains(&"Changing insert…"));
+            let pending = closed(&m);
+            assert_eq!(labels(&pending).len(), 2);
+            assert_eq!(labels(&pending)[0], "Changing insert…");
             while server.raw_write_commands().is_empty() {
                 assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
@@ -1051,6 +1091,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 let row = closed(&m);
+                assert_eq!(labels(&row).len(), 2);
                 assert!(labels(&row).contains(&"Unable to set value."));
                 assert!(labels(&row).contains(&"FX  ·  Another EQ"), "{:?}", labels(&row));
                 let mut slots = Ui::new(&assets);
@@ -1064,6 +1105,78 @@ mod tests {
                 assert_eq!(server.raw_write_commands().len(), 1);
             }
         }
+    }
+
+    #[test]
+    fn native_fx_card_shows_linked_policy_and_verified_power_without_writes() {
+        use std::time::{Duration, Instant};
+        use ua_engine::{MockEngine, MockOptions, Tree};
+
+        let mut tree = Tree::new();
+        tree.set_value("/NativePluginHosting", true.into());
+        tree.set_value("/devices/3/DeviceTypeID", "Apollo x4".into());
+        tree.set_value("/devices/3/DeviceOnline", true.into());
+        for i in [2, 3] {
+            let input = format!("/devices/3/inputs/{i}");
+            tree.set_value(&format!("{input}/IOType"), "Mic".into());
+            tree.set_value(&format!("{input}/preamps/0/Gain"), 12.0.into());
+            tree.set_value(&format!("{input}/Stereo"), (i == 2).into());
+            tree.set_value(&format!("{input}/Active"), true.into());
+            tree.set_value(&format!("{input}/RecordPreEffects"), (i == 3).into());
+        }
+        let strip = "/devices/3/inputs/2";
+        for (i, name) in ["Wide Écho @@@@Ж ".repeat(20), String::new(), "EQ".into()].into_iter().enumerate() {
+            let base = format!("{strip}/effects/{i}");
+            tree.set_value(&format!("{base}/EffectName"), name.into());
+            tree.set_value(&format!("{base}/Power"), false.into());
+            tree.set_value(&format!("{base}/Latency"), 0.into());
+            tree.set_value(&format!("{base}/Status"), "".into());
+            tree.set_value(&format!("{base}/EffectInstance"), (41 + i as u32).into());
+        }
+        let server = MockEngine::start(tree, MockOptions::default()).unwrap();
+        let mut m = EngineMixer::connect(server.endpoint(), false);
+        m.select_panel_device(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            m.pump();
+            if m.surface_inserts(3).iter().filter(|s| s.instance.is_some()).count() == 2 { break; }
+            assert!(Instant::now() < deadline, "no live slots");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let assets = assets();
+        let row = Rect::new(262., 406., 178., 32.);
+        let render = |m: &EngineMixer, input| {
+            let mut ui = Ui::new(&assets);
+            let strip = m.panel_surface().inputs.iter().find(|s| s.index == input).unwrap();
+            engine_chain(&mut ui, row, m, strip);
+            assert_eq!(ui.hits.len(), 1);
+            assert_eq!(ui.hit_rect(&chain_anchor(m, input, &m.surface_inserts(input)[0])), Some(row));
+            let words = labels(&ui);
+            assert_eq!(words.len(), 3, "{words:?}");
+            assert!(words[1].starts_with("FX  ·  Wide"));
+            assert_eq!(words[2], "+1");
+            let boxes: Vec<_> = ui.list.items.iter().filter_map(|draw| {
+                let Draw::Text { rect, style, .. } = draw else { return None };
+                assert!(style.size >= 11.);
+                Some(*rect)
+            }).collect();
+            assert_eq!(boxes[0], Rect::new(row.x + 6., row.y, 166., 16.));
+            assert_eq!(boxes[1].max_x(), boxes[2].x);
+            assert_eq!(boxes[2], Rect::new(row.max_x() - 34., row.y + 16., 28., 16.));
+            words[0].to_owned()
+        };
+        for input in [2, 3] {
+            assert_eq!(render(&m, input), "REC selected · Off 1,3");
+        }
+        m.store_mut().apply([(format!("{strip}/effects/0/Power"), true.into())]);
+        assert_eq!(render(&m, 3), "REC selected · Off 3");
+        m.store_mut().apply([(format!("{strip}/effects/2/Status"), "Unavailable".into())]);
+        assert_eq!(render(&m, 3), "REC selected · FX unknown");
+        m.store_mut().apply([(format!("{strip}/effects/0/Power"), false.into())]);
+        assert_eq!(render(&m, 3), "REC selected · Off 1 · ? 3");
+        m.store_mut().apply([(format!("{strip}/RecordPreEffects"), ua_engine::Value::Null)]);
+        assert_eq!(render(&m, 3), "Policy unknown · Off 1 · ? 3");
+        assert!(server.raw_write_commands().is_empty());
     }
 
     #[test]
