@@ -9,10 +9,14 @@ class TwinMkII:
     model = "apollo-twin-mkii"
     control_backend = "twin-mkii-v1"
 
-    @staticmethod
-    def can_mute(state):
+    @classmethod
+    def can_mute(cls, state):
         """Only offer the operation admitted by the native duplex profile."""
-        return (not state["monitor_mute"] and state["direct_monitor"] == "off"
+        return not state["monitor_mute"] and cls.can_control_outputs(state)
+
+    @staticmethod
+    def can_control_outputs(state):
+        return (state["direct_monitor"] == "off"
                 and not state["altmon_selection"] and not state["talkback_active"]
                 and not state["preamp_0_hiz"]
                 and not any(state[f"preamp_{i}_{key}"]

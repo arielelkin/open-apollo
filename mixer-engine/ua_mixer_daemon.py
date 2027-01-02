@@ -4998,11 +4998,13 @@ class PanelObserver(MixerDaemon):
         try:
             sample = self.source.poll()
         except (OSError, ValueError):
+            if self.monitor is not None:
+                self.monitor.close()
             self._publish("/devices/0/DeviceOnline", False)
             raise
         if sample is None:
-            if self.monitor is not None and not self.source.mute_since:
-                self.monitor.withdraw()
+            if self.monitor is not None:
+                self.monitor.check_offer()
             return False
         values, packed = sample
         readings = self.profile.readbacks(values)
@@ -5051,6 +5053,8 @@ class PanelObserver(MixerDaemon):
                 self.refresh_panel()
         finally:
             self._closing = True
+            if self.monitor is not None:
+                self.monitor.close()
             self._publish("/devices/0/DeviceOnline", False)
             if self.server:
                 self.server.close()
@@ -5064,21 +5068,33 @@ class PanelObserver(MixerDaemon):
                     writer.transport.abort()
 
 
-def observe_panel(card, port, trace=False, *, mute_socket=None):
+def observe_panel(card, port, trace=False, *, mute_socket=None, output_socket=None):
     import tempfile
     from panel_readback import Panel
 
+    if mute_socket is not None and output_socket is not None:
+        raise ValueError("choose a single local control profile")
     with tempfile.TemporaryDirectory(prefix="oa-observer-") as tmp:
         observer = PanelObserver(Panel(card), port, Path(tmp), trace=trace)
-    if mute_socket is None:
+    if mute_socket is None and output_socket is None:
         asyncio.run(observer.start())
         return
     # Keep the lease until asyncio.run has joined any outstanding ioctl.
     # A passive observer never imports libasound or opens the control device.
     from panel_alsa import control
-    from panel_mute import run_with_mute
-    with control(card, observer.source) as mute:
-        asyncio.run(run_with_mute(observer, mute_socket, mute))
+    from panel_mute import PanelMute
+    from panel_outputs import PanelOutputs
+    from panel_socket import run_with_monitor
+    outputs = output_socket is not None
+    controller = PanelOutputs if outputs else PanelMute
+
+    def output_ready():
+        monitor = observer.monitor
+        return isinstance(monitor, PanelOutputs) and monitor.output_ready()
+
+    with control(card, observer.source, outputs=outputs, output_ready=output_ready) as write:
+        monitor = controller(observer, output_socket if outputs else mute_socket, write)
+        asyncio.run(run_with_monitor(monitor))
 
 
 def main():
@@ -5125,9 +5141,13 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     hardware_mode.add_argument("--observe-panel", type=int, metavar="CARD",
                                help="Read the cached Twin MkII DUO panel on ALSA card CARD "
                                     "and serve read-only Console clients on loopback")
-    parser.add_argument("--panel-mute-socket", type=Path, metavar="PATH",
-                        help="With --observe-panel, explicitly allow local MON mute-on "
-                             "requests over a same-user socket (requires mkii_mute_on=1)")
+    panel_controls = parser.add_mutually_exclusive_group()
+    panel_controls.add_argument("--panel-mute-socket", type=Path, metavar="PATH",
+                                help="With --observe-panel, explicitly allow local MON mute-on "
+                                     "requests over a same-user socket (requires mkii_mute_on=1)")
+    panel_controls.add_argument("--panel-output-socket", type=Path, metavar="PATH",
+                                help="With --observe-panel, allow local full-range MON and HP "
+                                     "levels, mute, DIM and MONO (requires mkii_outputs=1)")
     hardware_mode.add_argument("--no-hardware", action="store_true",
                                help="Software-only mode (no hardware writes)")
     hardware_mode.add_argument("--require-hardware", action="store_true",
@@ -5217,14 +5237,17 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     parser.add_argument("--factory-presets-dir", type=Path,
                         help="Read-only factory .fxp/.uadchannel directory")
     args = parser.parse_args()
-    if args.panel_mute_socket is not None:
+    for option in ("panel_mute_socket", "panel_output_socket"):
+        if getattr(args, option) is None:
+            continue
+        flag = "--" + option.replace("_", "-")
         if args.observe_panel is None:
-            parser.error("--panel-mute-socket requires --observe-panel")
-        if not any(arg.partition("=")[0] == "--panel-mute-socket" for arg in sys.argv[1:]):
-            parser.error("spell out --panel-mute-socket to enable a local MON mute control")
+            parser.error(f"{flag} requires --observe-panel")
+        if not any(arg.partition("=")[0] == flag for arg in sys.argv[1:]):
+            parser.error(f"spell out {flag} to enable local panel controls")
     if args.observe_panel is not None:
-        allowed = {"observe_panel", "panel_mute_socket", "port", "host", "verbose", "trace",
-                   "no_helper", "no_ws", "no_bonjour", "no_ua_catalogue"}
+        allowed = {"observe_panel", "panel_mute_socket", "panel_output_socket", "port", "host",
+                   "verbose", "trace", "no_helper", "no_ws", "no_bonjour", "no_ua_catalogue"}
         for key, value in vars(args).items():
             if key not in allowed and value != parser.get_default(key):
                 parser.error(f"--observe-panel cannot use --{key.replace('_', '-')}")
@@ -5234,7 +5257,7 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
         logging.basicConfig(level=logging.DEBUG if args.verbose or args.trace else logging.INFO)
         try:
             observe_panel(args.observe_panel, port, args.trace,
-                          mute_socket=args.panel_mute_socket)
+                          mute_socket=args.panel_mute_socket, output_socket=args.panel_output_socket)
         except KeyboardInterrupt:
             pass
         except (OSError, ValueError) as exc:

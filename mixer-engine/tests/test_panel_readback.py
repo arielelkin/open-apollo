@@ -225,3 +225,28 @@ def test_physical_paths(tmp_path, monkeypatch):
     assert profile.meter_frame(packed)[1] == set()
     assert list(profile.meters) == [left + "/meters/0", right + "/meters/0",
                                     profile.mon + "/meters/0", profile.mon + "/meters/1"]
+
+
+@pytest.mark.parametrize("row", [
+    "outputs since 41", "outputs since 42 manual 41", "outputs since 41 manual 0",
+    "outputs since 40 manual 41", "outputs since 0 manual 42", "outputs since 01 manual 1",
+    "outputs since 41 manual 1\nmute since 0",
+])
+def test_invalid_output_evidence(row):
+    with pytest.raises(ValueError):
+        panel.decode(TEXT + row + "\n")
+
+
+def test_output_evidence_bound_to_generation(source):
+    source.path.write_text(TEXT + "outputs since 41 manual 40\n")
+    assert source.poll() is None
+    assert (source.outputs_since, source.manual_generation, source.mute_since) == (41, 40, 0)
+    source.path.write_text(TEXT + "outputs since 0 manual 40\n")
+    assert source.poll() is None and not source.outputs_since
+    source.path.write_text(TEXT + "outputs since 41 manual 40\n")
+    assert source.poll() is None and not source.outputs_since
+    source.path.write_text(TEXT.replace("41", "42"))
+    assert source.poll() is not None and not source.outputs_since
+    source.path.write_text(TEXT.replace("41", "43") + "outputs since 43 manual 39\n")
+    with pytest.raises(ValueError, match="manual change"):
+        source.poll()

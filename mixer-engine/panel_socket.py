@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import os
+import signal
 import socket
 import stat
 import struct
@@ -23,7 +24,11 @@ def _peer_uid(writer):
 class LocalMonitor:
     """One same-UID listener, installed before the read-only observer starts."""
 
-    def __init__(self, observer, path):
+    property_path = "/devices/0/PanelControls"
+
+    def __init__(self, observer, path, write):
+        self.offer = ""
+        self.write = write
         self.observer = observer
         self.path = path
         self.server = None
@@ -32,6 +37,36 @@ class LocalMonitor:
         self.busy = False
         self.idle = asyncio.Event()
         self.idle.set()
+
+    def _offer(self, value):
+        self.offer = value
+        self.observer._publish(self.property_path, value)
+
+    def withdraw(self):
+        if self.offer:
+            self._offer("")
+
+    async def _accept(self, reader, writer):
+        self.peers.add(writer)
+        try:
+            if self.invalid or _peer_uid(writer) != os.getuid():
+                return
+            accepted = self.offer
+
+            async def read_request():
+                match = self.pattern.fullmatch(await reader.readuntil(b"\n"))
+                if match and not await reader.read(1):
+                    return match
+
+            match = await asyncio.wait_for(read_request(), .5)
+            if match and not self.invalid:
+                await self._request(writer, match, accepted)
+        except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+                asyncio.TimeoutError):
+            pass  # An empty receipt never constitutes a confirmation.
+        finally:
+            self.peers.discard(writer)
+            writer.close()
 
     async def __aenter__(self):
         st = self.path.parent.lstat()
@@ -64,7 +99,7 @@ class LocalMonitor:
             await self.server.start_serving()
             o.state.add_runtime_property(self.property_path, {"type": "string", "value": "", "readonly": True})
             o.state.get_prop_dict(self.property_path).update(
-                panel_control=True, panel_backend=o.profile.control_backend, panel_mute_only=True)
+                panel_control=True, **self.metadata)
             o.monitor = self
         except BaseException:
             self.close()
@@ -78,6 +113,7 @@ class LocalMonitor:
 
     def close(self):
         self.invalid = True
+        self.withdraw()
         if self.server:
             self.server.close()
         for writer in self.peers:
@@ -105,3 +141,28 @@ class LocalMonitor:
                 self.path.unlink()
         except FileNotFoundError:
             pass
+
+
+async def run_with_monitor(monitor):
+    observer = monitor.observer
+    loop = asyncio.get_running_loop()
+    stopped = False
+    task = asyncio.current_task()
+
+    def stop():
+        nonlocal stopped
+        # If observer.start() is already unwinding, leave the original
+        # failure intact through the socket and ioctl drain.
+        if not stopped and not observer._closing:
+            stopped = True
+            task.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, stop)
+    try:
+        async with monitor:
+            await observer.start()
+    except asyncio.CancelledError:
+        if not stopped:
+            raise
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)

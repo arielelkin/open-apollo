@@ -94,7 +94,7 @@ pub(super) fn draw<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &E
             let row = Rect::new(left, 306.0, width - 28.0, 30.0);
             label(ui, Rect::new(left, row.y, caption, row.h), name, 12.0, TEXT, Align::Left);
             let button = action(PanelControl::Mute);
-            let muted_label = button.muted_label(mixer, mon && mixer.panel_mute_only());
+            let muted_label = button.muted_label(mixer, mon && mixer.panel_mute_status_only(button.available));
             mute_button(ui, row, caption, state(mute), button, muted_label);
         }
 

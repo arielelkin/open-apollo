@@ -185,3 +185,26 @@ def test_other_write_errors_raise_and_close_control(synthetic_alsa):
     assert exc.value.errno == errno.EIO
     lib.snd_ctl_elem_write.assert_called_once()
     lib.snd_ctl_close.assert_called_once()
+
+
+def test_output_lease_uses_distinct_element_and_original_deadline(synthetic_alsa):
+    lib, source, clock = synthetic_alsa
+    ready = Mock(return_value=True)
+    with panel_alsa.control(SYNTHETIC_CARD, source, outputs=True, output_ready=ready) as write:
+        clock.return_value = DEADLINE - 1_500_000_000
+        assert write(5, 192, GENERATION, DEADLINE) is False
+        clock.return_value = DEADLINE - 2_000_000_000
+        ready.return_value = False
+        assert write(5, 192, GENERATION, DEADLINE) is False
+        lib.snd_ctl_elem_write.assert_not_called()
+        lib.snd_ctl_elem_value_set_integer64.reset_mock()
+        ready.return_value = True
+        assert write(5, 192, GENERATION, DEADLINE) is True
+        lib.snd_ctl_elem_lock.assert_called_once()
+        lib.snd_ctl_close.assert_not_called()
+    handle, ident = lib.snd_ctl_elem_lock.call_args.args
+    lib.snd_ctl_elem_id_set_name.assert_called_once_with(ident, b"Twin MkII Outputs")
+    fields = [entry.args[2].value for entry in lib.snd_ctl_elem_value_set_integer64.call_args_list]
+    assert fields == [5, 192, GENERATION, DEADLINE]
+    lib.snd_ctl_elem_write.assert_called_once()
+    lib.snd_ctl_close.assert_called_once_with(handle)

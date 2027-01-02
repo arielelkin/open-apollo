@@ -1,4 +1,4 @@
-//! Continuous desktop turns. Keep one hardware operation in flight and
+//! Continuous desktop and duplex output turns. Keep one hardware operation in flight and
 //! one replaceable pointer position. Only a confirmed edit may hand the
 //! gesture to a fresh grant. Never send a backlog of intermediate levels.
 use super::{Action, ControlId, EngineMixer, Grant, Offer, PREVIEW_WINDOW, PanelControl, Policy, RuntimeControl};
@@ -11,6 +11,10 @@ pub(crate) struct Turn {
     focus: String,
     key: &'static str,
     mic: bool,
+    policy: Policy,
+    // Stamp a replacement goal when the user moves, before any wait for
+    // the previous operation or the socket worker.
+    deadline: Option<i64>,
     pub(super) origin: u8,
     pub(super) goal: u8,
     sent: u8,
@@ -36,6 +40,7 @@ impl Turn {
         let RuntimeControl { current, grant, id, .. } = control;
         Self {
             bound: Some(id.clone()), id, kind, focus: focus.to_owned(), key: grant.key, mic: grant.mic_edit,
+            policy: grant.policy, deadline: None,
             origin: current, goal: current, sent: current, moved: Instant::now(), released: false,
         }
     }
@@ -44,7 +49,8 @@ impl Turn {
         let client = mixer.monitor_client.as_ref()?;
         if client.failed || client.ended || !mixer.panel_live()
             || mixer.panel_value("/devices/0/FrontPanelFocus")?.as_str()? != self.focus
-            || (self.sent != self.goal && self.moved.elapsed() >= PREVIEW_WINDOW)
+            || (self.sent != self.goal && (self.moved.elapsed() >= PREVIEW_WINDOW
+                || self.deadline.is_some_and(|d| !super::outputs::fresh_dispatch(d))))
         {
             return None;
         }
@@ -52,17 +58,25 @@ impl Turn {
         if let Some(p) = &client.pending {
             // A physical turn to a third value always takes precedence.
             return (self.bound.is_none() && p.offer.runtime == Some((self.kind, self.sent))
+                && !p.offer.outputs.as_ref().is_some_and(|o| o.conflict)
                 && (live == self.sent || Some(live) == p.offer.preview_from)).then_some(Step::Hold);
         }
         if live != self.sent { return None; }
         if self.bound.is_none() {
-            let (used, Receipt::Confirmed) = client.consumed.as_ref()? else { return None };
-            // The grant subscription can lag the receipt and readback.
+            let (used, receipt) = client.consumed.as_ref()?;
             let text = mixer.runtime_property()?;
-            if text.is_empty() || text.split_once(' ')?.0 == used { return Some(Step::Hold); }
+            match (self.policy, receipt) {
+                (Policy::Outputs(_), Receipt::Applied(next))
+                    if super::outputs::token(text)?.as_bytes() == next => (),
+                (Policy::Desktop, Receipt::Confirmed) => {
+                    // The desktop grant subscription can lag the receipt and readback.
+                    if text.is_empty() || text.split_once(' ')?.0 == used { return Some(Step::Hold); }
+                }
+                _ => return None,
+            }
         }
         let control = mixer.runtime_control(self.kind)?;
-        if control.grant.policy != Policy::Desktop || control.grant.key != self.key
+        if control.grant.policy != self.policy || control.grant.key != self.key
             || control.grant.mic_edit != self.mic || self.bound.as_ref().is_some_and(|id| id != &control.id)
         {
             return None;
@@ -73,7 +87,11 @@ impl Turn {
         }
         self.sent = self.goal;
         self.bound = None;
-        Some(Step::Send(control.offer(self.kind, self.goal, mixer.panel_mon()?)))
+        let offer = control.offer_at(self.kind, self.goal, mixer.panel_mon()?, self.deadline);
+        if let Some(output) = &offer.outputs {
+            self.policy = Policy::Outputs(output.expected);
+        }
+        Some(Step::Send(offer))
     }
 }
 
@@ -94,7 +112,13 @@ impl EngineMixer {
     }
 
     pub(crate) fn update_turn(&mut self, action: &Action) -> bool {
-        let Some(turn) = self.monitor_client.as_mut().and_then(|c| c.turn.as_mut()) else { return false };
+        let Some(client) = self.monitor_client.as_mut() else { return false };
+        let Some(turn) = client.turn.as_mut() else { return false };
+        if matches!(turn.policy, Policy::Outputs(_))
+            && matches!(action, Action::GestureBegin(_) | Action::Tap(_)) {
+            client.turn = None;
+            return false;
+        }
         if turn.released || turn.id != *action.id() { return false; }
         match action {
             Action::Set(_, position) => {
@@ -103,6 +127,9 @@ impl EngineMixer {
                         goal.max(ua_engine::tapers::preamp::MIN_DB as u8)
                     } else { goal };
                     turn.moved = Instant::now();
+                    if matches!(turn.policy, Policy::Outputs(_)) {
+                        turn.deadline = Some(super::outputs::deadline());
+                    }
                 }
             }
             Action::GestureEnd(_) => turn.released = true,

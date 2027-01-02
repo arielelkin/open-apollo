@@ -244,7 +244,6 @@ def test_malformed_wrong_user_expired_and_busy(observer, monkeypatch):
                 assert not await exchange(ctl, bad)
             with monkeypatch.context() as patch:
                 patch.setattr(panel_socket, "_peer_uid", lambda writer: os.getuid() + 1)
-                patch.setattr(panel_mute, "_peer_uid", panel_socket._peer_uid)
                 assert not await exchange(ctl, line)
             panel_readback.time.now += panel_readback.PANEL_TIMEOUT_NS
             assert await exchange(ctl, line) == b"declined " + line

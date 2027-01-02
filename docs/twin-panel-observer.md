@@ -68,3 +68,42 @@ previous action. Treat an unknown outcome as a reason to check the panel
 and end the session. Quit the observer before checking driver ownership and
 removing the module. A previous socket is never removed automatically on
 startup.
+
+## Optional full output control
+
+The [MON and HP1 profile](../driver/TWIN-MKII.md#optional-mon-and-hp1-outputs)
+is a separate choice for a disconnected bench. It has passed simulated
+checks only. Both levels can reach 0 dB. Unmute and DIM removal can raise
+the signal immediately. Keep speakers and headphones disconnected until
+the physical outputs have been checked.
+
+With the staged duplex session running, the owner needs `mkii_outputs=1`
+and `--observe-panel CARD --panel-output-socket PATH`. Use the same private
+directory permissions as for mute. The module options and socket options
+for one-way mute and full control are mutually exclusive. The owner locks
+the ALSA output control. This lock does not reserve the PCM streams.
+
+The Linux Console with `panel-compat` uses the same explicit
+`--panel --engine 127.0.0.1:4710 --monitor-socket PATH` arguments.
+The owner's advertised capabilities determine which actions are available.
+The two TCP layouts remain read-only for this observer. The CLI can make
+one absolute change using the private socket. For example, to set HP1
+to −72.5 dB, use
+
+```sh
+python3 tools/oa-daemon-client.py --port 4710 panel --output PATH hp -72.5 --json
+```
+
+`level` and `hp` take half-dB steps from −96 through 0. `mute`, `dim` and
+`mono` take `on` or `off`. Each request binds the current offer, starting
+value, target and expiry. It must reach dispatch within 500 ms, and a
+matching receipt must arrive within two seconds. A held drag continues
+only on the exact next offer after fresh readback. A physical panel change
+cancels the remaining turn.
+
+A declined action made no change. A changed result means the setting was
+applied and then superseded. Read the current settings before a new action.
+If the outcome is unknown, stop editing and inspect the physical panel.
+Never replay the request. Before stopping either stream, physically mute
+MON and lower both levels. The readback reports device settings, it cannot
+establish analog silence.

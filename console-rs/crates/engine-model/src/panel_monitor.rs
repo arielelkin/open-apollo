@@ -1,4 +1,4 @@
-//! One explicit local MON operation at a time. Never use the engine SET
+//! One explicit local panel operation at a time. Never use the engine SET
 //! path. Neither an acknowledgement nor an offer is a new knob reading.
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -27,6 +27,7 @@ struct Offer {
     // Stop painting the preview if the hardware moves to a third value.
     preview_from: Option<u8>,
     desktop3: bool,
+    outputs: Option<twin_mkii::OutputRequest>,
     // The guarded PAD, like MIC/LINE, requires an exact target readback.
     parked_pad: bool,
     phantom_peer: Option<u8>,
@@ -40,46 +41,84 @@ impl Offer {
     }
 }
 
+// Only the optional Linux transport constructs successful wire receipts.
+#[cfg_attr(not(all(feature = "panel-compat", target_os = "linux")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Receipt {
     Confirmed,
-    // Only the runtime can state explicitly that no command was dispatched.
+    // The output owner names the only grant that can continue this gesture.
+    Applied([u8; 32]),
+    // The local worker stopped before sending any bytes. The grant is unused.
+    NotSent,
+    // The owner explicitly reports no dispatch for the submitted line.
     Declined,
     // The target was observed, then the panel moved again.
     Changed,
     Unknown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    Supervised,
+    Runtime,
+    Outputs(i64),
+}
+
 #[cfg(all(feature = "panel-compat", target_os = "linux"))]
-fn request(path: &Path, message: &str, runtime: bool, start: Instant) -> std::io::Result<Receipt> {
-    use std::io::Write;
-    use std::net::Shutdown;
-    use std::os::unix::net::UnixStream;
+fn connect_local(path: &Path, protocol: Protocol) -> std::io::Result<std::os::unix::net::UnixStream> {
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
     let fd = net::socket_with(AddressFamily::UNIX, SocketType::STREAM,
                               SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None)?;
     net::connect(&fd, &SocketAddrUnix::new(path)?)?;
     let uid = rustix::process::getuid();
-    if uid.is_root() || net::sockopt::socket_peercred(&fd)?.uid != uid {
-        return Ok(Receipt::Unknown);
+    if uid.is_root() || net::sockopt::socket_peercred(&fd)?.uid != uid
+        || (matches!(protocol, Protocol::Outputs(_)) && uid != rustix::process::geteuid()) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
     }
-    let mut stream = UnixStream::from(fd);
-    if start.elapsed() >= Duration::from_millis(500) {
-        return Ok(Receipt::Unknown);
-    }
-    stream.set_nonblocking(false)?;
-    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
-    stream.write_all(format!("{message}\n").as_bytes())?;
-    stream.shutdown(Shutdown::Write)?;
-    read_receipt(stream, message, runtime, start, LIMIT)
+    Ok(fd.into())
 }
 
 #[cfg(all(feature = "panel-compat", target_os = "linux"))]
-fn read_receipt(mut stream: std::os::unix::net::UnixStream, message: &str, runtime: bool,
+fn request(path: &Path, message: &str, protocol: Protocol, start: Instant) -> std::io::Result<Receipt> {
+    let stream = match connect_local(path, protocol) {
+        Err(_) if matches!(protocol, Protocol::Outputs(_)) => return Ok(Receipt::NotSent),
+        result => result?,
+    };
+    send_request(stream, message, protocol, start)
+}
+
+#[cfg(all(feature = "panel-compat", target_os = "linux"))]
+fn send_request(mut stream: std::os::unix::net::UnixStream, message: &str, protocol: Protocol,
+                start: Instant) -> std::io::Result<Receipt> {
+    use std::io::Write;
+    use std::net::Shutdown;
+    let setup = stream.set_nonblocking(false).and_then(|_| stream.set_write_timeout(Some(PREVIEW_WINDOW)));
+    if let Protocol::Outputs(deadline) = protocol {
+        if setup.is_err() || start.elapsed() >= PREVIEW_WINDOW || !twin_mkii::fresh_dispatch(deadline) {
+            return Ok(Receipt::NotSent);
+        }
+    } else if start.elapsed() >= PREVIEW_WINDOW {
+        return Ok(Receipt::Unknown);
+    }
+    setup?;
+    // From write_all onward any error may mean partial delivery.
+    stream.write_all(format!("{message}\n").as_bytes())?;
+    stream.shutdown(Shutdown::Write)?;
+    let limit = match protocol {
+        Protocol::Outputs(deadline) => Duration::from_nanos(deadline.saturating_sub(twin_mkii::boot_ns()).max(0) as u64)
+            + start.elapsed(),
+        _ => LIMIT,
+    };
+    read_receipt(stream, message, protocol, start, limit)
+}
+
+#[cfg(all(feature = "panel-compat", target_os = "linux"))]
+fn read_receipt(mut stream: std::os::unix::net::UnixStream, message: &str, protocol: Protocol,
                 start: Instant, limit: Duration) -> std::io::Result<Receipt> {
     use std::io::{Error, ErrorKind, Read};
-    let mut reply = [0; 96];
+    let mut reply = [0; 128];
+    let runtime = protocol != Protocol::Supervised;
     let verb = if runtime { "applied" } else { "verified" };
     let expected = format!("{verb} {message}\n");
     let declined = format!("declined {message}\n");
@@ -93,7 +132,13 @@ fn read_receipt(mut stream: std::os::unix::net::UnixStream, message: &str, runti
             other => other?,
         };
         if n == 0 {
-            return Ok(if &reply[..used] == expected.as_bytes() {
+            return Ok(if let Protocol::Outputs(deadline) = protocol {
+                if twin_mkii::boot_ns() >= deadline {
+                    Receipt::Unknown
+                } else {
+                    twin_mkii::output_receipt(&reply[..used], message)
+                }
+            } else if &reply[..used] == expected.as_bytes() {
                 Receipt::Confirmed
             } else if runtime && &reply[..used] == declined.as_bytes() {
                 Receipt::Declined
@@ -112,7 +157,7 @@ struct Pending {
     offer: Offer,
     start: Instant,
     result: Receiver<Receipt>,
-    received: bool,
+    received: Option<Receipt>,
     // The owner withdraws its entire grant while checking the hardware.
     // Keep only enough context to start a local, independent knob gesture.
     preview_grant: Option<String>,
@@ -120,7 +165,7 @@ struct Pending {
 
 pub(crate) struct Client {
     socket: PathBuf,
-    request: fn(&Path, &str, bool, Instant) -> std::io::Result<Receipt>,
+    request: fn(&Path, &str, Protocol, Instant) -> std::io::Result<Receipt>,
     generation: Option<u64>,
     desktop_session: Option<u64>,
     pending: Option<Pending>,
@@ -282,7 +327,8 @@ impl EngineMixer {
     }
 
     fn dispatch_monitor(&mut self, offer: Offer) {
-        let painted = (offer.desktop3 && self.desktop.is_some()).then(|| self.available_controls());
+        let painted = (offer.outputs.is_some() || (offer.desktop3 && self.desktop.is_some()))
+            .then(|| self.available_controls());
         let preview_grant = self.runtime_property().filter(|_| offer.physical_control()).map(str::to_owned);
         let client = self.monitor_client.as_mut().unwrap();
         if client.pending.is_some() { return; }
@@ -291,9 +337,15 @@ impl EngineMixer {
         let socket = client.socket.clone();
         let request = client.request;
         let message = offer.message.clone();
-        let runtime = offer.runtime.is_some();
+        let protocol = if let Some(output) = &offer.outputs {
+            Protocol::Outputs(output.deadline)
+        } else if offer.runtime.is_some() {
+            Protocol::Runtime
+        } else {
+            Protocol::Supervised
+        };
         let worker = std::thread::Builder::new().name("panel-monitor".into()).spawn(move || {
-            let _ = sender.send(request(&socket, &message, runtime, start).unwrap_or(Receipt::Unknown));
+            let _ = sender.send(request(&socket, &message, protocol, start).unwrap_or(Receipt::Unknown));
         });
         if worker.is_err() {
             client.failed = true;
@@ -303,7 +355,7 @@ impl EngineMixer {
         client.notice = None;
         client.recent = painted.map(|keys| (start, keys));
         client.generation = self.store.connection().map(|c| c.generation());
-        client.pending = Some(Pending { offer, start, result, received: false, preview_grant });
+        client.pending = Some(Pending { offer, start, result, received: None, preview_grant });
     }
 
     pub(crate) fn poll_monitor(&mut self) -> bool {
@@ -317,8 +369,7 @@ impl EngineMixer {
             .is_some_and(|(id, _)| !self.current_drag(id));
         if stale_drag { self.cancel_panel_preview(); }
         let live = self.panel_mon().filter(|_| self.monitor_capable());
-        let confirmed = self.monitor_client.as_ref().and_then(|c| c.pending.as_ref())
-            .is_none_or(|p| self.runtime_confirmed(&p.offer));
+        let confirmed = self.poll_readback();
         let generation = self.store.connection().map(|c| c.generation());
         let session = self.desktop.as_ref().and_then(|d| d.control_session())
             .filter(|_| self.runtime_property().is_some() && live.is_some());
@@ -328,7 +379,8 @@ impl EngineMixer {
         // old colours on a fresh grant, a real problem, or loss of the owner.
         let refreshed = client.recent.as_ref().is_some_and(|(start, _)| {
             start.elapsed() >= PREVIEW_WINDOW || client.failed || client.ended
-                || session.is_none() || session != client.desktop_session
+                || (session.is_none() && !client.pending.as_ref().is_some_and(|p| p.offer.outputs.is_some()))
+                || session != client.desktop_session
                 || (client.pending.is_none() && !matches!(client.consumed, Some((_, Receipt::Confirmed))))
         });
         let renewed = client.recent.is_some() && client.pending.is_none() && self.has_runtime_control();
@@ -400,41 +452,63 @@ impl Client {
             }
         }
         let Some(p) = &mut self.pending else { return false };
-        if !p.received {
-            match p.result.try_recv() {
-                Ok(Receipt::Confirmed) => p.received = true,
-                Ok(receipt @ (Receipt::Declined | Receipt::Changed))
-                    if p.offer.runtime.is_some() && p.start.elapsed() <= LIMIT
-                        && (receipt == Receipt::Declined || p.offer.physical_control()) => {
-                    // A fresh user gesture with a new token is required. Never retry.
-                    self.consumed = p.offer.message.split_once(' ')
-                        .map(|(token, _)| (token.to_owned(), receipt));
-                    self.notice = Some((Instant::now(), if receipt == Receipt::Changed {
-                        "Setting changed again"
-                    } else if matches!(p.offer.runtime, Some((PanelControl::Phantom(_), 0))) {
-                        PHANTOM_OFF_DECLINED
-                    } else {
-                        "Change declined"
-                    }));
-                    self.pending = None;
-                    return true;
-                }
-                Ok(_) | Err(TryRecvError::Disconnected) => self.failed = true,
-                Err(TryRecvError::Empty) => (),
+        // Drain first. The worker checked the deadline at EOF, but the UI
+        // can wake later. An expired or superseded success ends this turn.
+        let result = match p.received {
+            Some(receipt) => Some(receipt),
+            None => match p.result.try_recv() {
+                Ok(receipt) => Some(receipt),
+                Err(TryRecvError::Disconnected) => Some(Receipt::Unknown),
+                Err(TryRecvError::Empty) => None,
             }
-        }
-        if self.failed || p.start.elapsed() > LIMIT {
-            self.fail_pending();
-            return true;
+        };
+        let output = p.offer.outputs.as_ref();
+        let expired = output.map_or_else(|| p.start.elapsed() > LIMIT, |o| twin_mkii::boot_ns() >= o.deadline);
+        let result = match result {
+            Some(Receipt::Applied(_)) if output.is_some_and(|o| o.conflict || expired) => Some(Receipt::Changed),
+            other => other,
+        };
+        match result {
+            Some(Receipt::NotSent) if output.is_some() => {
+                self.notice = Some((Instant::now(), "Change not sent"));
+                self.turn = None;
+                self.pending = None;
+                return true;
+            }
+            Some(receipt @ (Receipt::Declined | Receipt::Changed))
+                if p.offer.runtime.is_some() && (output.is_some() || !expired)
+                    && (receipt == Receipt::Declined || p.offer.physical_control() || output.is_some()) => {
+                // A fresh user gesture with a new token is required. Never retry.
+                self.consumed = p.offer.message.split_once(' ')
+                    .map(|(token, _)| (token.to_owned(), receipt));
+                self.notice = Some((Instant::now(), if receipt == Receipt::Changed {
+                    "Setting changed again"
+                } else if matches!(p.offer.runtime, Some((PanelControl::Phantom(_), 0))) {
+                    PHANTOM_OFF_DECLINED
+                } else {
+                    "Change declined"
+                }));
+                if output.is_some() { self.turn = None; }
+                self.pending = None;
+                return true;
+            }
+            Some(Receipt::Confirmed) if output.is_none() && !expired => p.received = result,
+            Some(Receipt::Applied(_)) if output.is_some() && !expired => p.received = result,
+            None if !expired => return false,
+            _ => {
+                self.fail_pending();
+                return true;
+            }
         }
         // The observer does not attach a nonce to samples. An earlier
         // transient match cannot be attributed to this receipt.
         // Runtime receipts use the commanded field's readback. A physical
         // MON turn in the meantime is independent of an input edit.
-        if p.received && confirmed && (p.offer.runtime.is_some() || Some(p.offer.target) == live) {
+        if let Some(receipt) = p.received
+            && confirmed && (p.offer.runtime.is_some() || Some(p.offer.target) == live) {
             if p.offer.runtime.is_some() {
                 self.consumed = p.offer.message.split_once(' ')
-                    .map(|(token, _)| (token.to_owned(), Receipt::Confirmed));
+                    .map(|(token, _)| (token.to_owned(), receipt));
             }
             // The runtime has a typed receipt, never external recorder proof.
             self.verified = self.pending.take().map(|p| p.offer).filter(|o| o.runtime.is_none());
@@ -475,7 +549,7 @@ mod tests {
     fn pending() -> (Client, mpsc::Sender<Receipt>) {
         let (sender, result) = mpsc::channel();
         let offer = parse("0123456789abcdef0123456789abcdef 148 0 136 0", (148, false)).unwrap();
-        let request = Pending { offer, start: Instant::now(), result, received: false, preview_grant: None };
+        let request = Pending { offer, start: Instant::now(), result, received: None, preview_grant: None };
         (Client { socket: PathBuf::new(), request: |_, _, _, _| unreachable!(), generation: Some(5), desktop_session: None, pending: Some(request),
                   verified: None, failed: false, failed_phantom: false, ended: false, drag: None, turn: None, consumed: None,
                   notice: None, recent: None }, sender)
@@ -622,7 +696,8 @@ mod tests {
             let (client, mut server) = UnixStream::pair().unwrap();
             writeln!(server, "{verb} {message}").unwrap();
             drop(server);
-            assert_eq!(read_receipt(client, message, runtime, Instant::now(), LIMIT).unwrap(), expected);
+            let protocol = if runtime { Protocol::Runtime } else { Protocol::Supervised };
+            assert_eq!(read_receipt(client, message, protocol, Instant::now(), LIMIT).unwrap(), expected);
         }
         let (mut client, sender) = pending();
         let offer = &mut client.pending.as_mut().unwrap().offer;
@@ -675,11 +750,11 @@ mod tests {
             let (client, mut server) = UnixStream::pair().unwrap();
             server.write_all(reply.as_bytes()).unwrap();
             drop(server);
-            let receipt = read_receipt(client, message, false, Instant::now(), LIMIT).unwrap();
+            let receipt = read_receipt(client, message, Protocol::Supervised, Instant::now(), LIMIT).unwrap();
             assert_eq!(receipt == Receipt::Confirmed, reply == good);
         }
         let (client, mut server) = UnixStream::pair().unwrap();
         server.write_all(good.as_bytes()).unwrap();
-        assert!(read_receipt(client, message, false, Instant::now(), Duration::from_millis(50)).is_err());
+        assert!(read_receipt(client, message, Protocol::Supervised, Instant::now(), Duration::from_millis(50)).is_err());
     }
 }

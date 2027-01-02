@@ -3,11 +3,20 @@
 from contextlib import contextmanager
 import ctypes as c
 import errno
+from functools import partial
 import os
 import time
 
 NAME = b"Twin MkII MON Mute ON"
+OUTPUTS_NAME = b"Twin MkII Outputs"
 INTEGER64 = 6  # SND_CTL_ELEM_TYPE_INTEGER64
+OUTPUT_MAX_AGE_NS = 500_000_000
+OUTPUT_TIMEOUT_NS = 2_000_000_000
+
+
+def fresh_dispatch(now, deadline):
+    # The client fixes the deadline at dispatch, including all queueing time.
+    return deadline < 1 << 63 and 0 <= now - (deadline - OUTPUT_TIMEOUT_NS) < OUTPUT_MAX_AGE_NS
 
 
 def check(status):
@@ -16,7 +25,7 @@ def check(status):
 
 
 @contextmanager
-def control(card, source):
+def control(card, source, *, outputs=False, output_ready=None):
     """Use libasound's hardware backend directly, without config or plugins."""
     lib = c.CDLL("libasound.so.2")
     handle = c.c_void_p()
@@ -29,7 +38,7 @@ def control(card, source):
 
     ident, info, value = map(allocate, ("id", "info", "value"))
     lib.snd_ctl_elem_id_set_interface(ident, 0)  # SND_CTL_ELEM_IFACE_CARD
-    lib.snd_ctl_elem_id_set_name(ident, NAME)
+    lib.snd_ctl_elem_id_set_name(ident, OUTPUTS_NAME if outputs else NAME)
     lib.snd_ctl_elem_info_set_id(info, ident)
     lib.snd_ctl_elem_value_set_id(value, ident)
 
@@ -40,15 +49,19 @@ def control(card, source):
         except (OSError, ValueError) as error:
             raise OSError("panel device changed") from error
 
-    def mute(generation, deadline):
+    def write(operation, target, generation, deadline):
         # Only the request itself may return a definitive refusal. Never
         # confuse an ESTALE from the binding checks with that receipt.
         verify()
-        if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= deadline:
+        if not outputs and time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= deadline:
             return False
-        fields = (2, 1, generation, deadline)
+        fields = (operation, target, generation, deadline)
         for index, field in enumerate(fields):
             lib.snd_ctl_elem_value_set_integer64(value, index, c.c_longlong(field))
+        # Card verification can stall after the worker leaves its queue.
+        if outputs and ((output_ready is not None and not output_ready()) or
+                        not fresh_dispatch(time.clock_gettime_ns(time.CLOCK_BOOTTIME), deadline)):
+            return False
         rc = lib.snd_ctl_elem_write(handle, value)
         verify()
         if rc in (-errno.ESTALE, -errno.EALREADY, -errno.EBUSY):
@@ -68,6 +81,6 @@ def control(card, source):
                 lib.snd_ctl_elem_info_is_readable(info) or lib.snd_ctl_elem_info_is_user(info)):
             raise ValueError("unexpected Twin control")
         check(lib.snd_ctl_elem_lock(handle, ident))
-        yield mute
+        yield write if outputs else partial(write, 2, 1)
     finally:
         check(lib.snd_ctl_close(handle))

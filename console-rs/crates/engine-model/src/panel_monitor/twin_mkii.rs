@@ -5,6 +5,11 @@ use super::{Action, Control, ControlId, EngineMixer, OFFER, Offer, PREVIEW_WINDO
 use ua_engine::tapers::{self, monitor};
 use PanelControl::*;
 
+mod outputs;
+use outputs::{OutputState, OUTPUT_BACKEND};
+pub(super) use outputs::{OutputRequest, boot_ns};
+#[cfg(all(feature = "panel-compat", target_os = "linux"))]
+pub(super) use outputs::{fresh_dispatch, output_receipt};
 mod turn;
 pub(super) use turn::Turn;
 
@@ -40,6 +45,7 @@ pub(super) fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
         runtime: None,
         preview_from: None,
         desktop3: false,
+        outputs: None,
         parked_pad: false,
         phantom_peer: None,
     })
@@ -60,8 +66,15 @@ const KEYS: &[(&str, PanelControl)] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Policy {
     Desktop,
+    Outputs(OutputState),
     Bench,
     Legacy,
+}
+
+impl Policy {
+    fn continuous(self) -> bool {
+        matches!(self, Self::Desktop | Self::Outputs(_))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,7 +91,7 @@ struct Grant<'a> {
 
 impl Grant<'_> {
     fn target(&self, kind: PanelControl, current: u8, position: f64) -> Option<u8> {
-        if self.policy != Policy::Desktop {
+        if !self.policy.continuous() {
             return kind.drag(current, position, self.ceiling(kind));
         }
         Self::desktop_target(kind, current, position)
@@ -282,7 +295,7 @@ fn live_effect_allowed((raw, muted): (u8, bool), active: u8, current: u8) -> boo
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Input {
     line: bool,
     linked: bool,
@@ -364,14 +377,28 @@ struct RuntimeControl<'a> {
 }
 
 impl RuntimeControl<'_> {
-    fn offer(self, kind: PanelControl, value: u8, mut target: (u8, bool)) -> Offer {
+    fn offer(self, kind: PanelControl, value: u8, target: (u8, bool)) -> Offer {
+        self.offer_at(kind, value, target, None)
+    }
+
+    fn offer_at(self, kind: PanelControl, value: u8, mut target: (u8, bool), deadline: Option<i64>) -> Offer {
         match kind {
             Level => target.0 = value,
             Mute => target.1 = value != 0,
             _ => (),
         }
+        let token = self.grant.token;
+        let key = self.grant.key;
+        let (message, outputs) = if let Policy::Outputs(state) = self.grant.policy {
+            let deadline = deadline.unwrap_or_else(outputs::deadline);
+            let request = OutputRequest::new(state, kind, value, deadline);
+            (format!("{token} {key} {} {value} {deadline}", self.current), Some(request))
+        } else {
+            (format!("{token} {key} {value}"), None)
+        };
         Offer {
-            message: format!("{} {} {value}", self.grant.token, self.grant.key),
+            message,
+            outputs,
             id: self.id,
             target,
             label: "",
@@ -457,7 +484,8 @@ impl PanelControl {
         // Readbacks and the rotated token can arrive on separate subscriptions.
         // A new physical selection or reading cancels even an in-flight drag
         // whose control is still available under the same token.
-        let source = if grant.mic_edit { ".mic" } else { "" };
+        let source = if matches!(grant.policy, Policy::Outputs(_)) { ".outputs" }
+            else if grant.mic_edit { ".mic" } else { "" };
         let strip = format!("panel-{}.{focus}.{current}{source}-{}", grant.token, grant.key);
         ControlId { strip: strip.into(), control }
     }
@@ -529,8 +557,21 @@ impl EngineMixer {
         // Older owners do not tag the protocol. Require the exact device
         // type and physical topology even for a tagged grant. An unknown
         // tag must never fall back to the legacy protocol.
-        if property.extra.get("panel_backend").is_some_and(|id| id != "twin-mkii-v1")
-            || !self.store.tree().is_panel(0)
+        let text = property.value.as_ref()?.as_str()?;
+        match property.extra.get("panel_backend") {
+            Some(id) if id == OUTPUT_BACKEND => {
+                if path != CONTROLS || self.desktop.is_some() || !self.panel_only
+                    || property.extra.contains_key("panel_mute_only")
+                    || !property.meta.readonly || property.meta.ty.as_deref() != Some("string")
+                    || (!text.is_empty() && outputs::token(text).is_none())
+                {
+                    return None;
+                }
+            }
+            Some(id) if id != "twin-mkii-v1" => return None,
+            _ => (),
+        }
+        if !self.store.tree().is_panel(0)
             || !self.is_twin() || self.store.topologies().len() != 1
         {
             return None;
@@ -541,14 +582,19 @@ impl EngineMixer {
         {
             return None;
         }
-        property.value.as_ref()?.as_str()
+        Some(text)
     }
 
     pub(super) fn runtime_property(&self) -> Option<&str> {
         self.twin_grant(CONTROLS)
     }
 
-    pub fn panel_mute_only(&self) -> bool {
+    /// With a local read-only connection, a lit mute is status, not an
+    /// invitation to unmute. Preserve the label during a turn's short echo.
+    pub fn panel_mute_status_only(&self, available: bool) -> bool {
+        if self.output_backend() {
+            return !available;
+        }
         self.tagged_runtime().is_some() && self.store.property(CONTROLS)
             .and_then(|p| p.extra.get("panel_mute_only")?.as_bool()) == Some(true)
     }
@@ -569,6 +615,14 @@ impl EngineMixer {
             return None;
         }
         let mut text = self.runtime_property()?;
+        if self.output_backend() {
+            if client.pending.is_some() { return None; }
+            let control = self.output_control(kind, text)?;
+            if client.consumed.as_ref().is_some_and(|(token, _)| token == control.grant.token) {
+                return None;
+            }
+            return Some(control);
+        }
         if let Some(p) = &client.pending {
             let previous = p.preview_grant.as_deref()?;
             if !kind.knob() || kind == p.offer.runtime?.0 || p.start.elapsed() >= PREVIEW_WINDOW {
@@ -810,7 +864,7 @@ impl EngineMixer {
         } else {
             let offer = &client.pending.as_ref()?.offer;
             let (edited, target) = offer.runtime?;
-            if edited != kind { return None; }
+            if edited != kind || offer.outputs.as_ref().is_some_and(|o| o.conflict) { return None; }
             let live = kind.value(self)?;
             if live != offer.preview_from? && live != target { return None; }
             target
@@ -863,7 +917,7 @@ impl EngineMixer {
         let client = self.monitor_client.as_ref()?;
         let knob = kind.knob();
         let value = match action {
-            Action::GestureBegin(_) if knob && policy == Policy::Desktop
+            Action::GestureBegin(_) if knob && policy.continuous()
                 && client.pending.is_none() && client.turn.is_none() => {
                 let focus = self.panel_value("/devices/0/FrontPanelFocus")?.as_str()?;
                 let turn = Turn::new(kind, control, focus);
@@ -887,7 +941,7 @@ impl EngineMixer {
         };
         if client.pending.is_some() || client.turn.is_some() || value == current
             || (control.attenuate_only && value > current) { return None; }
-        if policy != Policy::Desktop {
+        if !policy.continuous() {
             let ceiling = control.grant.ceiling(kind);
             if kind == HP && (value > 148 || value > hp_limit(current, ceiling)) { return None; }
             if let Gain(_) = kind {

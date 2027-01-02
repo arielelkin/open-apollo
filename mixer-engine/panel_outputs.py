@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Explicit Twin MkII DUO output controls on the local observer socket."""
+import asyncio
+import logging
+import re
+import secrets
+import time
+
+from hardware import monitor_hw_to_tapered
+from panel_alsa import OUTPUT_MAX_AGE_NS, OUTPUT_TIMEOUT_NS, fresh_dispatch
+from panel_readback import PANEL_TIMEOUT_NS
+from panel_socket import LocalMonitor
+from panel_twin_mkii import TwinMkII
+
+
+# Wire key -> guarded driver operation, decoded physical field, inclusive maximum.
+OUTPUTS = {
+    "level": (1, "monitor_level_raw", 192),
+    "mute": (2, "monitor_mute", 1),
+    "hp": (5, "hp1_level_raw", 192),
+    "dim": (6, "monitor_dim", 1),
+    "mono": (7, "monitor_mono", 1),
+}
+OFFER = " outputs " + " ".join(OUTPUTS)
+
+
+def _now():
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+
+class PanelOutputs(LocalMonitor):
+    profile_type = TwinMkII
+    metadata = dict(panel_backend="twin-mkii-outputs-v1")
+    pattern = re.compile(rb"([0-9a-f]{32}) (level|mute|hp|dim|mono) "
+                         rb"(0|[1-9][0-9]{0,2}) (0|[1-9][0-9]{0,2}) ([1-9][0-9]{0,18})\n")
+
+    def __init__(self, observer, path, write):
+        super().__init__(observer, path, write)
+        self.sample_ns = 0
+        self.first_grant_ns = None
+        self.pending = None
+        self.dispatched = {}
+
+    def _live(self, now):
+        o = self.observer
+        return (not self.invalid and not o._closing
+                and self.server is not None and self.server.is_serving()
+                and o.server is not None and o.server.is_serving()
+                and 0 <= now - self.sample_ns < OUTPUT_MAX_AGE_NS)
+
+    def check_offer(self):
+        """A stalled page or a STOP can revoke a grant without a new sample."""
+        if not self._live(_now()) or not self.observer.source.outputs_since:
+            self.withdraw()
+            if self.busy and (not self.started or self.confirmations):
+                self.lost = True
+
+    def _grant(self, values, nonce):
+        if self.first_grant_ns is None:
+            self.first_grant_ns = _now()
+        self.baseline = values.copy()
+        self.generation = self.observer.source.generation
+        self._offer(nonce + OFFER)
+
+    def sample(self, values):
+        if self.invalid:
+            return
+        source = self.observer.source
+        now = _now()
+        gap = now - self.sample_ns >= OUTPUT_MAX_AGE_NS
+        self.sample_ns = source.sample_ns
+        valid = (self._live(now) and source.generation < 1 << 63
+                 and self.observer.profile.can_control_outputs(values))
+        if self.busy:
+            self.lost |= gap or not valid
+            self._observe(values)
+        elif not valid or not source.outputs_since:
+            self.withdraw()
+        elif (gap or not self.offer or source.outputs_since > self.generation
+              or self.baseline != values):
+            self._grant(values, secrets.token_hex(16))
+
+    def _observe(self, values):
+        """Track the addressed field even while the worker is in the ioctl."""
+        source = self.observer.source
+        if not self.started:
+            self.lost |= (values != self.baseline or
+                          not 0 < source.outputs_since <= self.generation)
+            return
+        # The driver records even a manual change and return between polls.
+        # An independent physical edit also cancels a held knob's next step.
+        physical = source.manual_generation > self.generation
+        self.changed |= physical
+        if all(values[k] == self.target[k] for k in self.fields):
+            self.seen = True
+            self.changed |= values != self.target
+        elif self.seen:
+            self.changed = True
+        else:
+            self.lost |= not physical and any(values[k] != self.baseline[k] for k in self.fields)
+            self.changed |= values != self.baseline
+        if self.pending is None or self.sample_ns < self.completed:
+            return
+        self.confirmations += 1
+        # A successful ioctl already observed the target twice. A later
+        # physical turn can precede our first poll, even back to baseline.
+        # Only the driver's independent movement marker proves that case.
+        self.lost |= not (self.seen or physical) or source.outputs_since <= self.generation
+        if not self.pending.done() and (self.lost or self.confirmations >= 2):
+            self.pending.set_result(None)
+
+    def output_ready(self):
+        return (self._live(_now()) and not (self.busy and self.lost)
+                and 0 < self.observer.source.outputs_since <= self.generation)
+
+    def _dispatch(self, operation, target, deadline):
+        # The executor may have queued us across suspend, withdrawal or exit.
+        if not self.output_ready() or not fresh_dispatch(_now(), deadline):
+            return False
+        self.started = True
+        return self.write(operation, target, self.generation, deadline)
+
+    async def _request(self, writer, match, accepted):
+        line, nonce, key = match[0], match[1].decode(), match[2].decode()
+        before, target, deadline = map(int, match.groups()[2:])
+        operation, field, maximum = OUTPUTS[key]
+        now = _now()
+        # We can rule out a dispatch only within this owner's history.
+        # An earlier owner might have issued this exact, still-live request.
+        current = self.offer == nonce + OFFER
+        early = self.first_grant_ns is None or deadline - OUTPUT_TIMEOUT_NS < self.first_grant_ns
+        if line in self.dispatched or (not current and (early or deadline <= now)):
+            return
+        if (self.busy or early or accepted != self.offer or not current
+                or before != self.baseline[field] or target > maximum or target == before
+                or not self.output_ready() or not fresh_dispatch(now, deadline)):
+            # A client treats even a declined gesture as consumed. A new
+            # sample can offer the unchanged baseline for a new action.
+            if current and not self.busy:
+                self.withdraw()
+            writer.write(b"declined " + line)
+            await writer.drain()
+            return
+
+        self.target = self.baseline.copy()
+        self.target[field] = bool(target) if maximum == 1 else target
+        if key == "level":
+            self.target["monitor_level_tapered"] = monitor_hw_to_tapered(target)
+        self.fields = [k for k in self.target if self.target[k] != self.baseline[k]]
+        self.dispatched = {k: v for k, v in self.dispatched.items() if v > now}
+        self.dispatched[line] = deadline
+        self.started = self.lost = self.seen = self.changed = False
+        self.confirmations = 0
+        self.busy = True
+        self.idle.clear()
+        try:
+            self.withdraw()
+            result = await asyncio.to_thread(self._dispatch, operation, target, deadline)
+            if result is False:
+                del self.dispatched[line]
+                writer.write(b"declined " + line)
+                await writer.drain()
+                return
+            self.completed = _now()
+            if result is not True or self.lost or not self._live(self.completed):
+                raise OSError("no verified driver receipt")
+            limit = min(deadline, self.completed + PANEL_TIMEOUT_NS)
+            self.pending = asyncio.get_running_loop().create_future()
+            await asyncio.wait_for(self.pending, (limit - self.completed) / 1e9)
+            now = _now()
+            if self.lost or not self._live(now) or now >= limit:
+                raise OSError("output confirmation lost")
+            next_nonce = secrets.token_hex(16)
+            prefix = b"changed " if self.changed else b"applied " + next_nonce.encode() + b" "
+            writer.write(prefix + line)
+            await asyncio.wait_for(writer.drain(), (limit - now) / 1e9)
+            # Do not publish a continuation across any intervening movement,
+            # including movement while the reply was draining.
+            now = _now()
+            if self.lost or not self._live(now) or now >= limit:
+                raise OSError("output receipt lost")
+            if not self.changed:
+                self._grant(self.target, next_nonce)
+        except BaseException:
+            # A client can disappear while reading a definite refusal.
+            # Only an operation that may have reached the device is ambiguous.
+            if line in self.dispatched:
+                self.invalid = True
+                logging.exception("Output unconfirmed. Further writes disabled.")
+            raise
+        finally:
+            self.pending = None
+            self.busy = False
+            self.idle.set()

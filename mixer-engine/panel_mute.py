@@ -2,14 +2,12 @@
 """Opt-in local MON mute. Engine clients still only observe the panel."""
 import asyncio
 import logging
-import os
 import re
 import secrets
-import signal
 import time
 
 from panel_readback import PANEL_TIMEOUT_NS
-from panel_socket import LocalMonitor, _peer_uid
+from panel_socket import LocalMonitor, run_with_monitor
 from panel_twin_mkii import TwinMkII
 
 
@@ -17,31 +15,19 @@ def _now():
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 
 
-async def _line(reader):
-    line = await reader.readuntil(b"\n")
-    if not re.fullmatch(rb"[0-9a-f]{32} mute 1\n", line) or await reader.read(1):
-        return None
-    return line
-
-
 class PanelMute(LocalMonitor):
-    property_path = "/devices/0/PanelControls"
     profile_type = TwinMkII
+    metadata = dict(panel_backend=TwinMkII.control_backend, panel_mute_only=True)
+    pattern = re.compile(rb"[0-9a-f]{32} mute 1\n")
 
     def __init__(self, observer, path, write):
-        super().__init__(observer, path)
-        self.write = write
-        self.offer = ""
+        super().__init__(observer, path, write)
         self.pending = None
         self.dispatched = None
 
-    def _offer(self, value):
-        self.offer = value
-        self.observer._publish(self.property_path, value)
-
-    def withdraw(self):
-        if self.offer:
-            self._offer("")
+    def check_offer(self):
+        if not self.observer.source.mute_since:
+            self.withdraw()
 
     def sample(self, values):
         """Only called on an advancing, timed panel sample, after publishing it."""
@@ -107,46 +93,13 @@ class PanelMute(LocalMonitor):
             self.busy = False
             self.idle.set()
 
-    async def _accept(self, reader, writer):
-        self.peers.add(writer)
-        try:
-            if self.invalid or _peer_uid(writer) != os.getuid():
-                return
-            line = await asyncio.wait_for(_line(reader), .5)
-            if line is None:
-                return
-            reply = await self._apply(line)
-            if reply is None:
-                return
+    async def _request(self, writer, match, accepted):
+        line = match[0]
+        reply = await self._apply(line)
+        if reply is not None:
             writer.write(reply + line)
             await writer.drain()
-        except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
-                asyncio.TimeoutError):
-            pass  # An empty receipt never constitutes a confirmation.
-        finally:
-            self.peers.discard(writer)
-            writer.close()
 
 
 async def run_with_mute(observer, path, write):
-    loop = asyncio.get_running_loop()
-    stopped = False
-    task = asyncio.current_task()
-
-    def stop():
-        nonlocal stopped
-        # If observer.start() is already unwinding, leave the original
-        # failure intact through the socket and ioctl drain.
-        if not stopped and not observer._closing:
-            stopped = True
-            task.cancel()
-
-    loop.add_signal_handler(signal.SIGTERM, stop)
-    try:
-        async with PanelMute(observer, path, write):
-            await observer.start()
-    except asyncio.CancelledError:
-        if not stopped:
-            raise
-    finally:
-        loop.remove_signal_handler(signal.SIGTERM)
+    await run_with_monitor(PanelMute(observer, path, write))

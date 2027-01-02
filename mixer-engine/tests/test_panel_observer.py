@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Replay a synthetic ALSA cache through the normal engine wire protocol."""
 import asyncio
+from pathlib import Path
 import sys
 from unittest.mock import AsyncMock, Mock
 
@@ -171,9 +172,10 @@ def test_explicit_option_precedes_backend_and_state(monkeypatch):
     argv = ["daemon", "--observe-panel", "0"]
     monkeypatch.setattr(sys, "argv", argv)
     daemon.main()
-    observe.assert_called_once_with(0, 4710, False, mute_socket=None)
+    observe.assert_called_once_with(0, 4710, False, mute_socket=None, output_socket=None)
     for conflict in (["--usb"], ["--preserve-hardware"], ["--no-hardware"],
                      ["--panel", "/nonexistent"], ["--panel-mute=/nonexistent"],
+                     ["--panel-out", "foo"], ["--panel-output-socket", "foo", "--panel-mute-socket", "bar"],
                      ["--host", "0.0.0.0"], ["--ws"], ["--port", "0"],
                      ["--native-plugin-bundles"], ["--device-map", "x.json"]):
         monkeypatch.setattr(sys, "argv", argv + conflict)
@@ -181,3 +183,9 @@ def test_explicit_option_precedes_backend_and_state(monkeypatch):
             daemon.main()
         assert exc.value.code == 2
     observe.assert_called_once()
+    monkeypatch.setattr(sys, "argv", ["daemon", "--panel-output-socket", "foo"])
+    with pytest.raises(SystemExit):
+        daemon.main()
+    monkeypatch.setattr(sys, "argv", argv + ["--panel-output-socket", "foo"])
+    daemon.main()
+    observe.assert_called_with(0, 4710, False, mute_socket=None, output_socket=Path("foo"))

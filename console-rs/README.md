@@ -138,9 +138,12 @@ before making a further change. After a load change or lost confirmation,
 inspect the slot again before deciding whether to edit it.
 
 The [Twin MkII DUO observer](../docs/twin-panel-observer.md) is read-only
-in both layouts, even with `--writes`. The optional Linux `panel-compat`
-build retains the existing managed Twin launch protocol and its local
-input FX editor. It requires the matching session owner. Ordinary installations
+over TCP in both layouts, even with `--writes`. The optional Linux
+`panel-compat` build retains the existing managed Twin launch protocol and
+its local input FX editor. With a matching owner and an explicit private
+socket the panel also supports the separate [bench output
+controls](../docs/twin-panel-observer.md#optional-full-output-control).
+These have only been exercised in software. Ordinary installations
 need neither that feature nor a Twin service. Other models have been checked
 with synthetic and recorded device maps. The maps do not verify physical I/O.
 
