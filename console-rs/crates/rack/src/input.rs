@@ -25,6 +25,8 @@ pub enum Control {
     PrePost,
     Mono,
     RecMon,
+    /// Explicit destination on the displayed input and chain. Never re-toggle a fresher value.
+    BoundRecMon(Arc<str>),
     /// A preamp layout component id (`preamp_gain`, `48v`, `pad`, `low_cut`, `phase`, …).
     Preamp(Arc<str>),
     Insert(u8),

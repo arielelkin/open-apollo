@@ -8,6 +8,10 @@ click /devices/0/inputs/0/effects/0:add(0,UAD%20Test%20EQ)
 await hits /devices/0/inputs/0/effects/0:remove(0,UAD%20Test%20EQ) 1
 hits /devices/0/inputs/0/effects/0:add 0
 click /devices/0/inputs/0:Desktop("input-menu0chain")
+# MON in the panel. Wait for REC to become available before editing.
+await hits /devices/0/inputs/0/effects/0:tap(0,MON) 1
+click /devices/0/inputs/0/effects/0:tap(0,MON)
+await hits /devices/0/inputs/0/effects/0:tap(0,REC) 1
 click /devices/0/inputs/0/effects/0:Inspect
 await text Synthetic 50
 drag /devices/0/inputs/0/effects/0:PluginParam(0) 0 -20 1
@@ -15,9 +19,13 @@ drag /devices/0/inputs/0/effects/0:PluginParam(0) 0 -20 1
 await text Synthetic 70
 click /devices/0/inputs/0/effects/0:PluginWindow(Close)
 click /devices/0/inputs/0:Desktop("input-menu0chain")
+# The other layout has moved the recording point back to REC.
+await hits /devices/0/inputs/0/effects/0:tap(0,MON) 1
 click /devices/0/inputs/0:Desktop("input-menu00")
 await hits /devices/0/inputs/0/effects/0:remove(0,UAD%20Test%20EQ) 1
 click /devices/0/inputs/0/effects/0:remove(0,UAD%20Test%20EQ)
 await hits /devices/0/inputs/0/effects/0:add(0,UAD%20Test%20EQ) 1
 hits /devices/0/inputs/0/effects/0:remove 0
 #! chain /devices/0/inputs/0/effects/0 0.6 0.7 UAD Test EQ
+#! tree /devices/0/inputs/0/RecordPreEffects/value True
+#! tree /devices/0/inputs/0/RecordPreEffects/value False

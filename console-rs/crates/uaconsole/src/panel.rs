@@ -135,7 +135,7 @@ pub(super) struct PendingTargets(bool);
 
 impl PendingTargets {
     pub(super) fn guarded(id: &rack::ControlId) -> bool {
-        inserts::change_key(id).is_some()
+        inserts::changes_chain(id)
             || inserts::inspect_hit(id).is_some()
             || (id.strip.starts_with("engine-fx ") && matches!(inserts::picker(id), Some((_, inserts::Picker::Chain))))
             || PanelControl::is_peer_hit(id)
@@ -602,6 +602,26 @@ mod tests {
         assert!(!pending.needs_draw() && !pending.blocks(&rec[0].id));
         pending.rebuilt(&rec, &[hit("REC with another chain")]);
         assert!(pending.needs_draw());
+    }
+
+    #[test]
+    fn the_artwork_record_switch_cannot_flip_under_a_click() {
+        let hit = |key: &str| rack::Hit {
+            id: ControlId { strip: "input".into(), control: Control::BoundRecMon(key.into()) },
+            rect: Rect::new(0., 0., 42., 22.), kind: rack::HitKind::Tap,
+        };
+        let mon = [hit("MON")];
+        let rec = [hit("REC")];
+        let guarded = inserts::guarded_at(&rec, 20., 10.).unwrap();
+        assert_ne!(inserts::guarded_at(&mon, 20., 10.), Some(guarded));
+        assert!(inserts::changes_chain(guarded));
+        let press = rack::Action::Toggle(guarded.clone());
+        let mut pending = PendingTargets::default();
+        pending.rebuilt(&mon, &rec);
+        pending.rebuilt(&rec, &rec);
+        assert!(pending.blocks_action(&press));
+        pending.presented();
+        assert!(!pending.blocks_action(&press));
     }
 
     #[test]

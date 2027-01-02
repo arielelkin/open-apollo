@@ -695,6 +695,89 @@ mod guarded_artwork {
     }
 
     #[test]
+    fn hosted_record_switch_names_the_exact_chain_and_waits_for_readback() {
+        let mut tree = hosted(LOADED, LOAD);
+        tree.set_value("/NativeRecordTapSupported", true.into());
+        let (server, mut m) = start(tree);
+        let slot = m.insert_slot(&id(INPUT, Control::Insert(0))).unwrap();
+        let hit = m.switch_binding(id(INPUT, Control::RecMon)).id.unwrap();
+        assert!(matches!(hit.control, Control::BoundRecMon(_)));
+        m.apply(&Action::Toggle(hit.clone()));
+        assert!(m.store().insert_change_pending(&slot));
+        assert!(m.records_pre_effects(&in0(&m)), "no optimistic REC");
+        assert!(m.switch_binding(id(INPUT, Control::RecMon)).id.is_none());
+        writes_after(&server, 1);
+        let mut current = hosted(EMPTY, LOAD);
+        current.set_value(&format!("{INPUT}/RecordPreEffects"), false.into());
+        server.set_node(INPUT, &current.node_json(INPUT));
+        pump_until(&mut m, "confirmed REC", |m| !m.store().insert_change_pending(&slot));
+        assert!(!m.records_pre_effects(&in0(&m)));
+        assert_eq!(m.store().insert_change_error(&slot), None);
+        m.apply(&Action::Toggle(hit));
+        m.apply(&Action::Toggle(id(INPUT, Control::RecMon)));
+        m.apply(&Action::Tap(id("nav", Control::AllRecordPreEffects(true))));
+        assert!(!m.store().insert_change_pending(&slot));
+        assert!(!m.records_pre_effects(&in0(&m)));
+        let writes = server.raw_write_commands();
+        assert_eq!(writes.len(), 1);
+        assert!(writes[0].starts_with(&format!("set {INPUT}/RecordPreEffects/value?if_chain={LOADED}&func_id=")));
+        assert!(writes[0].ends_with(" false"));
+    }
+
+    #[test]
+    fn initial_policy_cannot_race_a_peers_load_or_an_incomplete_release() {
+        let mut tree = hosted(EMPTY, "");
+        tree.set_value("/NativeRecordTapSupported", true.into());
+        let (server, mut m) = start(tree);
+        let hit = m.switch_binding(id(INPUT, Control::RecMon)).id.unwrap();
+        for (field, value) in [("Status", "Loading".into()), ("Status", "Preparing plug-in…".into()),
+                               ("EffectInstance", 47.into()), ("PluginLoadId", LOAD.into())] {
+            let path = format!("{SLOT0}/{field}");
+            let old = m.store().value(&path).unwrap().clone();
+            publish(&server, &mut m, &path, value);
+            assert!(m.switch_binding(hit.clone()).id.is_none(), "{field}");
+            m.apply(&Action::Toggle(hit.clone()));
+            m.apply(&Action::Tap(id("nav", Control::AllRecordPreEffects(false))));
+            assert!(m.records_pre_effects(&in0(&m)), "{field}");
+            publish(&server, &mut m, &path, old);
+        }
+        assert!(server.raw_write_commands().is_empty());
+    }
+
+    #[test]
+    fn a_peer_selecting_mon_on_an_empty_input_must_not_rearm_rec() {
+        let mut tree = hosted(EMPTY, "");
+        tree.set_value("/NativeRecordTapSupported", true.into());
+        let policy = format!("{INPUT}/RecordPreEffects");
+        tree.set_value(&policy, false.into());
+        let (server, mut m) = start(tree);
+        let old = m.switch_binding(id(INPUT, Control::RecMon)).id.unwrap();
+        server.push(&policy, true);
+        // Order the peer's push before the tap pump without refreshing the view.
+        m.store().connection().unwrap().get(&policy, false).unwrap();
+        assert!(!m.records_pre_effects(&in0(&m)));
+        m.apply(&Action::Toggle(old));
+        assert!(m.records_pre_effects(&in0(&m)));
+        assert!(m.plugin_notice().unwrap().contains("recording mode changed"));
+        assert!(server.raw_write_commands().is_empty());
+    }
+
+    #[test]
+    fn stock_record_switch_and_vacant_policy_do_not_require_hosted_extensions() {
+        for loaded in [false, true] {
+            let mut t = if loaded { hosted(LOADED, LOAD) } else { hosted(EMPTY, "") };
+            if !loaded { t.set_value("/NativeRecordTapSupported", true.into()); }
+            let (server, mut m) = start(t);
+            let target = id(INPUT, Control::RecMon);
+            assert_eq!(m.switch_binding(target.clone()).id, Some(target.clone()));
+            m.apply(&Action::Toggle(target));
+            let writes = writes_after(&server, 3);
+            assert_eq!(writes, ["set /UndoRecording/value true".into(),
+                format!("set {INPUT}/RecordPreEffects/value false"), "set /UndoRecording/value false".into()]);
+        }
+    }
+
+    #[test]
     fn browser_add_and_bypassed_menu_remove_wait_for_readback() {
         let (server, mut m) = start(hosted(EMPTY, ""));
         let hit = m.insert_binding(id(INPUT, Control::Insert(0)));

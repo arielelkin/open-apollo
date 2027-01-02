@@ -158,11 +158,15 @@ pub fn change_key(id: &ControlId) -> Option<&str> {
     key.strip_prefix("input-change ")
 }
 
+pub fn changes_chain(id: &ControlId) -> bool {
+    change_key(id).is_some() || matches!(id.control, Control::BoundRecMon(_))
+}
+
 // A dirty redraw can move another title or an entirely different operation
 // under the pointer. Require the exact hit that was visible before rebuild.
 pub fn guarded_at(hits: &[Hit], x: f32, y: f32) -> Option<&ControlId> {
     let h = hits.iter().rev().find(|h| h.rect.contains(x, y))?;
-    (inspect_hit(&h.id).is_some() || change_key(&h.id).is_some()).then_some(&h.id)
+    (inspect_hit(&h.id).is_some() || changes_chain(&h.id)).then_some(&h.id)
 }
 
 // Rebuild the entire key on open, sync and pointer dispatch. Only a
@@ -174,17 +178,38 @@ pub fn inspected<'a>(mixer: &'a EngineMixer, key: &str, slot: u8) -> Option<Surf
     })
 }
 
-fn inspect_engine_chain(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input: usize) {
+fn inspect_engine_chain(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input: usize, rejected: bool) {
     let slots = mixer.surface_inserts(input);
     let Some(first) = slots.first() else { return };
     let anchor = chain_anchor(mixer, input, first);
     let browse = first.hosting.is_some();
-    let change = input_change(mixer, first);
+    let change = input_change(mixer, first)
+        .or_else(|| rejected.then_some("Mode change declined. Check the current chain."));
     let start = 1 + usize::from(change.is_some());
     let row = menu_rows(ui, rect, area, &anchor.strip, slots.len() + start, if browse { 446. } else { 352. }, false);
-    let heading = format!("Input {}  ·  FX settings  ·  {}", first.leader.saturating_add(1), policy(first));
-    let tint = if first.record_pre_effects == Some(false) { RED } else { DIM };
-    fit_label(ui, row(0), &heading, 13., tint, Align::Center);
+    let heading = format!("Input {}  ·  FX settings", first.leader.saturating_add(1));
+    if mixer.store().value("/NativeRecordTapSupported") == Some(&ua_engine::Value::Bool(true))
+        && slots.iter().any(|fx| fx.name.is_some_and(|n| !n.is_empty()))
+        && let Some(mon) = first.record_pre_effects
+    {
+        let line = row(0).inset(5., 1., 5., 1.);
+        let w = (line.w * 0.305).min(130.);
+        fit_label(ui, line.inset(0., 0., 2. * w + 3., 0.), &heading, 13., TEXT, Align::Left);
+        let change = mixer.surface_record_key(input);
+        for (pre, offset, title) in [(true, 2., "MON · Before FX"), (false, 1., "REC · Print FX")] {
+            let button = Rect { x: line.max_x() - offset * w, w: w - 1., ..line };
+            ui.fill(button, if mon != pre { BASE } else if pre { GREEN } else { MUTE_FILL });
+            let tint = if mon == pre { if pre { BASE } else { Rgba::WHITE } }
+                else if change.is_none() { DIM } else { TEXT };
+            fit_label(ui, button.inset(3., 0., 3., 0.), title, 12., tint, Align::Center);
+            if let Some((_, key)) = change.as_ref().filter(|(target, _)| *target == pre) {
+                ui.hit(button, action(&anchor.strip, &format!("input-change {key}")), HitKind::Tap);
+            }
+        }
+    } else {
+        let tint = if first.record_pre_effects == Some(false) { RED } else { DIM };
+        fit_label(ui, row(0), &format!("{heading}  ·  {}", policy(first)), 13., tint, Align::Center);
+    }
     if let Some(message) = change {
         fit_label(ui, row(1), &format!("Input change  ·  {message}"), 12., AMBER, Align::Center);
     }
@@ -591,11 +616,15 @@ impl Pages {
     pub fn route_change(&mut self, model: &mut dyn MixerModel, view: &mut ViewState, id: &ControlId) -> bool {
         let Some(key) = change_key(id) else { return false };
         if let Some(anchor) = view.input_menu.as_ref().filter(|a| a.strip == id.strip)
-            && let Some((input, Picker::Slot(k))) = picker(anchor)
+            && let Some((input, page)) = picker(anchor)
             && let Some(mixer) = model.as_any_mut().and_then(|m| m.downcast_mut::<EngineMixer>())
             && !mixer.panel_only()
         {
-            self.rejected = !mixer.surface_change_insert(input, k, key);
+            self.rejected = !match page {
+                Picker::Chain => mixer.surface_change_record_tap(input, key),
+                Picker::Slot(k) => mixer.surface_change_insert(input, k, key),
+                Picker::Single => false,
+            };
             if !self.rejected { view.input_filter.clear(); }
         }
         true
@@ -626,7 +655,7 @@ impl Pages {
             let parent = action(&anchor.strip, &format!("input-menu {input} chain"));
             let Some(rect) = ui.hit_rect(&parent) else { return };
             return match kind {
-                Picker::Chain => inspect_engine_chain(ui, rect, area, mixer, input),
+                Picker::Chain => inspect_engine_chain(ui, rect, area, mixer, input, self.rejected),
                 Picker::Slot(k) => catalog_menu(ui, rect, area, mixer, input, k, parent, &self.query, self.page, self.rejected),
                 Picker::Single => (),
             };
@@ -1156,7 +1185,7 @@ mod tests {
                 assert!(labels(&row).contains(&"Unable to set value."));
                 assert!(labels(&row).contains(&"FX  ·  Another EQ"), "{:?}", labels(&row));
                 let mut slots = Ui::new(&assets);
-                inspect_engine_chain(&mut slots, SLOT, AREA, &m, 3);
+                inspect_engine_chain(&mut slots, SLOT, AREA, &m, 3, false);
                 assert!(labels(&slots).contains(&"Input 3  ·  FX settings  ·  REC selected"));
                 assert!(labels(&slots).contains(&"Input change  ·  Unable to set value."));
                 assert!(labels(&slots).contains(&"1   Another EQ"));
@@ -1290,7 +1319,7 @@ mod tests {
         let hit = loop {
             m.pump();
             let mut ui = Ui::new(&assets);
-            inspect_engine_chain(&mut ui, SLOT, AREA, &m, 3);
+            inspect_engine_chain(&mut ui, SLOT, AREA, &m, 3, false);
             if let Some(h) = ui.hits.iter().find(|h| inspect_hit(&h.id).is_some()) {
                 let browse = ui.hits.iter().find(|h| picker(&h.id) == Some((3, Picker::Slot(0)))).unwrap();
                 assert!(browse.rect.max_x() <= h.rect.x);
@@ -1366,7 +1395,7 @@ mod tests {
         // parameter editor until the engine reports it as powered.
         publish(&mut m, &format!("{base}/Power"), false.into());
         let mut off = Ui::new(&assets);
-        inspect_engine_chain(&mut off, SLOT, AREA, &m, 3);
+        inspect_engine_chain(&mut off, SLOT, AREA, &m, 3, false);
         assert!(labels(&off).contains(&"Power off"));
         assert!(off.hits.iter().all(|h| inspect_hit(&h.id).is_none()));
         assert_eq!(card(&m).hit_rect(&chain.id), Some(SLOT));

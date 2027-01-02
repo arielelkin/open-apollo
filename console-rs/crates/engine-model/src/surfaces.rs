@@ -386,9 +386,32 @@ impl EngineMixer {
         if !matches!(action, Action::Tap(_) | Action::Toggle(_)) {
             return false;
         }
+        if matches!(id.control, Control::RecMon | Control::AllRecordPreEffects(_) | Control::BoundRecMon(_))
+            && self.store.tree().has_property("/NativeRecordTapSupported")
+        {
+            // A peer may have loaded a vacant chain or changed its policy.
+            // Never toggle the opposite of the value just presented.
+            let displayed = |m: &Self| (m.store.tree_revision(),
+                m.input(&id.strip).and_then(|s| m.bool_at(&s.record_pre_effects())));
+            let prior = displayed(self);
+            self.pump();
+            if self.panel_locked() { return true; }
+            if id.control == Control::RecMon && prior != displayed(self) {
+                self.refuse_insert("The recording mode changed. Check MON or REC.");
+                return true;
+            }
+        }
         let monitor = self.store.topology().monitor.clone();
         match &id.control {
             Control::Menu(cmd) => self.apply_menu(&id.strip, cmd),
+            Control::BoundRecMon(key) => {
+                if let Some(strip) = self.input(&id.strip) {
+                    self.change_record_tap(&id.strip, strip.index, key);
+                }
+            }
+            Control::RecMon if self.input(&id.strip).is_some_and(|s| self.has_hosted_tap(s)) => {
+                self.refuse_insert("The chain changed. Select MON or REC again.");
+            }
             Control::InsertRemove(_) | Control::BoundInsertRemove(..) => self.assign_insert(id, ""),
             Control::InsertPower(k) | Control::InsertCopy(k) => {
                 let k = *k;
@@ -431,6 +454,12 @@ impl EngineMixer {
                 }
             }
             Control::AllRecordPreEffects(pre) => {
+                if self.store.topology().inputs.iter().any(|s| {
+                    self.has_hosted_tap(s) && self.bool_at(&s.record_pre_effects()) != Some(*pre)
+                }) {
+                    self.refuse_insert("Choose MON or REC on each hosted input.");
+                    return true;
+                }
                 let paths: Vec<String> = self.store.topology().inputs.iter().map(InputStrip::record_pre_effects).collect();
                 for p in paths {
                     if self.bool_at(&p) != Some(*pre) {

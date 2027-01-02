@@ -989,6 +989,13 @@ impl MixerModel for EngineMixer {
     }
 
     fn switch_binding(&self, id: ControlId) -> rack::model::SwitchBinding {
+        if id.control == Control::RecMon && let Some(s) = self.input(&id.strip)
+            && self.has_hosted_tap(s)
+        {
+            return self.record_tap_key(s, s.index)
+                .map(|(_, key)| ControlId { control: Control::BoundRecMon(key.into()), ..id }.into())
+                .unwrap_or_default();
+        }
         if self.local_panel.is_some() {
             let kind = match &id.control {
                 Control::MonitorMute => PanelControl::Mute,

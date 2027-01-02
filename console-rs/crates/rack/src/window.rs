@@ -787,7 +787,7 @@ fn strip_cells(ui: &mut Ui, model: &dyn MixerModel, view: &ViewState, s: &StripI
         };
         insert_list(ui, model, s, &slots, &model.insert_labels(s), rows.slots, rows.size, targeted, y + 26.0);
         if s.kind != StripKind::Aux && rows.rec_row {
-            rec_mon(ui, model.records_pre_effects(s), s, y + 26.0 + cells::inserts_list_h(rows.slots, rows.size) + 4.0);
+            rec_mon(ui, model, s, y + 26.0 + cells::inserts_list_h(rows.slots, rows.size) + 4.0);
         }
     }
     y += rows.inserts;
@@ -868,13 +868,15 @@ fn unison(ui: &mut Ui, state: &crate::model::InsertState, label: Option<&crate::
 /// `Rack_UADRecord` (resized 0x18149a990) at `(0, y, w, 42)`: the REC/MON LED art
 /// (`views:UAD-Record-LEDs`, off = MON lit, on = REC lit) at `(6, −2, 43, h)` and the INS
 /// switch (`views:Switch`) at `(w/2, −2, 40, h)`.
-fn rec_mon(ui: &mut Ui, monitor_only: bool, s: &StripInfo, y: f32) {
+fn rec_mon(ui: &mut Ui, model: &dyn MixerModel, s: &StripInfo, y: f32) {
     let h = 42.0;
-    ui.toggle("UAD-Record-LEDs", None, !monitor_only, true, Rect::new(6.0, y - 2.0, 43.0, h), cid(s, Control::RecMon), None);
+    let b = model.switch_binding(ControlId { strip: s.id.clone(), control: Control::RecMon });
+    ui.toggle("UAD-Record-LEDs", None, !model.records_pre_effects(s), b.available,
+              Rect::new(6.0, y - 2.0, 43.0, h), b.id.clone(), None);
     // INS (`Rack_UADRecord` 0x14ff288, button "toggle"): not a state of its own. A press anywhere
     // on the component flips this input's `RecordPreEffects` (mouseDown 0x14fff98), the LEDs
     // show it; INS only takes the pressed look while held (mouseUp 0x15004c0 clears it).
-    ui.toggle("Switch", Some("INS"), false, true, Rect::new(STRIP_W / 2.0, y - 2.0, 40.0, h), cid(s, Control::RecMon), None);
+    ui.toggle("Switch", Some("INS"), false, b.available, Rect::new(STRIP_W / 2.0, y - 2.0, 40.0, h), b.id, None);
 }
 
 fn main_strip(ui: &mut Ui, model: &dyn MixerModel, s: &StripInfo, pos: GroupPos) {

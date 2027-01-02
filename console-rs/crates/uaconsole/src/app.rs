@@ -440,7 +440,7 @@ impl App {
             &mut self.panel_meters,
             &mut self.panel_keyboard,
         );
-        if self.source.uses_panel() || matches!(self.source, ModelSource::Local { .. }) {
+        if self.source.uses_panel() || matches!(self.source, ModelSource::Local { .. } | ModelSource::Engine { .. }) {
             self.pending_targets.rebuilt(&self.frame.hits, &next.hits);
         }
         self.frame = next;
@@ -726,8 +726,9 @@ impl App {
         let menu_open = self.mixer.input_menu.is_some();
         let phantom = crate::panel::phantom_at(active_hits!(self), x, y).cloned();
         let guarded = crate::panel::inserts::guarded_at(active_hits!(self), x, y);
-        // A new page can put Add or Remove under the entire click burst.
-        if repeated && guarded.and_then(crate::panel::inserts::change_key).is_some() { return; }
+        // Do not turn a second press into a different chain edit or reverse
+        // a confirmed MON choice on the artwork layout's single switch.
+        if repeated && guarded.is_some_and(crate::panel::inserts::changes_chain) { return; }
         if self.dirty {
             let guarded = guarded.cloned();
             self.rebuild(); // hit values must match what the model holds now

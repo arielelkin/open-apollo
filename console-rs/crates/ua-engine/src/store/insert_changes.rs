@@ -97,6 +97,16 @@ impl Store {
             && self.property(&slot.load_id()).is_none_or(|p| p.value.as_ref().and_then(Value::as_str) == Some(""))
     }
 
+    /// An empty name alone can be the first half of a load or removal.
+    /// Preselecting a policy without a live chain requires a stable vacancy.
+    pub fn insert_chain_vacant(&self, strip: &crate::InputStrip) -> bool {
+        !self.model.changing_plugins.contains(&strip.base)
+            && !self.insert_changes.contains_key(&strip.base)
+            && strip.inserts.iter().all(|slot| {
+                !self.model.changing_plugins.contains(&slot.base) && self.vacant_insert(slot)
+            })
+    }
+
     /// Includes the interval between a SET reply and its authoritative readback.
     pub fn insert_change_pending(&self, slot: &InsertPaths) -> bool {
         input(slot).is_some_and(|node| self.insert_changes.contains_key(node))
@@ -134,12 +144,15 @@ impl Store {
         let mut slots = Vec::new();
         let unison = strip.preamp.as_ref().map(|p| &p.unison).filter(|s| self.tree().has_node(&s.base));
         for current in strip.inserts.iter().chain(unison) {
-            if current.index > 3 || self.model.changing_plugins.contains(&current.base) {
+            if self.model.changing_plugins.contains(&current.base) {
                 return None;
             }
             let load = if current != slot && self.vacant_insert(current) {
                 None
             } else {
+                // A stock x4 strip publishes eight places. Vacant rows above
+                // the native chain limit must be checked, not counted as loads.
+                if current.index > 3 { return None; }
                 let id = self.owned_plugin_load(current)?;
                 Some(Load {
                     id: id.into(),
@@ -367,6 +380,23 @@ mod tests {
             assert_eq!(store.native_chain_id(&last), Some(next));
         }
         assert_eq!(server.raw_write_commands().len(), 2);
+    }
+
+    #[test]
+    fn stock_extra_rows_may_be_vacant_but_never_hide_unknown_or_active_effects() {
+        let mut tree = tap_tree();
+        let base = format!("{INPUT}/effects/7");
+        tree.set_value(&format!("{base}/EffectInstance"), 0.into());
+        tree.set_value(&format!("{base}/EffectName"), "".into());
+        tree.set_value(&format!("{base}/Status"), "".into());
+        let (_server, mut store, slot) = live_with_tree(tree, false);
+        store.set_writes_enabled(true);
+        assert!(store.can_change_record_tap(&slot, LOADED, false));
+        store.model.tree.set_value(&format!("{base}/Status"), "Loading".into());
+        assert!(!store.can_change_record_tap(&slot, LOADED, false));
+        store.model.tree.set_value(&format!("{base}/Status"), "".into());
+        store.model.tree.set_value(&format!("{base}/EffectName"), "Test EQ".into());
+        assert!(!store.can_change_record_tap(&slot, LOADED, false));
     }
 
     #[test]

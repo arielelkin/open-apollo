@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use rack::input::{Control, ControlId};
 use rack::model::{PluginBadge, PluginEntry};
-use ua_engine::{InsertPaths, Json, Value};
+use ua_engine::{InputStrip, InsertPaths, Json, Value};
 
 use crate::{EngineMixer, UNISON_SLOT};
 
@@ -38,6 +38,63 @@ pub(crate) struct InsertGrant {
 }
 
 impl EngineMixer {
+    // The full engine can set the initial recording policy before there
+    // are inserts. A live ordinary chain needs the owner's transaction.
+    pub(crate) fn has_hosted_tap(&self, strip: &InputStrip) -> bool {
+        strip.device == 0 && self.store.tree().has_property("/NativeRecordTapSupported")
+            && !self.store.insert_chain_vacant(strip)
+    }
+
+    fn record_target<'a>(&'a self, strip: &'a InputStrip) -> Option<(&'a InsertPaths, &'a str, bool)> {
+        if self.panel_locked() || !strip.enabled_by_user || !self.has_hosted_tap(strip) { return None; }
+        let slot = strip.inserts.iter().find(|s| self.str_at(&s.effect_name()).is_some_and(|t| !t.is_empty()))?;
+        let chain = self.store.native_chain_id(slot)?;
+        let pre = !self.bool_at(&strip.record_pre_effects())?;
+        self.store.can_change_record_tap(slot, chain, pre).then_some((slot, chain, pre))
+    }
+
+    /// One absolute MON/REC choice shared by both layouts. The leader, physical
+    /// card and prior policy are bound before the user presses the switch.
+    pub(crate) fn record_tap_key(&self, strip: &InputStrip, input: usize) -> Option<(bool, String)> {
+        let (slot, chain, pre) = self.record_target(strip)?;
+        let mode = if pre { "MON" } else { "REC" };
+        let key = format!("tap {input} {} {} {} {chain} {mode:?}", slot.base,
+            self.store.connection()?.generation(), self.store.tree_revision());
+        Some((pre, key))
+    }
+
+    pub(crate) fn change_record_tap(&mut self, base: &str, input: usize, key: &str) -> bool {
+        let stale = "Recording mode or inserts changed. Check the current chain.";
+        let Some(strip) = self.input(base) else { return false };
+        if self.record_tap_key(strip, input).is_none_or(|(_, current)| current != key) {
+            self.refuse_insert(stale);
+            return false;
+        }
+        let Some((slot, chain, pre)) = self.record_target(strip) else { return false };
+        let (slot, chain) = (slot.clone(), chain.to_owned());
+        if self.store.change_record_tap(&slot, &chain, pre) {
+            self.native_load_notice = None;
+            self.pending_inserts.push(slot);
+            true
+        } else {
+            self.refuse_insert(self.store.insert_change_error(&slot).unwrap_or(stale).to_owned());
+            false
+        }
+    }
+
+    pub fn surface_record_key(&self, input: usize) -> Option<(bool, String)> {
+        if !self.surface_live() { return None; }
+        let card = self.physical_preamps(self.surface_device()?).find(|card| card.index == input)?;
+        self.record_tap_key(card.strip, input)
+    }
+
+    pub fn surface_change_record_tap(&mut self, input: usize, key: &str) -> bool {
+        self.pump();
+        let Some(device) = self.surface_device().filter(|_| self.surface_live()) else { return false };
+        let Some(card) = self.physical_preamps(device).find(|card| card.index == input) else { return false };
+        self.change_record_tap(&card.strip.base.clone(), input, key)
+    }
+
     /// The catalogue's `/plugins/P/Unison` for the entry named `name`.
     pub(crate) fn surface_plugin_is_unison(&self, name: &str) -> Option<bool> {
         self.store

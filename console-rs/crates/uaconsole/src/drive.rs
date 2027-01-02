@@ -100,6 +100,7 @@ pub fn name(id: &ControlId) -> String {
         .and_then(|key| key.split_once("/effects/"))
         .map_or(id.strip.as_ref(), |(strip, _)| strip);
     let c = match &id.control {
+        Control::BoundRecMon(_) => "RecMon".into(),
         Control::BoundInsert(k, _) => format!("Insert({k})"),
         Control::BoundInsertRemove(k, _) => format!("InsertRemove({k})"),
         Control::BoundBrowserItem(i, _) => format!("BrowserItem({i})"),
