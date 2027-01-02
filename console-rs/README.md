@@ -120,15 +120,23 @@ move independently of the preamp you selected with the mouse or keyboard.
 The [preamp workflow](../docs/twin-panel-observer.md#optional-physical-preamp-controls)
 also describes current testing limits.
 
-Open **Audio FX** to inspect a strip. On a native mixer, click a slot
-to browse its catalogue and type part of a name to filter it. Eligibility
-describes adding an effect to an empty slot. Browsing sends no writes.
-With `--writes` and an eligible native chain, choose **Add** in the
-desired row. Check the recording policy on the button first. **MON**
-keeps the recording dry. The red **REC** choice prints the effect.
-The host sets this policy for the strip. To replace an effect, choose
-**Remove** and check the refreshed slot before adding another title.
-A matching host map alone cannot guarantee DSP capacity or sound.
+Open **Audio FX** to inspect a strip. On a native mixer, choose a slot
+and type part of a name to filter the catalogue. Browsing sends no writes.
+With `--writes` an empty slot can offer **Add**. An occupied slot can
+offer **Remove** and, on hosts that support it, a separate **Replace**
+action for each eligible title. If the slot changed in another client,
+check the new state and choose again. A catalogue match alone cannot
+guarantee DSP capacity or sound.
+
+Check the recording mode **before adding an effect**. Saved settings and
+device defaults can differ. **MON** records before the ordinary inserts.
+The red **REC** setting prints enabled inserts. Unison is upstream of
+both positions. This switch doesn't turn input monitoring on or off.
+On a supported live chain, use the strip's **MON / REC** selector or
+the **INS** switch in the artwork layout. The linked pair follows its
+leader. Wait for the mixer to confirm the new mode before recording.
+Change hosted strips individually. Existing engines without this
+extension keep their original recording controls.
 
 **Parameters** opens the built-in
 editor for a powered native insert when the mixer identifies its current
@@ -175,8 +183,25 @@ id='<NativeChainId from get>'
 python3 tools/oa-daemon-client.py --port 4710 set --if-chain "$id" "$slot" '<exact title>'
 ```
 
-Read the slot again after a timeout or cleanup error. The requested
-change may already have taken effect.
+To replace a loaded effect, pass the chain and the specific load from
+the same read. For a live chain reporting `NativeRecordTapSupported`,
+use the leader input's `RecordPreEffects` to move the recording point.
+These examples are separate operations. Refresh the slot before each
+one, including after a timeout or cleanup error. The previous request
+may already have taken effect.
+
+```sh
+python3 tools/oa-daemon-client.py --port 4710 set --if-chain '<current NativeChainId>' \
+    --replace-load '<current PluginLoadId>' "$slot" '<different exact title>'
+
+# Select MON on input 1. Use false only to deliberately print the inserts.
+python3 tools/oa-daemon-client.py --port 4710 set --if-chain '<fresh NativeChainId>' \
+    /devices/0/inputs/0/RecordPreEffects/value true
+```
+
+The paired [chain test](tools/drive/scripts/shared-chain.txt) runs both
+layouts on one simulated x4. It checks changes in both directions,
+parameter edits on the same load and release. It does not measure audio.
 
 The [Twin MkII DUO observer](../docs/twin-panel-observer.md) is read-only
 over TCP in both layouts, even with `--writes`. The optional Linux
