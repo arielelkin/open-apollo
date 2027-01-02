@@ -265,7 +265,7 @@ detect_distro() {
     TB_CONTROLLER=$(lspci 2>/dev/null | grep -i thunderbolt | head -1 | sed 's/^[^ ]* //' || echo "")
 
     # Apollo detection
-    APOLLO_PCIE=$(lspci -d 1a00: 2>/dev/null | head -1 || echo "")
+    APOLLO_PCIE=$(apollo_pci_device)
 
     ok "Distro: $DISTRO"
     info "Kernel: $KERNEL | Arch: $ARCH | RAM: ${RAM_MB}MB"
@@ -274,7 +274,7 @@ detect_distro() {
     if [ -n "$APOLLO_PCIE" ]; then
         ok "Apollo detected: $APOLLO_PCIE"
     else
-        warn "No Apollo hardware detected (lspci -d 1a00:)"
+        warn "No Apollo hardware detected (lspci -d 1a00:0002)"
         # An unauthorized Thunderbolt device keeps the Apollo off the PCI bus
         declare -F hostcheck_thunderbolt >/dev/null && hostcheck_thunderbolt
     fi
@@ -846,11 +846,91 @@ setup_mixer_daemon() {
 # ================================================================
 # Step 6: Verify hardware + PipeWire
 # ================================================================
-# Domain-qualified PCI address of the Apollo (vendor 1a00, device 0002),
-# or "" when it is not on the bus.  Matching the vendor alone would also
-# pick up UAD-2 PCIe DSP cards, which this driver binds as well.
-apollo_pci_bdf() {
-    lspci -D -d 1a00:0002 2>/dev/null | awk 'NR == 1 { print $1 }'
+# 0001 is a UAD-2 PCIe card. Satellite Thunderbolt shares the Apollo's
+# device ID but has subsystem 000a or 000b (see driver/ua_core.c).
+apollo_pci_device() {
+    local line bdf subsystem
+    while IFS= read -r line; do
+        bdf=${line%% *}
+        [ -z "${1:-}" ] || [ "$1" = "$bdf" ] || continue
+        read -r subsystem 2>/dev/null < "/sys/bus/pci/devices/$bdf/subsystem_device" || continue
+        case "${subsystem,,}" in 0x000a|0x000b) continue ;; esac
+        echo "$line"
+        return 0
+    done < <(lspci -D -d 1a00:0002 2>/dev/null)
+}
+
+wait_for_apollo() {
+    if [ -t 0 ]; then
+        # Interactive mode — guide the user through power cycle
+        if [ -n "$(apollo_pci_device)" ]; then
+            info "Apollo detected, but we need a clean start for reliable setup."
+            echo ""
+            echo -e "  ${BOLD}1.${NC} Power OFF your Apollo (unplug power or flip the switch)"
+            echo -e "  ${BOLD}2.${NC} Wait 5 seconds"
+            echo -e "  ${BOLD}3.${NC} Power it back ON and wait for the front panel to light up"
+            echo ""
+            read -rp "Press Enter once the Apollo is on and ready (~20s after power on)... "
+        else
+            info "Power on your Apollo and connect it via Thunderbolt."
+            info "Wait ~20 seconds after power on for Thunderbolt to initialize."
+            echo ""
+            read -rp "Press Enter once the Apollo front panel is lit up... "
+        fi
+    fi
+
+    # Discard detect_distro's result even when the device never returns.
+    info "Waiting up to 60s for Apollo on Thunderbolt bus..."
+    local elapsed=0 delay
+    while true; do
+        APOLLO_PCIE=$(apollo_pci_device)
+        if [ -n "$APOLLO_PCIE" ]; then
+            sleep 5  # Recheck the same address after Thunderbolt stabilization.
+            elapsed=$((elapsed + 5))
+            APOLLO_PCIE=$(apollo_pci_device "${APOLLO_PCIE%% *}")
+            if [ -n "$APOLLO_PCIE" ]; then
+                ok "Apollo detected: $APOLLO_PCIE"
+                return 0
+            fi
+            warn "Apollo disconnected during Thunderbolt setup"
+            # A replug may enumerate at a new PCI address.
+            [ "$elapsed" -lt 60 ] && continue
+        fi
+        if [ "$elapsed" -ge 60 ]; then
+            warn "Apollo not detected after 60s"
+            return
+        fi
+        delay=$((elapsed == 59 ? 1 : 2))
+        sleep "$delay"
+        elapsed=$((elapsed + delay))
+        if [ -t 0 ] && [ $((elapsed % 10)) -eq 0 ]; then
+            info "  still waiting... (${elapsed}s)"
+        fi
+    done
+}
+
+# Device indices and ALSA card numbers are assigned independently of PCI
+# enumeration. Match both via their sysfs parent, as in mixer-engine/metering.py.
+apollo_device_node() {
+    local node
+    for node in /sys/class/ua_apollo/ua_apollo[0-9]*; do
+        if [[ "$node/device" -ef "$1" && -e "/dev/${node##*/}" ]]; then
+            echo "/dev/${node##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+apollo_card_number() {
+    local card
+    for card in /sys/class/sound/card[0-9]*; do
+        if [[ "$card/device" -ef "$1" ]]; then
+            echo "${card##*/card}"
+            return 0
+        fi
+    done
+    return 1
 }
 
 # Name of the driver behind a /sys/bus/pci/devices/<bdf>/driver link, or
@@ -869,12 +949,20 @@ apollo_driver_bound() {
 run_init() {
     header "Hardware Verification"
 
+    if [ "${TEST_BUILD:-0}" = "1" ]; then
+        info "TEST_BUILD: not waiting for an Apollo"
+        STEP_STATUS[init]="skipped"
+        STEP_DETAIL[init]="build test, no hardware"
+        return 0
+    fi
+
     if [ "$SKIP_INIT" = "1" ]; then
         info "Skipping verification (--skip-init)"
         STEP_STATUS[init]="skipped"
         return 0
     fi
 
+    wait_for_apollo
     if [ -z "$APOLLO_PCIE" ]; then
         info "No Apollo hardware detected on Thunderbolt bus"
         info "Connect Apollo and it will auto-configure via udev"
@@ -941,15 +1029,15 @@ run_init() {
     # probe fails, so no link here means probe already failed (or the
     # device left the bus) and a different name means another driver
     # owns the device.
-    local apollo_bdf driver_link bound_driver
-    apollo_bdf=$(apollo_pci_bdf)
-    if [ -z "$apollo_bdf" ]; then
+    local apollo_bdf="${APOLLO_PCIE%% *}" driver_link bound_driver
+    local pci_dir="/sys/bus/pci/devices/$apollo_bdf"
+    if [ ! -d "$pci_dir" ]; then
         fail "Apollo is no longer visible on the PCI bus — check the Thunderbolt link and power cycle"
         STEP_STATUS[init]="fail"
         STEP_DETAIL[init]="Apollo left PCI bus before driver bind"
         return 1
     fi
-    driver_link="/sys/bus/pci/devices/$apollo_bdf/driver"
+    driver_link="$pci_dir/driver"
     bound_driver=$(apollo_bound_driver "$driver_link")
     if [ -z "$bound_driver" ]; then
         fail "Driver loaded but not bound to Apollo at $apollo_bdf — check dmesg for probe errors"
@@ -968,8 +1056,8 @@ run_init() {
     # still be running when Gate 2 passes; if it fails now the kernel
     # drops the driver link, so bail out early instead of waiting it out.
     info "Waiting for device node..."
-    local tries=0
-    while [ ! -e /dev/ua_apollo0 ] && [ $tries -lt 50 ]; do
+    local tries=0 node
+    while ! node=$(apollo_device_node "$pci_dir") && [ $tries -lt 50 ]; do
         if ! apollo_driver_bound "$driver_link"; then
             fail "Driver probe failed — Apollo unbound (check dmesg for the error)"
             STEP_STATUS[init]="fail"
@@ -979,10 +1067,10 @@ run_init() {
         sleep 0.2
         tries=$((tries + 1))
     done
-    if [ -e /dev/ua_apollo0 ]; then
-        ok "Device node: /dev/ua_apollo0"
+    if [ -n "$node" ]; then
+        ok "Device node: $node"
     else
-        fail "Device node /dev/ua_apollo0 did not appear after 10s"
+        fail "Device node for $apollo_bdf did not appear after 10s"
         STEP_STATUS[init]="fail"
         STEP_DETAIL[init]="no device node"
         return 1
@@ -994,12 +1082,13 @@ run_init() {
     local aceface_ok=0
     for i in $(seq 1 30); do
         # Try dmesg with sudo first, fall back to checking ALSA card
-        if run_sudo dmesg 2>/dev/null | grep -q "audio extension connected\|ACEFACE already done"; then
+        if run_sudo dmesg 2>/dev/null | grep -F "$apollo_bdf" |
+                grep "audio extension connected\|ACEFACE already done" >/dev/null; then
             aceface_ok=1
             break
         fi
         # ALSA card appearing means driver probed + ACEFACE completed
-        if aplay -l 2>/dev/null | grep -qi apollo; then
+        if apollo_card_number "$pci_dir" >/dev/null; then
             aceface_ok=1
             break
         fi
@@ -1012,23 +1101,20 @@ run_init() {
     fi
 
     # Gate 5: Verify ALSA card registered (retry up to 10s)
-    local alsa_ok=0
+    local alsa_card=""
     for i in $(seq 1 10); do
-        if aplay -l 2>/dev/null | grep -qi apollo; then
-            alsa_ok=1
-            break
-        fi
+        alsa_card=$(apollo_card_number "$pci_dir") && break
         sleep 1
     done
-    if [ $alsa_ok -eq 1 ]; then
-        ok "ALSA card registered"
+    if [ -n "$alsa_card" ]; then
+        ok "ALSA card $alsa_card registered"
     else
         warn "ALSA card not found — audio may not work"
     fi
 
-    # Gate 6: Verify hardware is responsive (read a register)
-    # Check that BAR0 reads don't return 0xFFFFFFFF
-    if dmesg 2>/dev/null | grep -q "device unreachable\|PCIe error detected"; then
+    # Gate 6: Only consider link errors from this device.
+    if dmesg 2>/dev/null | grep -F "$apollo_bdf" |
+            grep "device unreachable\|PCIe error detected" >/dev/null; then
         fail "Apollo PCIe link is down — power cycle Apollo and try again"
         STEP_STATUS[init]="fail"
         STEP_DETAIL[init]="PCIe link dead"
@@ -1038,10 +1124,11 @@ run_init() {
 
     # Gate 7: Set up PipeWire virtual I/O devices
     local pw_user="${SUDO_USER:-$(logname 2>/dev/null || echo "")}"
-    local pw_uid
+    local pw_uid map_pipewire=0
     pw_uid=$(id -u "$pw_user" 2>/dev/null || echo "")
 
     if [ -n "$pw_user" ] && [ -n "$pw_uid" ] && command -v wpctl > /dev/null 2>&1; then
+        map_pipewire=1
         local pw_home
         pw_home=$(eval echo "~$pw_user")
 
@@ -1050,22 +1137,45 @@ run_init() {
         sudo -u "$pw_user" XDG_RUNTIME_DIR="/run/user/$pw_uid" \
             systemctl --user restart pipewire pipewire-pulse.socket pipewire-pulse.service wireplumber 2>/dev/null || true
         sleep 3
+    fi
 
+    # Check after restarting desktop audio, including when mapping is unavailable.
+    if [ -z "$alsa_card" ] || [ "$(apollo_card_number "$pci_dir")" != "$alsa_card" ]; then
+        fail "No matching ALSA card for $apollo_bdf — check the driver and connection"
+        STEP_STATUS[init]="fail"
+        STEP_DETAIL[init]="no matching ALSA card"
+        return 1
+    fi
+
+    # The mixer and plug-in host can run without a desktop audio session.
+    # Keep a mapping problem visible without misreporting a missing device.
+    STEP_STATUS[init]="ok"
+    if [ "$map_pipewire" = 1 ]; then
         info "Setting up PipeWire audio devices..."
-        sudo -u "$pw_user" HOME="$pw_home" XDG_RUNTIME_DIR="/run/user/$pw_uid" \
-            /usr/local/bin/apollo-setup-io 2>&1 || true
+        if ! sudo -u "$pw_user" HOME="$pw_home" XDG_RUNTIME_DIR="/run/user/$pw_uid" \
+            /usr/local/bin/apollo-setup-io --card "$alsa_card" 2>&1; then
+            fail "PipeWire mapping failed for ALSA card $alsa_card — check apollo-setup-io output"
+            STEP_STATUS[pipewire]="fail"
+            STEP_DETAIL[pipewire]="PipeWire mapping failed"
+            return 1
+        fi
 
         # Gate 8: Verify virtual devices appeared
         sleep 2
         local vdev_count
-        vdev_count=$(sudo -u "$pw_user" XDG_RUNTIME_DIR="/run/user/$pw_uid" \
-            wpctl status 2>/dev/null | grep -ic 'apollo' || echo 0)
-        if [ "$vdev_count" -ge 5 ]; then
+        if ! vdev_count=$(sudo -u "$pw_user" XDG_RUNTIME_DIR="/run/user/$pw_uid" \
+            wpctl status 2>/dev/null | grep -ic 'apollo'); then
+            fail "No Apollo devices visible in PipeWire — check wpctl status"
+            STEP_STATUS[pipewire]="fail"
+            STEP_DETAIL[pipewire]="no Apollo devices in PipeWire"
+            return 1
+        elif [ "$vdev_count" -ge 5 ]; then
             ok "PipeWire virtual devices active ($vdev_count Apollo nodes)"
         else
             warn "Expected 5+ Apollo nodes, found $vdev_count — try: apollo-setup-io"
         fi
 
+        STEP_STATUS[pipewire]="ok"
         # Set Apollo Monitor as default sink
         local sink_id
         sink_id=$(sudo -u "$pw_user" XDG_RUNTIME_DIR="/run/user/$pw_uid" \
@@ -1077,7 +1187,6 @@ run_init() {
         fi
     fi
 
-    STEP_STATUS[init]="ok"
     echo ""
     info "Apollo will auto-configure on future boots and reconnects"
 }
@@ -1090,7 +1199,7 @@ generate_report() {
 
     # Overall success
     local overall="true"
-    for key in deps build; do
+    for key in deps build init pipewire; do
         if [ "${STEP_STATUS[$key]:-}" = "fail" ]; then
             overall="false"
             break
@@ -1099,7 +1208,7 @@ generate_report() {
 
     # Write report data as env vars, then use python3 for clean JSON
     local _steps_csv=""
-    for key in distro deps build dkms configs init daemon plugins; do
+    for key in distro deps build dkms configs init pipewire daemon plugins; do
         _steps_csv+="${key}:${STEP_STATUS[$key]:-skipped}:${STEP_DETAIL[$key]:-}|"
     done
 
@@ -1409,77 +1518,6 @@ main() {
     fi
 
     # ── Phase 2: Hardware verification ──
-    # Always do a guided power cycle to ensure clean TB enumeration
-    # after all configs and DKMS are in place.  This prevents race
-    # conditions where PipeWire opens the device before ACEFACE completes.
-
-    header "Hardware Setup"
-    echo ""
-
-    if [ "${TEST_BUILD:-0}" = "1" ]; then
-        # Build test (the Docker matrix): no Thunderbolt bus to wait for
-        info "TEST_BUILD: not waiting for an Apollo"
-        STEP_STATUS[init]="skipped"
-        STEP_DETAIL[init]="build test, no hardware"
-    elif [ -t 0 ]; then
-        # Interactive mode — guide the user through power cycle
-        if lspci -d 1a00: 2>/dev/null | grep -q .; then
-            info "Apollo detected, but we need a clean start for reliable setup."
-            echo ""
-            echo -e "  ${BOLD}1.${NC} Power OFF your Apollo (unplug power or flip the switch)"
-            echo -e "  ${BOLD}2.${NC} Wait 5 seconds"
-            echo -e "  ${BOLD}3.${NC} Power it back ON and wait for the front panel to light up"
-            echo ""
-            read -rp "Press Enter once the Apollo is on and ready (~20s after power on)... "
-        else
-            info "Power on your Apollo and connect it via Thunderbolt."
-            info "Wait ~20 seconds after power on for Thunderbolt to initialize."
-            echo ""
-            read -rp "Press Enter once the Apollo front panel is lit up... "
-        fi
-
-        # Poll for Apollo to appear on PCIe (TB enumeration takes 15-30s)
-        info "Waiting for Apollo on Thunderbolt bus..."
-        apollo_wait=0
-        while ! lspci -d 1a00: 2>/dev/null | grep -q . && [ $apollo_wait -lt 60 ]; do
-            sleep 2
-            apollo_wait=$((apollo_wait + 2))
-            [ $((apollo_wait % 10)) -eq 0 ] && info "  still waiting... (${apollo_wait}s)"
-        done
-
-        if lspci -d 1a00: 2>/dev/null | grep -q .; then
-            APOLLO_PCIE=$(lspci -d 1a00: 2>/dev/null | head -1 || echo "")
-            ok "Apollo detected: $APOLLO_PCIE"
-            # Give TB link a few extra seconds to stabilize
-            info "Waiting for Thunderbolt link to stabilize..."
-            sleep 5
-            ok "Ready"
-        else
-            warn "Apollo not detected after 60s"
-            info "You can run this later: apollo-setup-io"
-            STEP_STATUS[init]="skipped"
-            STEP_DETAIL[init]="Apollo not connected"
-        fi
-    else
-        # Non-interactive — poll silently
-        info "Waiting up to 60s for Apollo on Thunderbolt bus..."
-        apollo_wait=0
-        while ! lspci -d 1a00: 2>/dev/null | grep -q . && [ $apollo_wait -lt 60 ]; do
-            sleep 2
-            apollo_wait=$((apollo_wait + 2))
-        done
-
-        if lspci -d 1a00: 2>/dev/null | grep -q .; then
-            APOLLO_PCIE=$(lspci -d 1a00: 2>/dev/null | head -1 || echo "")
-            ok "Apollo detected: $APOLLO_PCIE"
-            sleep 5  # TB stabilization
-        else
-            warn "Apollo not detected"
-            STEP_STATUS[init]="skipped"
-            STEP_DETAIL[init]="Apollo not connected"
-        fi
-    fi
-
     run_init           || true
 
     # ── Mixer daemon (systemd user unit) ──
@@ -1490,7 +1528,7 @@ main() {
 
     # ── Audio test ──
     AUDIO_VERIFIED=""
-    if [ "${STEP_STATUS[init]:-}" = "ok" ] && [ -t 0 ]; then
+    if [ "${STEP_STATUS[init]:-}" = "ok" ] && [ "${STEP_STATUS[pipewire]:-}" != fail ] && [ -t 0 ]; then
         header "Audio Test"
 
         pw_user="${SUDO_USER:-$(logname 2>/dev/null || echo "")}"
@@ -1527,7 +1565,7 @@ main() {
     header "Summary"
 
     ALL_OK=true
-    local -a summary_keys=(deps build dkms configs init daemon)
+    local -a summary_keys=(deps build dkms configs init pipewire daemon)
     [ -n "$PLUGIN_HOSTING_FROM" ] && summary_keys+=(plugins)
     for key in "${summary_keys[@]}"; do
         status="${STEP_STATUS[$key]:-skipped}"
@@ -1540,12 +1578,13 @@ main() {
     [ -n "$AUDIO_VERIFIED" ] && echo -e "  ${GREEN}[OK]${NC}    audio test: $AUDIO_VERIFIED"
 
     echo ""
-    if [ "$NEEDS_REBOOT" = "1" ]; then
-        echo -e "${YELLOW}${BOLD}Installation complete — REBOOT REQUIRED (iommu=pt added).${NC}"
-    elif [ "$ALL_OK" = true ]; then
-        echo -e "${GREEN}${BOLD}Installation complete.${NC}"
-    else
+    if [ "$ALL_OK" = false ]; then
         echo -e "${YELLOW}${BOLD}Installation finished with issues — see above.${NC}"
+    elif [ "$NEEDS_REBOOT" != 1 ]; then
+        echo -e "${GREEN}${BOLD}Installation complete.${NC}"
+    fi
+    if [ "$NEEDS_REBOOT" = 1 ]; then
+        echo -e "${YELLOW}${BOLD}REBOOT REQUIRED to finish installation.${NC}"
     fi
 
     echo ""
