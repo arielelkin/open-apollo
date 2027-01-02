@@ -900,6 +900,32 @@ impl MixerModel for EngineMixer {
         s
     }
 
+    fn os_defaults(&self) -> rack::model::OsDefaults {
+        // The graph is global, and identifies only the single card behind
+        // device zero. Never attribute a saved or ambiguous route to a unit.
+        let store = &self.store;
+        if store.status() != &ua_engine::Status::Live
+            || !store.connection().is_some_and(|c| c.status() == ua_engine::ConnectionState::Ready)
+            || !matches!(store.topologies(), [unit] if unit.device == 0 && unit.device_online)
+            || !matches!(store.value("/devices/0/DeviceOnline"), Some(Value::Bool(true)))
+            || (self.panel_locked() && !self.panel_live())
+            || (self.uses_panel() && self.surface_device() != Some(0))
+        {
+            return Default::default();
+        }
+        let available = "/openapollo/pipewire/Available";
+        if store.tree().has_property(available) && !matches!(store.value(available), Some(Value::Bool(true))) {
+            return Default::default();
+        }
+        // Only the engine verifies the graph. Never display raw node names.
+        let confirmed = |path| self.str_at(path).and_then(|s| s.strip_prefix("apollo_"))
+            .is_some_and(|bus| !bus.trim().is_empty() && !bus.contains(char::is_control));
+        rack::model::OsDefaults {
+            input: confirmed("/openapollo/pipewire/DefaultSource"),
+            output: confirmed("/openapollo/pipewire/DefaultSink"),
+        }
+    }
+
     fn engine_settings(&self) -> EngineSettings {
         let mut s = self.surface_settings();
         if let Some(info) = self.helper_info() {

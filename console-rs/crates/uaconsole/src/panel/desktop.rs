@@ -122,6 +122,16 @@ fn route(ui: &mut Ui, r: Rect, title: &str, selected: Option<bool>, muted: bool)
     field(ui, r, title, value, tint);
 }
 
+/// The shared graph can confirm defaults independently. It has no OS
+/// volume, mute or negative selection report.
+pub(super) fn shared_audio(ui: &mut Ui, defaults: rack::model::OsDefaults, width: f32) {
+    let x = width - 492.0;
+    ui.fill(Rect::new(x, 6.0, 464.0, 65.0), CARD);
+    ui.fill(Rect::new(x + 232.0, 18.0, 1.0, 40.0), LINE);
+    route(ui, Rect::new(x, 18.0, 232.0, 40.0), "OS default input", defaults.input.then_some(true), false);
+    route(ui, Rect::new(x + 232.0, 18.0, 232.0, 40.0), "OS default output", defaults.output.then_some(true), false);
+}
+
 fn field(ui: &mut Ui, r: Rect, title: &str, value: &str, tint: Rgba) {
     label(ui, Rect::new(r.x, r.y, r.w, 18.0), title, 12.0, DIM, Align::Center);
     label(ui, Rect::new(r.x, r.y + 19.0, r.w, 21.0), value, 14.0, tint, Align::Center);

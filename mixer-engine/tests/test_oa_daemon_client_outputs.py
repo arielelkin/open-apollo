@@ -29,6 +29,7 @@ def test_direct_monitoring_with_live_fake_observer(observer, tmp_path, console):
     pytest.param("gains", id="gains-both-layouts"),
     pytest.param("relays", id="relays-both-layouts"),
     pytest.param("link", id="link-both-layouts"),
+    pytest.param("defaults", id="defaults-both-layouts"),
 ])
 def test_output_round_trip_with_live_fake_observer(observer, tmp_path, console):
     round_trip(observer, tmp_path, console)
@@ -180,6 +181,26 @@ def round_trip(observer, tmp_path, console, *, direct=False):
                 env = dict(os.environ, XDG_CONFIG_HOME=str(tmp_path / "config"),
                            CONSOLE_RESOURCES=str(TOOL.parent.parent /
                                                  "console-rs/tools/drive/fixtures/panel"))
+                if console == "defaults":
+                    import pipewire_state
+                    from unittest.mock import patch
+
+                    observer.observe_defaults(0)
+                    for layout, before, after in (
+                        ("panel", "input Apollo OS default output Apollo", "input — OS default output Apollo"),
+                        ("console", "input + output Apollo", "output Apollo"),
+                    ):
+                        script = tmp_path / f"defaults-{layout}.drive"
+                        script.write_text(f"await text OS default {before}\n"
+                                          f"await text OS default {after}\n"
+                                          f"notext OS default {before}\n")
+                        # The desktop switches input during the connection.
+                        inputs = iter(["apollo_mic_1"])
+                        with patch.object(pipewire_state, "local_defaults", lambda card: {
+                            "DefaultSink": "apollo_monitor", "DefaultSource": next(inputs, "")}):
+                            await run_client(binary, "--engine-socket", path, "--layout", layout,
+                                             "--drive", script, env=env)
+                    return
                 if direct:
                     await exercise_direct(run_client, binary if console else None, path, env)
                     return
@@ -412,6 +433,8 @@ await text MON MUTE
         assert changes == [(3 + lane, 1), (3 + lane, 0)] * cycles
         assert source.send_revision == 1 + 4 * cycles
         assert values["direct_monitor"] == "off"
+    elif console == "defaults":
+        assert not changes
     elif console == "artwork":
         assert changes == [(5, 47), (1, 30), (7, 0), (2, 1)]
     elif console == "gains":

@@ -161,6 +161,7 @@ impl SubscriptionPlan {
                     continue;
                 }
                 if path == "/MeterPulse"
+                    || matches!(path, "/openapollo/pipewire/DefaultSink" | "/openapollo/pipewire/DefaultSource")
                     || matches!(local, Some("PanelReadOnly" | "DeviceOnline" | "DeviceTypeID" | "DeviceName"))
                     || ["panel_readback", "panel_control", "panel_session"].iter()
                         .any(|k| property.extra.get(*k).and_then(|v| v.as_bool()) == Some(true))

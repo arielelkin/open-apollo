@@ -593,9 +593,15 @@ fn observer_subscriptions_include_other_reported_outputs_without_map_defaults() 
     tree.set_property(level, report.clone());
     tree.set_property(clip, report);
     tree.set_value("/devices/0/outputs/9/meters/0/MeterPeakLevel", 0.0.into());
+    for key in ["DefaultSource", "DefaultSink", "Streams", "ForceRate"] {
+        tree.set_value(&format!("/openapollo/pipewire/{key}"), "".into());
+    }
     let plan = SubscriptionPlan::new(&Topology::from_tree(&tree), &tree);
     let paths = plan.all_paths().collect::<Vec<_>>();
-    for p in [level, clip, "/devices/0/inputs/6/meters/0/MeterLevel"] {
+    assert!(!paths.contains(&"/openapollo/pipewire/Streams/value"));
+    assert!(!paths.contains(&"/openapollo/pipewire/ForceRate/value"));
+    for p in [level, clip, "/devices/0/inputs/6/meters/0/MeterLevel",
+              "/openapollo/pipewire/DefaultSink", "/openapollo/pipewire/DefaultSource"] {
         assert!(paths.contains(&format!("{p}/value").as_str()));
     }
     assert!(!paths.contains(&"/devices/0/outputs/9/meters/0/MeterPeakLevel/value"));

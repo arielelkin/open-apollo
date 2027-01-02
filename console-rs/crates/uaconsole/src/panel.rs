@@ -466,23 +466,32 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     mark(ui, 28.0, 39.0, 1.0, GREEN);
     let name = panel.name.as_deref().filter(|name| !name.is_empty())
         .unwrap_or("Open Apollo Console");
-    let name_rect = if session.is_some() { Rect::new(73.0, 10.0, 290.0, 33.0) }
+    let defaults = mixer.os_defaults();
+    let shared = session.is_none() && (defaults.input || defaults.output);
+    let name_rect = if session.is_some() || shared { Rect::new(73.0, 10.0, 290.0, 33.0) }
                     else { Rect::new(73.0, 19.0, 340.0, 40.0) };
     label(ui, name_rect, name, 23.0, TEXT, Align::Left);
     if let Some(s) = session {
         desktop::header(ui, s, control);
         desktop::system_audio(ui, s, width);
-    } else if !mixer.panel_only() {
-        let mode = if let Some(status) = mixer.local_panel_status() { status }
-            else if !mixer.surface_live() { "Snapshot" }
-            else if !mixer.store().writer().writes_enabled { "Read only" }
-            else { "" };
-        label(ui, Rect::new(width - 276.0, 22.0, 246.0, 34.0), mode, 13.0, DIM, Align::Right);
     } else {
-        label(ui, Rect::new(width - 276.0, 22.0, 246.0, 34.0),
-              if mixer.panel_runtime() { "LIVE    /    LOCAL" }
-              else if control.is_some() { "LIVE    /    SUPERVISED" } else { "LIVE    /    READ ONLY" },
-              12.0, GREEN, Align::Right);
+        let (mode, size, tint) = if mixer.panel_only() {
+            let mode = if mixer.panel_runtime() { "LIVE    /    LOCAL" }
+                else if control.is_some() { "LIVE    /    SUPERVISED" } else { "LIVE    /    READ ONLY" };
+            (mode, 12.0, GREEN)
+        } else {
+            let mode = if let Some(status) = mixer.local_panel_status() { status }
+                else if !mixer.surface_live() { "Snapshot" }
+                else if !mixer.store().writer().writes_enabled { "Read only" }
+                else { "" };
+            (mode, 13.0, DIM)
+        };
+        if shared {
+            label(ui, Rect::new(73.0, 42.0, 380.0, 21.0), mode, size, tint, Align::Left);
+            desktop::shared_audio(ui, defaults, width);
+        } else {
+            label(ui, Rect::new(width - 276.0, 22.0, 246.0, 34.0), mode, size, tint, Align::Right);
+        }
     }
     strips(ui, bars, mixer, panel, meters, keyboard);
     if let Some(s) = session {
@@ -521,6 +530,25 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
 mod tests {
     use super::*;
     use rack::{Control, ControlId, Draw};
+
+    #[test]
+    fn shared_defaults_fit_the_header_without_controls_or_unverified_claims() {
+        let assets = assets();
+        for input in [true, false] {
+            let mut ui = Ui::new(&assets);
+            desktop::shared_audio(&mut ui, rack::model::OsDefaults { input, output: !input }, WIDTH);
+            assert!(ui.hits.is_empty());
+            let labels: Vec<&str> = ui.list.items.iter().filter_map(|draw| match draw {
+                Draw::Text { text, rect, .. } => {
+                    assert!(rect.x >= 453.0 && rect.max_x() <= WIDTH - 28.0 && rect.max_y() < 78.0);
+                    Some(text.as_str())
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(labels, ["OS default input", if input { "Apollo" } else { "—" },
+                                "OS default output", if input { "—" } else { "Apollo" }]);
+        }
+    }
 
     #[test]
     fn a_rebuilt_rec_button_must_be_presented_before_accepting_a_press() {

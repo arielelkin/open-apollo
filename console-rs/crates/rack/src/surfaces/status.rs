@@ -135,13 +135,16 @@ pub fn draw_status_bar_with(ui: &mut Ui, model: &dyn MixerModel, scene_info: boo
         let scene_x = SCENE_X + shift;
         let warning = model.properties().and_then(|src| src.prop("/InputDelayCompWarning"))
             .and_then(|value| value.as_str().map(str::to_owned)).filter(|s| !s.is_empty());
+        let mut defaults_x = scene_x;
         if let Some(warning) = warning {
             let area = Rect::new(scene_x, 4.0, (r.w - scene_x - 8.0).max(0.0), r.h - 8.0);
             let mut style = val.clone();
             style.color = Rgba::rgb8(255, 190, 45);
             ui.text(&warning, style, area, Align::Left);
             ui.hit(area, ControlId { strip: "delay-comp".into(), control: Control::ShowSettings }, HitKind::Tap);
-        } else if scene_info && st.plugin_scenes && scene_x + scene_w <= r.w {
+            return;
+        }
+        if scene_info && st.plugin_scenes && scene_x + scene_w <= r.w {
             let end = scene_x + scene_w;
             sep(ui, 576.0 + shift);
             ui.text("SCENE", key.clone(), Rect::new(587.5 + shift, ty, 44.0, th), Align::Left);
@@ -149,6 +152,23 @@ pub fn draw_status_bar_with(ui: &mut Ui, model: &dyn MixerModel, scene_info: boo
             arrow(ui, end - 12.0);
             sep(ui, end + 1.0);
             ui.hit(Rect::new(580.0 + shift, 4.0, end - 580.0 - shift, r.h - 8.0), sid(Control::StatusScene), HitKind::Tap);
+            defaults_x = end + 6.0;
+        }
+
+        // Keep the warning, scene and their hit areas intact on small windows.
+        let defaults = model.os_defaults();
+        let caption = match (defaults.input, defaults.output) {
+            (true, true) => "OS default input + output",
+            (true, false) => "OS default input",
+            (false, true) => "OS default output",
+            (false, false) => return,
+        };
+        let label_w = helvetica_width(caption, key.size).ceil() + 16.0;
+        let value_w = helvetica_width("Apollo", val.size).ceil() + 12.0;
+        if defaults_x + label_w + value_w <= r.w - 8.0 {
+            if defaults_x == scene_x { sep(ui, defaults_x - 5.0); }
+            ui.text(caption, key, Rect::new(defaults_x, ty, label_w, th), Align::Left);
+            ui.text("Apollo", val, Rect::new(defaults_x + label_w, ty, value_w, th), Align::Left);
         }
     });
 }

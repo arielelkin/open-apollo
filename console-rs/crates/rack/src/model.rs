@@ -434,6 +434,14 @@ pub const PLUGIN_CATEGORIES: [&str; 12] = [
     "Tape & Saturation",
 ];
 
+/// Positive OS default selections for this device. A missing confirmation
+/// says nothing about another device, channel routing, volume or mute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OsDefaults {
+    pub input: bool,
+    pub output: bool,
+}
+
 /// Bottom status bar (`/Tempo`, `/SampleRate`, `/ClockSource`, `/Total{DSP,PGM,MEM}Load`, scene).
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatusInfo {
@@ -730,6 +738,9 @@ pub trait MixerModel {
     }
     fn status(&self) -> StatusInfo {
         StatusInfo::default()
+    }
+    fn os_defaults(&self) -> OsDefaults {
+        OsDefaults::default()
     }
     fn engine_settings(&self) -> EngineSettings {
         EngineSettings::default()

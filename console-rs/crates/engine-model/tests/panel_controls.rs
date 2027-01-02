@@ -571,3 +571,44 @@ fn changes_to_the_other_register_bit_or_linked_switch_invalidate_a_hit() {
         assert_eq!(m.store().writer().sent_count(), 0);
     }
 }
+
+#[test]
+fn os_defaults_are_independent_live_confirmations_for_the_single_current_unit() {
+    use rack::model::OsDefaults;
+    const SOURCE: &str = "/openapollo/pipewire/DefaultSource";
+    const SINK: &str = "/openapollo/pipewire/DefaultSink";
+    const AVAILABLE: &str = "/openapollo/pipewire/Available";
+    let mut t = tree();
+    t.set_value(SOURCE, "apollo_mic_1".into());
+    t.set_value(SINK, "apollo_headphones".into());
+    let ambiguous = MockEngine::start(t.clone(), MockOptions::default()).unwrap();
+    assert_eq!(live(&ambiguous).os_defaults(), OsDefaults::default());
+
+    t.remove_subtree("/devices/3");
+    let server = MockEngine::start(t, MockOptions::default()).unwrap();
+    let mut m = EngineMixer::connect(server.endpoint(), false);
+    wait_live(&mut m);
+    let both = OsDefaults { input: true, output: true };
+    assert_eq!(m.os_defaults(), both);
+    m.select_panel_device(3);
+    assert_eq!(m.os_defaults(), OsDefaults::default());
+    m.select_panel_device(0);
+    assert_eq!(m.os_defaults(), both);
+    m.store_mut().apply([(SOURCE.into(), "".into())]);
+    assert_eq!(m.os_defaults(), OsDefaults { input: false, output: true });
+    m.store_mut().apply([(SOURCE.into(), "apollo_mic_1".into()), (SINK.into(), "other".into())]);
+    assert_eq!(m.os_defaults(), OsDefaults { input: true, output: false });
+    m.store_mut().apply([(SOURCE.into(), Value::Null), (SINK.into(), true.into())]);
+    assert_eq!(m.os_defaults(), OsDefaults::default());
+    m.store_mut().apply([(SOURCE.into(), "apollo_mic_1".into()), (SINK.into(), "apollo_monitor".into())]);
+    for value in [false.into(), "true".into(), Value::Null] {
+        m.store_mut().apply([(AVAILABLE.into(), value)]);
+        assert_eq!(m.os_defaults(), OsDefaults::default());
+    }
+    m.store_mut().apply([(AVAILABLE.into(), true.into())]);
+    m.pump();
+    assert_eq!(m.os_defaults(), both);
+    m.store_mut().disconnect();
+    assert_eq!(m.os_defaults(), OsDefaults::default());
+    assert!(server.write_commands().is_empty());
+}

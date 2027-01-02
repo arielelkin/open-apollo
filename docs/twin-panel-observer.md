@@ -44,6 +44,20 @@ only `on`, `off` or `unknown`. Losing a confirmed route never implies a dry
 or silent monitor path. A send change between panel samples updates those
 properties without advancing `/MeterPulse` or extending control authority.
 
+The local owner with `--engine-socket` can also report the desktop's
+default input and output on its normal read-only tree. Both layouts and
+the CLI read the same two properties. The loopback listener can read them
+too. A passive observer without the local owner does not inspect PipeWire.
+The owner queries its own desktop while clients subscribe. It never sets
+the default or changes volume.
+
+In the CLI's panel JSON, `desktop` contains `DefaultSink` and
+`DefaultSource` paths under `/openapollo/pipewire`. A name confirms that
+a named Apollo loopback is the current default and links to this card.
+An empty string means unrelated or unavailable. A null value means a
+poll is pending. These readings cannot verify individual channel order,
+an application's choice of device, or whether samples reach the output.
+
 If the card changes, a sample is invalid or its age reaches one second,
 the daemon goes offline and exits. Check the original session and card
 identity before starting another observation.
