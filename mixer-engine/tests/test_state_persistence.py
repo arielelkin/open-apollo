@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from console_commands import ConsoleCommands
 from state_tree import StateTree
 
 GAIN = "/devices/0/inputs/0/preamps/0/Gain/value"
@@ -158,7 +159,7 @@ def test_last_record_tap_edit_survives_restart(tmp_path, first, second):
         assert tree.set(key, value)
     tree.save_now()
     assert writes == seen == edits
-    assert tree._base == {first: False, second: True}
+    assert tree._base == {TAP_VALUE: False}
     assert tap_tree(path).get_value(TAP) is True
     assert json.loads(path.read_text()) == {TAP_VALUE: True}
 
@@ -208,6 +209,24 @@ def test_record_tap_restore_is_scoped_to_each_resolved_input(tmp_path):
     tree.enable_persistence(path)
     tree.save_now()
     assert tree.get_value(other) is False
+    assert tree._base == {TAP_VALUE: True, other + "/value": True, unrelated: True}
     assert json.loads(path.read_text()) == {
         TAP_VALUE: True, other + "/value": False, unrelated: False,
     }
+
+
+@pytest.mark.parametrize("saved", [
+    {TAP: True, TAP_VALUE: False},
+    {TAP_VALUE: False, TAP: True},
+])
+def test_new_session_uses_map_tap_after_conflicting_restore(tmp_path, saved):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(saved))
+    tree = tap_tree(path)
+    assert tree.get_value(TAP) is True
+    console = ConsoleCommands(tree, tmp_path / "sessions")
+    assert console.sessions.defaults[TAP] is False
+    console.post("/NewSession", {})
+    tree.save_now()
+    assert tree.get_value(TAP) is False
+    assert tap_tree(path).get_value(TAP) is False

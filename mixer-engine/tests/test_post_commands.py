@@ -824,6 +824,18 @@ class TestSessions:
         assert r["applied"] == 1
         assert stack.state.get_value("/SampleRate/value") != 96000
 
+    @pytest.mark.parametrize("suffixes", [
+        ("",), ("", "/value", ""), ("/value", "", "/value"),
+    ])
+    def test_new_session_resets_record_tap_across_aliases(self, stack, suffixes):
+        tap = f"{IN}/0/RecordPreEffects"
+        default = stack.state.get_value(tap)
+        for suffix in suffixes:
+            assert stack.state.set(tap + suffix, not stack.state.get_value(tap))
+        assert stack.state.get_value(tap) is not default
+        ok(stack, "/NewSession")
+        assert stack.state.get_value(tap) is default
+
     def test_new_session_goes_back_to_the_map_defaults(self, stack):
         t = stack.state
         default = t.get_value(f"{IN}/0/FaderLevel/value")

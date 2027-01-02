@@ -184,8 +184,8 @@ class StateTree:
                     continue
                 resolved, prop_name = self._resolve_path(path)
                 if resolved is not None and prop_name is not None:
-                    self._base.setdefault(path, resolved.get("value"))
                     key = self._record_tap_key(path, prop_name)
+                    self._base.setdefault(key or path, resolved.get("value"))
                     if key is not None:
                         # Updating a dict key doesn't move it. Legacy alias
                         # order cannot tell us which choice was made last.
@@ -545,8 +545,9 @@ class StateTree:
         if old_value != value:
             log.debug("SET %s: %r → %r", path, old_value, value)
             # Track modified value for persistence
-            self._base.setdefault(path, old_value)
-            self._dirty[self._record_tap_key(path, prop_name) or path] = value
+            key = self._record_tap_key(path, prop_name) or path
+            self._base.setdefault(key, old_value)
+            self._dirty[key] = value
             self._schedule_save()
             # Notify hardware backend
             if hardware and self.on_set:
