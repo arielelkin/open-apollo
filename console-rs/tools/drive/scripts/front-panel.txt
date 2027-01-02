@@ -9,7 +9,9 @@ text LINE
 text 38 dB
 text 39 dB
 text -74.0 dB
-text Read only
+text READ ONLY
+notext SUPERVISED
+text Meters in dBFS
 text -6.0
 text -12.0
 text -18.1
