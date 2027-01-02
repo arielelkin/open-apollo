@@ -30,16 +30,17 @@ The script:
 2. installs it to `~/.local/bin/uaconsole`
 3. adds an **Open Apollo Console** menu entry (`~/.local/share/applications/uaconsole.desktop`)
    with a generic mixer icon
-4. checks for the Console art, the fonts and a Vulkan driver, and tells you what is missing
+4. checks for fonts and a Vulkan driver, and for Console art in automatic mode
 
 | Option | Effect |
 |---|---|
 | `--prefix DIR` | install into `DIR/bin` and `DIR/share` instead of `~/.local` |
 | `--layout panel` | make the menu entry open the built-in Open Apollo panel |
+| `--layout auto` | restore automatic selection for the menu entry |
 | `--no-build` | install the binary already built in `console-rs/target/release` |
 | `--resources DIR` | copy a Console `Resources` folder to `~/.local/share/open-apollo/console-resources` |
-| `--check` | only look for the art, fonts and GPU driver; install nothing |
-| `--smoke-test` | after installing, render one frame offscreen to check the GPU and art |
+| `--check` | check requirements for the selected layout without installing anything |
+| `--smoke-test` | after installing, render one frame offscreen. The built-in panel uses a simulated device |
 | `--uninstall` | remove the binary, launcher, menu entry and icon (a copied `Resources` folder is kept) |
 
 ### With the setup wizard
@@ -93,8 +94,16 @@ uaconsole --layout console
 With no explicit choice, an ordinary window uses the artwork layout when
 its resources are available and the built-in panel otherwise. To make
 the panel the everyday view, run `bash scripts/install-uaconsole.sh --layout panel`
-from the repository root. Existing managed desktop bundles have their
-own launcher and update path. This installer leaves them intact.
+from the repository root. The installer and the setup app keep that menu
+choice when updating the same ordinary installation, even if you import
+artwork later. To switch the menu back, run
+`bash scripts/install-uaconsole.sh --layout auto`. Running a binary with
+`--layout console` or `--layout panel` opens that view for this launch only.
+
+The choice follows the generated menu entry with an absolute executable
+path. A separate uninstall removes it. Reapply the choice if you moved
+the program, replaced the launcher or use a PATH lookup in the menu.
+Existing managed desktop bundles keep their own launcher and update path.
 
 The panel follows the selected device's physical preamps and outputs.
 It starts on engine device 0. Use `--device-index N` to choose another
@@ -253,7 +262,8 @@ If you have none of these, get the `Resources` folder from your own UAD Console 
   `bash scripts/install-uaconsole.sh --resources /path/to/Resources`.
 
 The copy is for your own use on your own machine. Don't share it or commit it.
-`bash scripts/install-uaconsole.sh --check` shows what uaconsole will find.
+`bash scripts/install-uaconsole.sh --check --layout auto` checks for artwork
+even if your menu opens the built-in panel. It leaves the menu choice in place.
 
 **Firmware.** The driver's input strips and the USB init need UA's Console strip DSP modules,
 and USB Apollos need UA's FX3 boot images. open-apollo ships neither: `sudo oa-assets firmware
@@ -292,7 +302,7 @@ pins. Like the Console art, these files are for your own machine only.
 
 | Symptom | Fix |
 |---|---|
-| `UAD Console resources not found` | Run `bash scripts/install-uaconsole.sh --check`, then see [Where the art comes from](#where-the-art-comes-from). Point uaconsole at any folder with `CONSOLE_RESOURCES=/path/to/Resources`. |
+| `UAD Console resources not found` | Run `bash scripts/install-uaconsole.sh --check --layout auto`, then see [Where the art comes from](#where-the-art-comes-from). Point uaconsole at any folder with `CONSOLE_RESOURCES=/path/to/Resources`. |
 | `no GPU adapter`, or a black window | Check that `vulkaninfo --summary` lists your GPU, and install your distribution's Vulkan driver (`mesa-vulkan-drivers`, `vulkan-radeon`, `vulkan-intel`). Try another backend with `WGPU_BACKEND=gl` or `WGPU_BACKEND=vulkan`. `--render` reads this variable; the window may not yet. |
 | Labels look too wide or narrow, or use the wrong typeface | Install Nimbus Sans and Liberation Sans (table above). Check with `fc-list "Nimbus Sans"`. |
 | Nothing moves, or no connection | Check that the daemon is listening: `ss -tln \| grep 4710`. Start it (`systemctl --user start ua-mixer-daemon`, or by hand as under [Run](#run)). |

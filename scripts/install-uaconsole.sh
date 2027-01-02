@@ -10,7 +10,9 @@
 #
 #   --prefix DIR      install into DIR/bin and DIR/share (default: ~/.local)
 #   --no-build        install the binary already built in console-rs/target/release
-#   --layout panel    open the artwork-free mixer from the console menu entry
+#   --layout panel    open the built-in panel from the Console menu entry
+#   --layout auto     restore automatic selection (the first-install default)
+#                     Updates keep the view selected by this installer.
 #   --resources DIR   copy a UAD Console "Resources" folder to
 #                     ~/.local/share/open-apollo/console-resources, then continue
 #   --check           check fonts, GPU driver and, for the default layout, resources
@@ -49,7 +51,7 @@ CHECK_ONLY=0
 SMOKE=0
 UNINSTALL=0
 COPY_FROM=""
-PANEL_LAYOUT=0
+PANEL_LAYOUT=""
 
 ARGS=("$@")
 while [[ $# -gt 0 ]]; do
@@ -60,10 +62,11 @@ while [[ $# -gt 0 ]]; do
         --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
         --no-build) BUILD=0; shift ;;
         --layout)
-            [[ "${2:-}" == panel ]] || { fail "--layout needs panel"; exit 2; }
-            PANEL_LAYOUT=1; shift 2 ;;
+            [[ $# -ge 2 ]] || { fail "--layout needs panel or auto"; exit 2; }
+            set -- "--layout=$2" "${@:3}" ;;
         --layout=panel) PANEL_LAYOUT=1; shift ;;
-        --layout=*) fail "--layout needs panel"; exit 2 ;;
+        --layout=auto) PANEL_LAYOUT=0; shift ;;
+        --layout=*) fail "--layout needs panel or auto"; exit 2 ;;
         --resources)
             [[ $# -ge 2 && -n "$2" ]] || { fail "--resources needs a directory"; exit 2; }
             COPY_FROM="$2"; shift 2 ;;
@@ -319,6 +322,24 @@ desktop_exec() {
     fi
 }
 
+# Inherit only a menu command generated for this program. Separate
+# desktop actions, other prefixes and unqualified PATH lookups don't count.
+installed_panel() {
+    local file="$APPS_DIR/uaconsole.desktop" program line section="" found=0
+    [[ -f "$file" && -r "$file" ]] || return 1
+    program="$(desktop_exec "$BINDIR/uaconsole")" || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            \[*\]) section="$line" ;;
+            Exec=*)
+                [[ "$section" == "[Desktop Entry]" ]] || continue
+                [[ $found == 0 && "$line" == "Exec=$program --layout panel --writes" ]] || return 1
+                found=1 ;;
+        esac
+    done < "$file"
+    [[ $found == 1 ]]
+}
+
 install_files() {
     local tdir bin
     tdir="$(target_dir)"
@@ -415,6 +436,10 @@ main() {
     if [[ "$EUID" -eq 0 && -z "$PREFIX" ]]; then
         fail "Run this as your desktop user, not root: it installs into ~/.local."
         exit 1
+    fi
+    if [[ -z "$PANEL_LAYOUT" ]]; then
+        PANEL_LAYOUT=0
+        if installed_panel; then PANEL_LAYOUT=1; fi
     fi
     if [[ -n "$COPY_FROM" ]]; then
         copy_resources "$COPY_FROM"

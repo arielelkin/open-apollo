@@ -868,7 +868,7 @@ impl App {
                 }
                 None => {
                     status_icon(ui, Status::Warning, 18.0);
-                    ui.label(RichText::new("No Console art yet: the Console needs it to draw its mixer.").color(WARN));
+                    ui.label(RichText::new("No Console art yet. The built-in panel works without it.").color(WARN));
                 }
             });
             let installed = self.console_installed();

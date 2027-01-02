@@ -441,9 +441,23 @@ check "panel uses the ordinary executable and menu entry" \
 check "panel smoke test uses the offline X4 snapshot" cmp -s "$console/smoke-args" <(printf '%s\n' \
     --layout panel --mock "$PROJECT_DIR/mixer-engine/device_maps/device_map_apollo_x4.json" \
     --render "$console/home/.cache/open-apollo/uaconsole-smoke.png" --scale 1)
-check "a normal reinstall can still import artwork" run_console --resources "$console/art"
-check "a normal reinstall restores the original launch command" \
+panel_entry() { grep -Fxq "Exec=\"$prefix/bin/uaconsole\" --layout panel --writes" "$entry"; }
+check "ordinary updates work without artwork" run_console --smoke-test
+check "ordinary updates remember the panel" panel_entry
+check "a reinstall can still import artwork" run_console --resources "$console/art"
+check "importing artwork does not change the selected view" panel_entry
+check "the installer can restore automatic layout" run_console --layout auto
+check "automatic layout restores the original launch command" \
     grep -Fxq "Exec=\"$prefix/bin/uaconsole\" --writes" "$entry"
+printf '\n[Desktop Action Panel]\nExec="%s/bin/uaconsole" --layout panel --writes\n' "$prefix" >> "$entry"
+check "an additional desktop action is ignored" run_console
+check "a separate action cannot switch views" grep -Fxq "Exec=\"$prefix/bin/uaconsole\" --writes" "$entry"
+printf '[Desktop Entry]\nExec=/other/bin/uaconsole --layout panel --writes\n' > "$entry"
+check "an unrelated launcher does not request the panel" run_console
+check "only the installed program determines the choice" grep -Fxq "Exec=\"$prefix/bin/uaconsole\" --writes" "$entry"
+printf '[Desktop Entry]\nExec="%s/bin/uaconsole" --layout panel --writes\nExec=other\n' "$prefix" > "$entry"
+check "ambiguous launcher can be replaced" run_console
+check "duplicate Exec keys do not imply a preference" grep -Fxq "Exec=\"$prefix/bin/uaconsole\" --writes" "$entry"
 check "console uninstall succeeds" run_console --uninstall
 check "console uninstall removes the shared menu entry" missing "$entry"
 check "console uninstall removes the executable" missing "$prefix/bin/uaconsole"

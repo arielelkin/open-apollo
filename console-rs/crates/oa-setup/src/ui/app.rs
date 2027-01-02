@@ -213,6 +213,8 @@ pub struct App {
     // Console
     pub(super) console: Option<Run>,
     pub(super) console_bin: Option<PathBuf>,
+    /// Bridge our own removal step until the new menu entry exists.
+    restore_panel: bool,
     pub(super) launched: Option<Result<String, String>>,
     /// Restart the mixer daemon once the Console build after an install ends.
     restart_daemon: bool,
@@ -261,6 +263,7 @@ impl App {
             follow: false,
             console: None,
             console_bin: options::installed_console(),
+            restore_panel: false,
             launched: None,
             restart_daemon: false,
             daemon: None,
@@ -400,6 +403,9 @@ impl App {
             self.steps.set(StepId::Console, o.status);
             if !self.opts.demo {
                 self.console_bin = options::installed_console();
+                if o.status != Status::Failed {
+                    self.restore_panel = false;
+                }
             }
             if std::mem::take(&mut self.restart_daemon) {
                 self.restart_mixer_daemon();
@@ -817,6 +823,9 @@ impl App {
 
     fn start_install(&mut self) {
         let Ok(plan) = self.install_plan() else { return };
+        if !self.opts.demo && !plan.keep_current {
+            self.restore_panel = options::panel_console(self.restore_panel).is_some();
+        }
         let script = self.setup_script();
         let terminal = plan.command_line("sudo", &script);
         let log = self.open_run_log("Install", Some(&plan), &terminal);
@@ -879,6 +888,11 @@ impl App {
             let script = repo.join("scripts/install-uaconsole.sh");
             let mut cmd = Command::new("bash");
             cmd.arg(&script);
+            let mut command = format!("bash {}", firmware::shell_quote(&script.to_string_lossy()));
+            if self.restore_panel && options::panel_console(true).is_some() {
+                cmd.args(["--layout", "panel"]);
+                command.push_str(" --layout panel");
+            }
             // install-uaconsole.sh appends its output to the setup log.
             cmd.env_remove("OA_LOG_CAPTURED");
             match &log {
@@ -889,7 +903,7 @@ impl App {
                 progress: Progress::new(INSTALL_UACONSOLE_SH),
                 job: Job::spawn(cmd, self.wake.clone()),
                 demo: false,
-                command: format!("bash {}", firmware::shell_quote(&script.to_string_lossy())),
+                command,
                 log: log.clone(),
             }
         };
@@ -971,6 +985,9 @@ impl App {
         }
         let Some(bin) = self.console_bin.clone() else { return };
         let mut cmd = Command::new(&bin);
+        if options::panel_console(false).as_ref() == Some(&bin) {
+            cmd.args(["--layout", "panel"]);
+        }
         // The user's mixer: it controls the Apollo (plain uaconsole starts read-only).
         cmd.arg("--writes");
         if !self.opts.data_is_default {

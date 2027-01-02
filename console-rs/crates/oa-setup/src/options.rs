@@ -130,12 +130,109 @@ pub fn installed_console() -> Option<PathBuf> {
     })
 }
 
+/// Capture the ordinary menu choice before setup removes the previous installation.
+/// Only remember which binary it belongs to. Never run or parse arbitrary Exec arguments.
+pub fn panel_console(restore_if_removed: bool) -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    panel_console_in(&home, data.as_deref(), restore_if_removed)
+}
+
+fn panel_console_in(home: &Path, data: Option<&Path>, restore_if_removed: bool) -> Option<PathBuf> {
+    let prefix = home.join(".local");
+    if !home.is_absolute() || prefix.join("lib/open-apollo/console/.installed-by-uaconsole").is_file() {
+        return None;
+    }
+    let bin = prefix.join("bin/uaconsole");
+    // Match desktop_exec in install-uaconsole.sh. A bare PATH fallback is ambiguous.
+    let path = bin.to_str()?;
+    if !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/@+,= -".contains(&b)) {
+        return None;
+    }
+    let quote = if path.contains(' ') { "\"" } else { "" };
+    let expected = format!("Exec={quote}{path}{quote} --layout panel --writes");
+    let default_data = prefix.join("share");
+    let data = data.filter(|p| !p.as_os_str().is_empty()).unwrap_or(&default_data);
+    let entry = data.join("applications/uaconsole.desktop");
+    // A previous attempt can fail after removing the menu. Always prefer a new entry.
+    if restore_if_removed && matches!(entry.try_exists(), Ok(false)) {
+        return Some(bin);
+    }
+    if !entry.is_file() {
+        return None;
+    }
+    let desktop = std::fs::read_to_string(entry).ok()?;
+    let mut primary = false;
+    let mut found = false;
+    for line in desktop.lines() {
+        if line.starts_with('[') {
+            primary = line == "[Desktop Entry]";
+        } else if primary && line.starts_with("Exec=") {
+            if found || line != expected {
+                return None;
+            }
+            found = true;
+        }
+    }
+    found.then_some(bin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn run(args: &[&str]) -> Result<Parsed, String> {
         parse(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn panel_choice_survives_removal_and_belongs_to_the_user_binary() {
+        let home = std::env::temp_dir().join(format!("oa setup panel {}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let bin = home.join(".local/bin/uaconsole");
+        let entry = home.join(".local/share/applications/uaconsole.desktop");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        let menu = format!("[Desktop Entry]\nExec=\"{}\" --layout panel --writes\n", bin.display());
+        std::fs::write(&entry, menu).unwrap();
+        let saved = panel_console_in(&home, None, false);
+        std::fs::remove_file(&entry).unwrap();
+        assert_eq!(saved.as_deref(), Some(bin.as_path()));
+        assert_ne!(saved.as_deref(), Some(Path::new("/usr/bin/uaconsole")));
+        assert!(panel_console_in(&home, None, false).is_none());
+        assert_eq!(panel_console_in(&home, None, true), saved);
+        std::fs::write(&entry, format!("[Desktop Entry]\nExec=\"{}\" --writes\n", bin.display())).unwrap();
+        assert!(panel_console_in(&home, None, true).is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn panel_choice_requires_the_ordinary_primary_entry_in_the_selected_data_dir() {
+        let home = std::env::temp_dir().join(format!("oa-setup-panel-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let data = home.join("custom");
+        let entry = data.join("applications/uaconsole.desktop");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        let bin = home.join(".local/bin/uaconsole");
+        let panel = format!("Exec={} --layout panel --writes", bin.display());
+        for body in [
+            format!("Exec={} --writes", bin.display()),
+            format!("[Desktop Action Panel]\n{panel}"),
+            format!("{panel}\nExec=other"),
+            format!("{panel} --extra"),
+            "Exec=uaconsole --layout panel --writes".into(),
+            "Exec=/usr/bin/uaconsole --layout panel --writes".into(),
+        ] {
+            std::fs::write(&entry, format!("[Desktop Entry]\n{body}\n")).unwrap();
+            assert!(panel_console_in(&home, Some(&data), false).is_none(), "{body}");
+        }
+        std::fs::write(&entry, format!("[Desktop Entry]\n{panel}\n[Desktop Action Other]\nExec=other")).unwrap();
+        assert_eq!(panel_console_in(&home, Some(&data), false), Some(bin));
+        assert!(panel_console_in(&home, None, false).is_none());
+        let marker = home.join(".local/lib/open-apollo/console/.installed-by-uaconsole");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(marker, "").unwrap();
+        assert!(panel_console_in(&home, Some(&data), false).is_none());
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

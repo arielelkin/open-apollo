@@ -20,7 +20,7 @@ These commands show where things stand. None of them changes anything:
 console-rs/target/release/oa-assets scan       # the UAD installs setup can see
 console-rs/target/release/oa-assets status     # what has been imported and built
 bash scripts/uninstall.sh --list               # what open-apollo has installed
-bash scripts/install-uaconsole.sh --check      # the Console's art, fonts and GPU driver
+bash scripts/install-uaconsole.sh --check --layout auto      # the Console's art, fonts and GPU driver
 systemctl --user status ua-mixer-daemon        # the mixer daemon
 ```
 

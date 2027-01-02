@@ -112,8 +112,10 @@ its run and says where at the end (see below).
 
 Run `bash scripts/install-uaconsole.sh --layout panel` in place of the
 ordinary Console installation command to use the self-contained panel
-from the desktop menu. It needs no UA artwork. Either view connects to
-the existing mixer. See [Choose the mixer layout](../console-rs/README.md#choose-the-mixer-layout)
+from the desktop menu. It needs no UA artwork. An ordinary update keeps
+this selection. Use `bash scripts/install-uaconsole.sh --layout auto` to
+restore automatic selection. Both views can connect to the same mixer.
+See [Choose the mixer layout](../console-rs/README.md#choose-the-mixer-layout)
 for the controls available in each view. A separately managed desktop
 installation keeps its existing launcher and update path.
 
@@ -305,7 +307,7 @@ account, plug-in names or files. Leave it out with the wizard's second box or
 | "A DSP program in your install is a version open-apollo doesn't know yet" | Your UAD is newer than the versions open-apollo has checked. Please [open an issue](https://github.com/rolotrealanis98/open-apollo/issues) with your UAD version. |
 | The Apollo isn't detected (`lspci -d 1a00:` is empty) | Power-cycle the Apollo, check the Thunderbolt cable and port, and authorize the device (`boltctl list`). |
 | No sound after using a JACK app (Ardour) | `systemctl --user restart pipewire wireplumber pipewire-pulse`, then `apollo-setup-io`. |
-| The Console shows no art | `bash scripts/install-uaconsole.sh --check`; see [console-rs/README.md](../console-rs/README.md#troubleshooting). |
+| The Console shows no art | `bash scripts/install-uaconsole.sh --check --layout auto`; see [console-rs/README.md](../console-rs/README.md#troubleshooting). |
 | A re-opened plug-in window stays behind the mixer (Wayland) | The compositor places windows. On Hyprland enable `focus_on_activate`. |
 | Plug-in windows show a plain parameter list | Run `oa-assets status`. The panel specs or their art are missing, or that panel isn't drawn yet. |
 | The plug-in browser is empty | `oa-assets catalogue --from /path/to/windows`, then Settings › Plug-Ins › RESCAN in the Console. |
