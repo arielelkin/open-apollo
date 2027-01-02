@@ -274,6 +274,10 @@ def native_refuses_set(canonical: str) -> bool:
             or canonical.rsplit('/', 1)[-1] in _NATIVE_REFUSED_PROPS)
 
 
+def _valid_native_id(value) -> bool:
+    return isinstance(value, str) and re_mod.fullmatch(r'[a-f0-9]{32}', value) is not None
+
+
 def _native_property(path: str) -> str:
     """Resolve the same property aliases as StateTree, including enum lists."""
     flat = '/' + '/'.join(filter(None, path.split('/')))
@@ -1007,13 +1011,14 @@ class MixerDaemon:
                 self.state.add_runtime_property(path, {'type': 'string', 'readonly': True})
             self._publish_license(path, token, 'string')
 
-    def _chain_admits(self, path, name, token, status=''):
+    def _chain_admits(self, path, name, token, status='', *, if_plugin=None):
         first = int(_NATIVE_CHAIN_SET.fullmatch(path)[1])
         snapshot, current = self._native_chain_ids.get(first, (None, ''))
         return (snapshot is not None and current == token
                 and self.state.get_value(f'/devices/0/inputs/{first}/NativeChainId') == token
                 and self._chain_snapshot(first) == snapshot
-                and self._native_plugin_backend.accepts_chain_edit(plugin_slot_from_path(path), name, status))
+                and self._native_plugin_backend.accepts_chain_edit(
+                    plugin_slot_from_path(path), name, status, if_plugin=if_plugin))
 
     def _publish_native_capabilities(self):
         """Advertise executable providers separately from catalogue and licence status.
@@ -3915,10 +3920,12 @@ class MixerDaemon:
             client.send(encode_error_bytes(path, "get"))
 
     def _plugin_set(self, path, value, params, status=''):
-        guard = None
         if 'if_chain' in params:
-            guard = functools.partial(self._chain_admits, path, value, params['if_chain'], status)
-        return self.plugin_lifecycle.handle(path, value, if_plugin=params.get('if_plugin'), chain_guard=guard)
+            # Replacement binds both IDs to the same transaction admission check.
+            guard = functools.partial(self._chain_admits, path, value, params['if_chain'], status,
+                                      if_plugin=params.get('if_plugin'))
+            return self.plugin_lifecycle.handle(path, value, chain_guard=guard)
+        return self.plugin_lifecycle.handle(path, value, if_plugin=params.get('if_plugin'))
 
     def _native_run(self, client, path, cmd, resp_params) -> bool:
         """Run a native plug-in transaction on the worker thread; True when it finishes later.
@@ -4029,14 +4036,14 @@ class MixerDaemon:
         guarded = "if_plugin" in resp_params
         chain = "if_chain" in resp_params
         if (any(str(k).lower().startswith('if_') and k not in ('if_chain', 'if_plugin') for k in resp_params)
-                or chain and (guarded or not isinstance(resp_params['if_chain'], str)
-                              or not re_mod.fullmatch(r'[a-f0-9]{32}', resp_params['if_chain'])
-                              or not _NATIVE_CHAIN_SET.fullmatch(path) or not isinstance(cmd.value, str))):
+                or chain and (not _valid_native_id(resp_params['if_chain'])
+                              or not _NATIVE_CHAIN_SET.fullmatch(path) or not isinstance(cmd.value, str))
+                or chain and guarded and (not _valid_native_id(resp_params['if_plugin'])
+                                          or not cmd.value or not path.endswith('/value'))):
             self._send_local_plugin_error(client, path, "openapollo.stale_chain", resp_params)
             return
-        if guarded and (
-                not isinstance(resp_params["if_plugin"], str)
-                or not re_mod.fullmatch(r"[a-f0-9]{32}", resp_params["if_plugin"])
+        if guarded and not chain and (
+                not _valid_native_id(resp_params["if_plugin"])
                 or not _NATIVE_PARAMETER_SET.fullmatch(path.removesuffix("/value"))
                 or not self.plugins_enabled or self._native_plugin_backend is None
                 or self.state.get_value("/NativePluginHosting") is not True):
@@ -4088,7 +4095,8 @@ class MixerDaemon:
             self._native_waiting.append((client, cmd))
             return
 
-        if chain and not self._chain_admits(path, cmd.value, resp_params['if_chain']):
+        if chain and not self._chain_admits(path, cmd.value, resp_params['if_chain'],
+                                            if_plugin=resp_params.get('if_plugin')):
             self._send_local_plugin_error(client, path, "openapollo.stale_chain", resp_params)
             return
         native = self._native_plugin_backend

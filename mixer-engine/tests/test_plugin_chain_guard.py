@@ -16,6 +16,7 @@ from ws_server import WsServer
 INPUT = '/devices/0/inputs/2'
 ID = INPUT + '/NativeChainId'
 PATH = slot(0) + '/EffectName/value'
+LOAD = slot(0) + '/PluginLoadId'
 STALE = 'openapollo.stale_chain'
 
 
@@ -50,6 +51,116 @@ def edit(daemon, client, token, name='first', path=PATH):
     msg = answer(client)
     assert msg['parameters']['func_id'] == 17
     return msg.get('error')
+
+
+def replace(token, load, name='second', path=PATH):
+    return f'set {path}?if_chain={token}&if_plugin={load}&func_id=18 "{name}"'
+
+
+def test_replace_requires_exact_slot_load_and_both_capabilities_before_prepare():
+    s, h, driver, backend, tx, d, client = fixture()
+    assert edit(d, client, s.get_value(ID)) is None
+    old, load = s.get_value(ID), s.get_value(LOAD)
+    assert edit(d, client, old, path=slot(1) + '/EffectName') is None
+    current, other = s.get_value(ID), s.get_value(slot(1) + '/PluginLoadId')
+    backend.prepare = Mock()
+    before = list(driver.calls)
+    d._dispatch(client, f'set {PATH}?if_plugin={load}&func_id=17 "second"')
+    assert answer(client)['error'] == 'openapollo.stale_plugin'
+    assert edit(d, client, current, 'second') == STALE
+    d._dispatch_cmd(client, d._parse_ubjson_command(dict(
+        cmd='set', url=f'{PATH}?if_chain={current}&if_plugin={load}',
+        parameters=dict(if_plugin=load), data='second')))
+    assert answer(client)['error'] == STALE
+    for request in (
+        replace(old, load), replace(current, other), replace(current, load, 'first'),
+        replace(current, load, ''), replace(current, load, 'unknown'),
+        replace(current, load, path=slot(2) + '/EffectName/value'),
+        replace(current, load, path=PATH.removesuffix('/value')),
+        replace(current, load, path=PATH.replace('/effects/', '//effects/')),
+        replace(current, load, path=slot(0) + '/' + FIELD + '/value'),
+        replace(current, load + '&if_plugin=' + load),
+    ):
+        d._dispatch(client, request)
+        assert answer(client)['error'] == STALE
+    for prop in ('/NativeReplacementSupported', '/plugins/1/Authorized', '/plugins/1/NativeLoadSupported'):
+        s.get_prop_dict(prop)['value'] = False
+        d._dispatch(client, replace(current, load))
+        assert answer(client)['error'] == STALE
+        s.get_prop_dict(prop)['value'] = True
+    backend.replacement = False
+    d._dispatch(client, replace(current, load))
+    assert answer(client)['error'] == STALE
+    backend.replacement = True
+    h._resolve(slot(0))['properties']['PluginLoadId']['value'] = other
+    d._dispatch(client, replace(current, load))
+    assert answer(client)['error'] == STALE
+    backend.prepare.assert_not_called()
+    assert driver.calls == before and s.get_value(ID) == current
+
+
+def test_replace_refusal_preserves_ids_and_original_load_then_rotates_both_on_commit():
+    s, h, driver, backend, tx, d, client = fixture(maximum=1)
+    assert edit(d, client, s.get_value(ID)) is None
+    before, load = s.get_value(ID), s.get_value(LOAD)
+    prior = backend._leases[slot(0)]
+    driver.mismatch = True
+    d._dispatch(client, replace(before, load))
+    assert answer(client)['error'] == 'openapollo.plugin_transaction_failed'
+    assert not tx.quarantined and backend._leases[slot(0)] is prior
+    assert set(driver.memory) == driver.active == {prior.native.handle}
+    assert s.get_value(ID) == before and s.get_value(LOAD) == h.get_value(LOAD) == load
+    assert s.get_value(PATH) == h.get_value(PATH) == 'first'
+    driver.mismatch = False
+    d._dispatch(client, replace(before, load))
+    assert answer(client) == dict(path=PATH, data='second',
+                                  parameters=dict(if_chain=before, if_plugin=load, func_id=18))
+    assert s.get_value(PATH) == h.get_value(PATH) == 'second'
+    assert s.get_value(ID) and s.get_value(ID) != before
+    assert s.get_value(LOAD) and s.get_value(LOAD) == h.get_value(LOAD) != load
+    assert set(driver.memory) == driver.active and len(driver.active) == 1
+    d._dispatch(client, replace(s.get_value(ID), load, 'first'))
+    assert answer(client)['error'] == STALE
+
+
+def test_worker_rechecks_replace_and_fences_other_clients_queued_edits():
+    s, h, driver, backend, tx, d, a = fixture()
+    b = MixerClient(None, MemoryWriter())
+    assert edit(d, a, s.get_value(ID)) is None
+    assert edit(d, a, s.get_value(ID), path=slot(1) + '/EffectName') is None
+    request = replace(s.get_value(ID), s.get_value(LOAD))
+    neighbor = s.get_value(slot(1) + '/PluginLoadId')
+    before = list(driver.calls)
+
+    async def drain():
+        while d._native_busy:
+            await asyncio.sleep(.001)
+
+    async def race():
+        d._dispatch(a, request)
+        assert d._native_busy
+        s.get_prop_dict('/NativeReplacementSupported')['value'] = False
+        await drain()
+        assert answer(a)['error'] == STALE and driver.calls == before
+        s.get_prop_dict('/NativeReplacementSupported')['value'] = True
+        d._dispatch(a, request)
+        assert d._native_busy
+        d._dispatch(b, request)
+        d._dispatch(b, f'set {slot(0)}/{FIELD}?if_plugin={s.get_value(LOAD)}&func_id=19 0.6')
+        d._dispatch(b, f'set {slot(1)}/{FIELD}?if_plugin={neighbor}&func_id=20 0.7')
+        await drain()
+        assert answer(a)['data'] == 'second'
+        replies = [json.loads(frame.rstrip(b'\0')) for frame in b.writer.frames]
+        assert [r.get('error') for r in replies] == [STALE, 'openapollo.stale_plugin', None]
+        assert s.get_value(slot(0) + '/' + FIELD) == .5
+        assert s.get_value(slot(1) + '/' + FIELD) == .7
+        assert s.get_value(slot(1) + '/PluginLoadId') == neighbor
+
+    try:
+        asyncio.run(asyncio.wait_for(race(), 5))
+    finally:
+        if d._native_executor:
+            d._native_executor.shutdown()
 
 
 @pytest.mark.parametrize('path', [

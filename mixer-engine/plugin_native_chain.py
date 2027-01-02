@@ -567,8 +567,8 @@ class NativeChainBackend(NativePluginBackend):
             identities.append((slot, None, None))
         return self, p.generation, channels, rate, pre, tuple(sorted(identities))
 
-    def accepts_chain_edit(self, slot, name, status):
-        """A guarded EffectName can only add to a vacancy or remove an owned load."""
+    def accepts_chain_edit(self, slot, name, status, *, if_plugin=None):
+        """Only an explicit prior load ID can authorize replacement."""
         state, helper = self.publisher.state, self.publisher.helper
         get = state.get_value
         mirror = (helper._resolve(slot) or {}).get('properties', {}).get('EffectName', {})
@@ -580,9 +580,16 @@ class NativeChainBackend(NativePluginBackend):
                 or get('/NativeMaxInstances') != self.max_instances):
             return False
         channels = self._channels(slot)
-        if not name:
-            return channels in self._chains and slot in self._chains[channels].leases
-        if slot in self._leases or channels not in self._chains and len(self._chains) >= self.max_instances:
+        occupied = channels in self._chains and slot in self._chains[channels].leases
+        if if_plugin is not None:
+            # chain_snapshot already bound both mirrors to the coordinator's lease.
+            if (not occupied or not name or name == get(slot + '/EffectName')
+                    or self.replacement is not True or get('/NativeReplacementSupported') is not True
+                    or if_plugin != get(slot + '/PluginLoadId')):
+                return False
+        elif not name:
+            return occupied
+        elif slot in self._leases or channels not in self._chains and len(self._chains) >= self.max_instances:
             return False
         provider = self.providers.get((slot.rsplit('/', 1)[0] + '/0', name, channels))
         if provider is None or provider.sample_rate != get('/SampleRate'):
