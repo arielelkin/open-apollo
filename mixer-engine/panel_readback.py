@@ -49,6 +49,11 @@ def _snapshot(text):
         sample_ns, = fields("panel", r"sample_ns (0|[1-9][0-9]{0,19})")
         if sample_ns >= 1 << 64:
             raise ValueError("invalid panel sample_ns")
+    mute_since = 0
+    if "mute" in rows:
+        mute_since, = fields("mute", r"since (0|[1-9][0-9]{0,19})")
+        if mute_since > generation:
+            raise ValueError("invalid mute baseline generation")
     mon, mute, dim, mono = fields("monitor", r"raw (\d{1,3}) mute ([01]) dim ([01]) mono ([01])")
     hp, talk = fields("headphone", r"raw (\d{1,3}) talk ([01])")
     if max(mon, hp) > 192:
@@ -82,7 +87,7 @@ def _snapshot(text):
     lanes = fields("meter", r"words ([0-9a-f]{8}) ([0-9a-f]{8})", lambda word: int(word, 16))
     if rows.keys() - {"low_noise", "temperature_raw", "analog_board_id"}:
         raise ValueError("unexpected mixer readback format")
-    return generation, values, lanes, sample_ns
+    return generation, values, lanes, sample_ns, mute_since
 
 
 class Panel:
@@ -100,6 +105,7 @@ class Panel:
         self.identity = self.binding()
         self.generation = 0
         self.sample_ns = 0
+        self.mute_since = 0
         self.started_ns = None
 
     def binding(self):
@@ -128,7 +134,7 @@ class Panel:
             if now - self.started_ns >= PANEL_TIMEOUT_NS:
                 raise ValueError("panel readback stalled")
             return None
-        generation, values, lanes, sample_ns = _snapshot(text)
+        generation, values, lanes, sample_ns, mute_since = _snapshot(text)
         if sample_ns is None:
             raise ValueError("panel sample_ns missing from driver, need a timed Twin MkII readback")
         if generation < self.generation:
@@ -145,9 +151,13 @@ class Panel:
         if generation == self.generation:
             if sample_ns != self.sample_ns:
                 raise ValueError("panel timestamp changed without a new generation")
+            # STOP can withdraw eligibility even before a new page arrives.
+            if not mute_since:
+                self.mute_since = 0
             return None
         if sample_ns <= self.sample_ns:
             raise ValueError("panel timestamp did not advance")
         first = not self.generation
         self.generation, self.sample_ns = generation, sample_ns
+        self.mute_since = mute_since
         return None if first else (values, lanes)

@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Exercise the Twin control lease using only synthetic ALSA endpoints."""
+import ctypes
+import errno
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import pytest
+
+import panel_alsa
+
+
+SYNTHETIC_CARD = 9999
+GENERATION = (1 << 40) + 17
+DEADLINE = (1 << 48) + 31
+
+
+@pytest.fixture
+def synthetic_alsa(monkeypatch):
+    results = {
+        "snd_ctl_elem_id_sizeof": 80,
+        "snd_ctl_elem_info_sizeof": 320,
+        "snd_ctl_elem_value_sizeof": 1024,
+        "snd_ctl_elem_id_set_interface": None,
+        "snd_ctl_elem_id_set_name": None,
+        "snd_ctl_elem_info_set_id": None,
+        "snd_ctl_elem_value_set_id": None,
+        "snd_ctl_hw_open": 0,
+        "snd_ctl_elem_info": 0,
+        "snd_ctl_elem_info_get_type": 6,
+        "snd_ctl_elem_info_get_count": 4,
+        "snd_ctl_elem_info_is_writable": 1,
+        "snd_ctl_elem_info_is_volatile": 1,
+        "snd_ctl_elem_info_is_readable": 0,
+        "snd_ctl_elem_info_is_user": 0,
+        "snd_ctl_elem_lock": 0,
+        "snd_ctl_elem_value_set_integer64": None,
+        "snd_ctl_elem_write": 1,
+        "snd_ctl_close": 0,
+    }
+    lib = Mock(spec_set=list(results))
+    for symbol, result in results.items():
+        getattr(lib, symbol).return_value = result
+
+    def open_control(handle_ptr, name, card, flags):
+        assert (name, card, flags) == (b"hw:9999", SYNTHETIC_CARD, 0)
+        ctypes.cast(handle_ptr, ctypes.POINTER(ctypes.c_void_p))[0] = 123
+        return 0
+
+    lib.snd_ctl_hw_open.side_effect = open_control
+    loader = Mock(return_value=lib)
+    monkeypatch.setattr(panel_alsa.c, "CDLL", loader)
+    clock = Mock(return_value=DEADLINE - 1)
+    monkeypatch.setattr(panel_alsa, "time", SimpleNamespace(
+        CLOCK_BOOTTIME=7, clock_gettime_ns=clock))
+    identity = object()
+    source = SimpleNamespace(identity=identity, binding=Mock(return_value=identity))
+    yield lib, source, clock
+    loader.assert_called_once_with("libasound.so.2")
+
+
+def test_lease_locks_and_writes_four_integer64_fields(synthetic_alsa):
+    lib, source, clock = synthetic_alsa
+    with panel_alsa.control(SYNTHETIC_CARD, source) as mute:
+        lib.snd_ctl_elem_lock.assert_called_once()
+        lib.snd_ctl_close.assert_not_called()
+        assert mute(GENERATION, DEADLINE) is True
+        lib.snd_ctl_close.assert_not_called()
+    clock.assert_called_once_with(panel_alsa.time.CLOCK_BOOTTIME)
+
+    handle, ident = lib.snd_ctl_elem_lock.call_args.args
+    info, info_id = lib.snd_ctl_elem_info_set_id.call_args.args
+    value, value_id = lib.snd_ctl_elem_value_set_id.call_args.args
+    assert handle.value == 123
+    assert info_id is value_id is ident
+    assert tuple(map(ctypes.sizeof, (ident, info, value))) == (80, 320, 1024)
+    lib.snd_ctl_elem_id_set_interface.assert_called_once_with(ident, 0)
+    lib.snd_ctl_elem_id_set_name.assert_called_once_with(ident, b"Twin MkII MON Mute ON")
+    lib.snd_ctl_elem_info.assert_called_once_with(handle, info)
+
+    field_calls = lib.snd_ctl_elem_value_set_integer64.call_args_list
+    fields = []
+    for entry in field_calls:
+        buffer, index, field = entry.args
+        assert buffer is value
+        assert type(field) is ctypes.c_longlong
+        fields.append((index, field.value))
+    assert fields == list(enumerate((2, 1, GENERATION, DEADLINE)))
+    lib.snd_ctl_elem_write.assert_called_once_with(handle, value)
+    lib.snd_ctl_close.assert_called_once_with(handle)
+    lib.assert_has_calls([
+        call.snd_ctl_elem_lock(handle, ident),
+        *[call.snd_ctl_elem_value_set_integer64(*entry.args) for entry in field_calls],
+        call.snd_ctl_elem_write(handle, value),
+        call.snd_ctl_close(handle),
+    ])
+
+
+@pytest.mark.parametrize(("symbol", "unexpected"), [
+    ("snd_ctl_elem_info_get_type", 2),
+    ("snd_ctl_elem_info_get_count", 3),
+    ("snd_ctl_elem_info_is_writable", 0),
+    ("snd_ctl_elem_info_is_volatile", 0),
+    ("snd_ctl_elem_info_is_readable", 1),
+    ("snd_ctl_elem_info_is_user", 1),
+])
+def test_rejects_incompatible_control_before_locking(synthetic_alsa, symbol, unexpected):
+    lib, source, _ = synthetic_alsa
+    getattr(lib, symbol).return_value = unexpected
+    with pytest.raises(ValueError, match="unexpected Twin control"):
+        with panel_alsa.control(SYNTHETIC_CARD, source):
+            pytest.fail("incompatible control was leased")
+    lib.snd_ctl_elem_lock.assert_not_called()
+    lib.snd_ctl_elem_write.assert_not_called()
+    lib.snd_ctl_close.assert_called_once()
+
+
+def test_lock_failure_closes_control(synthetic_alsa):
+    lib, source, _ = synthetic_alsa
+    lib.snd_ctl_elem_lock.return_value = -errno.EBUSY
+    with pytest.raises(OSError) as exc:
+        with panel_alsa.control(SYNTHETIC_CARD, source):
+            pytest.fail("busy control was leased")
+    assert exc.value.errno == errno.EBUSY
+    lib.snd_ctl_elem_write.assert_not_called()
+    lib.snd_ctl_close.assert_called_once()
+
+
+def test_expired_deadline_refuses_before_writing(synthetic_alsa):
+    lib, source, clock = synthetic_alsa
+    clock.return_value = DEADLINE
+    with panel_alsa.control(SYNTHETIC_CARD, source) as mute:
+        assert mute(GENERATION, DEADLINE) is False
+    lib.snd_ctl_elem_value_set_integer64.assert_not_called()
+    lib.snd_ctl_elem_write.assert_not_called()
+    lib.snd_ctl_close.assert_called_once()
+
+
+@pytest.mark.parametrize("binding_error", [False, True])
+def test_changed_binding_prevents_write(synthetic_alsa, binding_error):
+    lib, source, _ = synthetic_alsa
+    with pytest.raises(OSError, match="panel device changed"):
+        with panel_alsa.control(SYNTHETIC_CARD, source) as mute:
+            if binding_error:
+                source.binding.side_effect = OSError(errno.ESTALE, "synthetic binding expired")
+            else:
+                source.binding.return_value = object()
+            mute(GENERATION, DEADLINE)
+    lib.snd_ctl_elem_write.assert_not_called()
+    lib.snd_ctl_close.assert_called_once()
+
+
+@pytest.mark.parametrize("receipt", [0, -errno.ESTALE])
+def test_replacement_during_write_makes_receipt_ambiguous(synthetic_alsa, receipt):
+    lib, source, _ = synthetic_alsa
+
+    def replace_device(handle, value):
+        source.binding.return_value = object()
+        return receipt
+
+    lib.snd_ctl_elem_write.side_effect = replace_device
+    with pytest.raises(OSError, match="panel device changed"):
+        with panel_alsa.control(SYNTHETIC_CARD, source) as mute:
+            mute(GENERATION, DEADLINE)
+    lib.snd_ctl_elem_write.assert_called_once()
+    lib.snd_ctl_close.assert_called_once()
+
+
+@pytest.mark.parametrize("receipt", [-errno.ESTALE, -errno.EALREADY, -errno.EBUSY])
+def test_kernel_refusal_with_stable_binding_is_definitive(synthetic_alsa, receipt):
+    lib, source, _ = synthetic_alsa
+    lib.snd_ctl_elem_write.return_value = receipt
+    with panel_alsa.control(SYNTHETIC_CARD, source) as mute:
+        assert mute(GENERATION, DEADLINE) is False
+    lib.snd_ctl_elem_write.assert_called_once()
+    lib.snd_ctl_close.assert_called_once()
+
+
+def test_other_write_errors_raise_and_close_control(synthetic_alsa):
+    lib, source, _ = synthetic_alsa
+    lib.snd_ctl_elem_write.return_value = -errno.EIO
+    with pytest.raises(OSError) as exc:
+        with panel_alsa.control(SYNTHETIC_CARD, source) as mute:
+            mute(GENERATION, DEADLINE)
+    assert exc.value.errno == errno.EIO
+    lib.snd_ctl_elem_write.assert_called_once()
+    lib.snd_ctl_close.assert_called_once()

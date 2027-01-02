@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import socket
 import threading
 from types import SimpleNamespace
@@ -491,3 +492,115 @@ def test_observer_panel_edit_is_refused(client, monkeypatch, capsys, observer):
     assert dispatch(client, monkeypatch, observer, "set", path, "-4") == 1
     assert "read-only" in capsys.readouterr().out
     assert observer.state.get_value(path) == -74.0
+
+
+@pytest.mark.parametrize("extra", [
+    ["--watch", "--mute-on", "/x"], ["--device", "1", "--mute-on", "/x"],
+    ["--mute-on", "relative"], ["--mute", "/x"], ["--mute-off", "/x"],
+])
+def test_mute_on_explicit_only(client, monkeypatch, extra):
+    monkeypatch.setattr(client, "Conn", lambda *args: pytest.fail("unexpected connection"))
+    with pytest.raises(SystemExit):
+        client.main(["panel", *extra])
+    with pytest.raises(SystemExit):
+        client.main(["--host", "localhost", "panel", "--mute-on", "/x"])
+
+
+@pytest.fixture
+def mute_offer(observer, tmp_path):
+    if not os.getuid():
+        pytest.skip("local mute requires an unprivileged user")
+    grant = dict(type="string", value="a" * 32 + " mute", panel_control=True,
+                 panel_mute_only=True, panel_backend="twin-mkii-v1", readonly=True)
+    observer.state.add_runtime_property("/devices/0/PanelControls", grant)
+    observer.state.get_prop_dict("/devices/0/PanelControls").update(grant)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(tmp_path / "owner.sock"))
+        listener.listen()
+        yield listener, observer.state.get_prop_dict("/devices/0/PanelControls")
+
+
+@pytest.mark.parametrize("reply,actual,outcome", [
+    (b"applied ", True, "confirmed"), (b"applied ", False, "unknown"),
+    (b"applied ", 1, "unknown"), (b"declined ", False, "declined"),
+    (b"", True, "unknown"), (b"wrong token", True, "unknown"),
+    (b"extra bytes", True, "unknown"), (b"applied ", None, "unknown"),
+])
+def test_mute_on_requires_exact_receipt_and_fresh_readback(
+        client, monkeypatch, capsys, observer, mute_offer, reply, actual, outcome):
+    listener, grant = mute_offer
+    lines = []
+    commands = []
+
+    def owner():
+        with listener.accept()[0] as peer:
+            with peer.makefile("rb") as stream:
+                lines.append(stream.read())
+            grant["value"] = ""
+            if actual is not None:
+                observer.source.sample[0]["monitor_mute"] = actual
+                observer.refresh_panel()
+            if reply == b"wrong token":
+                peer.sendall(b"applied " + lines[0].replace(b"a", b"b"))
+            elif reply == b"extra bytes":
+                peer.sendall(b"applied " + lines[0] + b"\n")
+            elif reply:
+                peer.sendall(reply + lines[0])
+
+    def progress(command):
+        commands.append(command)
+        if command == "subscribe /MeterPulse/value":
+            observer.refresh_panel()
+
+    worker = threading.Thread(target=owner, daemon=True)
+    worker.start()
+    code = dispatch(client, monkeypatch, observer, "--host", "127.0.0.1", "panel",
+                    "--mute-on", listener.getsockname(), "--json", after_send=progress)
+    worker.join(1)
+    assert lines == [b"a" * 32 + b" mute 1\n"]
+    assert all(c.startswith(("get /?", "subscribe ")) for c in commands)
+    record = json.loads(capsys.readouterr().out)
+    assert record["result"] == outcome and code == int(outcome != "confirmed")
+    if reply == b"applied " and type(actual) is bool:
+        assert record["snapshot"] == {"/devices/0/outputs/4/Mute/value": actual}
+        assert commands[-1].endswith("&func_id=2")
+    else:
+        assert record["snapshot"] == {}
+
+
+@pytest.mark.parametrize("override", [
+    "public", "root peer", "other peer", "wrong device", "cached mute", "already muted",
+    {"type": "bool"}, {"panel_control": 1}, {"panel_backend": "other"}, {"panel_mute_only": 1},
+    {"readonly": 1}, {"value": "A" * 32 + " mute"}, {"value": ""},
+    {"value": "a" * 32 + " mute\n"}, {"value": "a" * 32 + " mute level"},
+])
+def test_mute_on_rejects_bad_offer(client, monkeypatch, capsys, observer, mute_offer, override, tmp_path):
+    listener, grant = mute_offer
+    if override == "public":
+        tmp_path.chmod(0o750)
+    elif override in ("root peer", "other peer"):
+        uid = 0 if override == "root peer" else os.getuid() + 1
+        monkeypatch.setattr(client, "struct", SimpleNamespace(unpack=lambda *args: (1, uid, 1)))
+    elif override == "wrong device":
+        observer.state.get_prop_dict("/devices/0/DeviceTypeID")["value"] = "Apollo x4"
+    elif override == "cached mute":
+        observer.state.get_prop_dict("/devices/0/outputs/4/Mute")["panel_readback"] = False
+    elif override == "already muted":
+        observer.source.sample[0]["monitor_mute"] = True
+    else:
+        grant.update(override)
+
+    def progress(command):
+        if command == "subscribe /MeterPulse/value":
+            observer.refresh_panel()
+
+    assert dispatch(client, monkeypatch, observer, "panel", "--mute-on", listener.getsockname(),
+                    "--json", after_send=progress) == 1
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+    listener.setblocking(False)
+    if override in ("root peer", "other peer"):
+        with listener.accept()[0] as peer:
+            assert peer.recv(1) == b""
+    else:
+        with pytest.raises(BlockingIOError):
+            listener.accept()

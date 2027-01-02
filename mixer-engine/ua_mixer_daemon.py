@@ -4862,6 +4862,7 @@ class PanelObserver(MixerDaemon):
         self.source = source
         self._writers = set()
         self._closing = False
+        self.monitor = None
 
         # Resolve roles from the generated map before dropping default values.
         # This disconnected router supplies topology only. Never wire on_set.
@@ -4938,6 +4939,8 @@ class PanelObserver(MixerDaemon):
             self._publish("/devices/0/DeviceOnline", False)
             raise
         if sample is None:
+            if self.monitor is not None and not self.source.mute_since:
+                self.monitor.withdraw()
             return False
         values, packed = sample
         readings = self.profile.readbacks(values)
@@ -4955,6 +4958,8 @@ class PanelObserver(MixerDaemon):
         for path in self._reported:
             self._publish(path, readings.get(path))
         self._publish("/devices/0/DeviceOnline", True)
+        if self.monitor is not None:
+            self.monitor.sample(values)
         self._meter_pulse_counter += 1
         self._publish("/MeterPulse", self._meter_pulse_counter)
         return True
@@ -4997,13 +5002,21 @@ class PanelObserver(MixerDaemon):
                     writer.transport.abort()
 
 
-def observe_panel(card, port, trace=False):
+def observe_panel(card, port, trace=False, *, mute_socket=None):
     import tempfile
     from panel_readback import Panel
 
     with tempfile.TemporaryDirectory(prefix="oa-observer-") as tmp:
         observer = PanelObserver(Panel(card), port, Path(tmp), trace=trace)
-    asyncio.run(observer.start())
+    if mute_socket is None:
+        asyncio.run(observer.start())
+        return
+    # Keep the lease until asyncio.run has joined any outstanding ioctl.
+    # A passive observer never imports libasound or opens the control device.
+    from panel_alsa import control
+    from panel_mute import run_with_mute
+    with control(card, observer.source) as mute:
+        asyncio.run(run_with_mute(observer, mute_socket, mute))
 
 
 def main():
@@ -5050,6 +5063,9 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     hardware_mode.add_argument("--observe-panel", type=int, metavar="CARD",
                                help="Read the cached Twin MkII DUO panel on ALSA card CARD "
                                     "and serve read-only Console clients on loopback")
+    parser.add_argument("--panel-mute-socket", type=Path, metavar="PATH",
+                        help="With --observe-panel, explicitly allow local MON mute-on "
+                             "requests over a same-user socket (requires mkii_mute_on=1)")
     hardware_mode.add_argument("--no-hardware", action="store_true",
                                help="Software-only mode (no hardware writes)")
     hardware_mode.add_argument("--require-hardware", action="store_true",
@@ -5139,8 +5155,13 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     parser.add_argument("--factory-presets-dir", type=Path,
                         help="Read-only factory .fxp/.uadchannel directory")
     args = parser.parse_args()
+    if args.panel_mute_socket is not None:
+        if args.observe_panel is None:
+            parser.error("--panel-mute-socket requires --observe-panel")
+        if not any(arg.partition("=")[0] == "--panel-mute-socket" for arg in sys.argv[1:]):
+            parser.error("spell out --panel-mute-socket to enable a local MON mute control")
     if args.observe_panel is not None:
-        allowed = {"observe_panel", "port", "host", "verbose", "trace",
+        allowed = {"observe_panel", "panel_mute_socket", "port", "host", "verbose", "trace",
                    "no_helper", "no_ws", "no_bonjour", "no_ua_catalogue"}
         for key, value in vars(args).items():
             if key not in allowed and value != parser.get_default(key):
@@ -5150,7 +5171,8 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
             parser.error("--observe-panel requires a nonnegative card number and 127.0.0.1 port 1-65535")
         logging.basicConfig(level=logging.DEBUG if args.verbose or args.trace else logging.INFO)
         try:
-            observe_panel(args.observe_panel, port, args.trace)
+            observe_panel(args.observe_panel, port, args.trace,
+                          mute_socket=args.panel_mute_socket)
         except KeyboardInterrupt:
             pass
         except (OSError, ValueError) as exc:

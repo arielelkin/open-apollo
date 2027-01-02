@@ -7,6 +7,16 @@ from metering import readback_meter_table
 
 class TwinMkII:
     model = "apollo-twin-mkii"
+    control_backend = "twin-mkii-v1"
+
+    @staticmethod
+    def can_mute(state):
+        """Only offer the operation admitted by the native duplex profile."""
+        return (not state["monitor_mute"] and state["direct_monitor"] == "off"
+                and not state["altmon_selection"] and not state["talkback_active"]
+                and not state["preamp_0_hiz"]
+                and not any(state[f"preamp_{i}_{key}"]
+                            for i in (0, 1) for key in ("link", "48v")))
 
     def __init__(self, topology, state, descriptor):
         # Resolve roles while the map still contains its topology hints.

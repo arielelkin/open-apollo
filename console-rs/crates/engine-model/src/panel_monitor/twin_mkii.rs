@@ -548,6 +548,11 @@ impl EngineMixer {
         self.twin_grant(CONTROLS)
     }
 
+    pub fn panel_mute_only(&self) -> bool {
+        self.tagged_runtime().is_some() && self.store.property(CONTROLS)
+            .and_then(|p| p.extra.get("panel_mute_only")?.as_bool()) == Some(true)
+    }
+
     fn tagged_runtime(&self) -> Option<&str> {
         if self.store.property(CONTROLS)?.extra.get("panel_backend")? != "twin-mkii-v1" { return None; }
         self.runtime_property()
@@ -581,6 +586,23 @@ impl EngineMixer {
         let relay = matches!(kind, MicLine(_) | Phantom(_)) || grant.parked_pad;
         if !valid_focus(focus, grant.policy, relay && !grant.parked_pair) { return None; }
         let current = kind.value(self)?;
+        let prop = self.store.property(CONTROLS)?;
+        if let Some(marker) = prop.extra.get("panel_mute_only") {
+            // The native duplex observer only offers a rising MON mute edge.
+            // Never interpret that grant as a toggle or an older bench grant.
+            if marker.as_bool() != Some(true) || !prop.meta.readonly
+                || prop.meta.ty.as_deref() != Some("string") || self.desktop.is_some()
+                || kind != Mute || current != 0 || self.tagged_runtime()?.split_once(' ')?.1 != "mute"
+                || self.panel_flag("/TalkbackOn")? || self.panel_number("/devices/0/AltMonSelection")? != 0.0
+            {
+                return None;
+            }
+            for i in 0..2 {
+                if Input::read(self, i, 65)?.linked || self.panel_input_monitor(i)? { return None; }
+            }
+            return Some(RuntimeControl { id: kind.id(&grant, focus, current), current,
+                attenuate_only: false, grant });
+        }
         if (grant.policy == Policy::Desktop && !relay) || matches!(kind, InputMonitoring(_) | InputMute(_)) {
             if let Gain(i) | LowCut(i) | Phase(i) | MicPad(i) = kind {
                 // Source and grants arrive on different subscriptions. Never

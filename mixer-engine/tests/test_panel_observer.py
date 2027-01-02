@@ -171,8 +171,9 @@ def test_explicit_option_precedes_backend_and_state(monkeypatch):
     argv = ["daemon", "--observe-panel", "0"]
     monkeypatch.setattr(sys, "argv", argv)
     daemon.main()
-    observe.assert_called_once_with(0, 4710, False)
+    observe.assert_called_once_with(0, 4710, False, mute_socket=None)
     for conflict in (["--usb"], ["--preserve-hardware"], ["--no-hardware"],
+                     ["--panel", "/nonexistent"], ["--panel-mute=/nonexistent"],
                      ["--host", "0.0.0.0"], ["--ws"], ["--port", "0"],
                      ["--native-plugin-bundles"], ["--device-map", "x.json"]):
         monkeypatch.setattr(sys, "argv", argv + conflict)

@@ -4,6 +4,7 @@
     oa-daemon-client.py set PATH VALUE     set a control, print the echo
     oa-daemon-client.py get PATH           print the value at PATH
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
+    oa-daemon-client.py panel --mute-on /absolute/owner.sock [--json]
     oa-daemon-client.py panel [--device INDEX] [--meters] [--watch] [--json]
 
 Examples:
@@ -20,6 +21,7 @@ placeholder levels) cannot confirm hardware state or signal.
 --port. JSON prints a snapshot followed by changed paths only with --watch.
 A null value means unavailable. The Twin MkII observer reports the stored
 MIC/LINE choice and MIC flags separately from its Hi-Z jack sensor.
+Only --mute-on requests a local Twin MkII MON mute. HP remains live.
 
 The daemon speaks NUL-terminated messages: commands are text
 ("set <path> <value>"), replies and pushes are JSON {"path":..., "data":...}.
@@ -37,7 +39,10 @@ import argparse
 import json
 import math
 import os
+import re
 import socket
+import stat
+import struct
 import sys
 import time
 from urllib.parse import parse_qs
@@ -237,7 +242,7 @@ def panel_values(tree, base, meters, *, root=None):
     return values
 
 
-def watch_panel_readback(conn, args, index, keys, display):
+def panel_snapshots(conn, args, index, keys):
     """Prove pulse progress, then re-read values and their current metadata together."""
     base = f"/devices/{index}"
     online = f"{base}/DeviceOnline/value"
@@ -247,7 +252,7 @@ def watch_panel_readback(conn, args, index, keys, display):
     timeout = min(args.timeout, PANEL_TIMEOUT)
     target = "/?recursive=1&propfilter=" + ",".join((*keys, "MeterPulse", "TalkbackOn"))
     pulse = None
-    before = None
+    tag = 1
     while True:
         for msg in conn.messages(None, timeout):
             if not isinstance(msg, dict):
@@ -269,20 +274,28 @@ def watch_panel_readback(conn, args, index, keys, display):
         else:
             raise ValueError("panel heartbeat stopped or daemon disconnected")
 
-        msg = request(conn, "get", target, timeout)
-        if msg is None:
-            return 1
-        if "error" in msg:
-            print(show(msg), file=sys.stderr)
-            return 1
+        msg = request(conn, "get", f"{target}&func_id={tag}", timeout)
+        if msg is None or "error" in msg:
+            raise ValueError("panel snapshot unavailable")
         root = msg["data"]
-        tree = root["children"]["devices"]["children"][index]
+        devices = root["children"]["devices"]["children"]
+        if args.mute_on is not None:
+            if set(devices) != {"0"}:
+                raise ValueError("expected only device 0")
+            tag += 1
+        tree = devices[index]
         if not panel_read_only(tree):
             raise ValueError("read-only panel marker disappeared")
         pulse = root["properties"]["MeterPulse"]["value"]
         if type(pulse) is not int or pulse < tick:
             raise ValueError("invalid panel snapshot heartbeat")
         values = panel_values(tree, base, args.meters, root=root)
+        yield tree, values
+
+
+def watch_panel_readback(conn, args, index, keys, display):
+    before = None
+    for _, values in panel_snapshots(conn, args, index, keys):
         if before is None:
             display("snapshot", values)
             if not args.watch:
@@ -296,7 +309,83 @@ def watch_panel_readback(conn, args, index, keys, display):
         before = values
 
 
+def mute_snapshot(snapshots):
+    tree, values = next(snapshots)
+    props = tree["properties"]
+    grant = props["PanelControls"]
+    if (props["DeviceTypeID"]["value"] != "Apollo Twin MkII"
+            or grant.get("type") != "string"
+            or grant.get("panel_backend") != "twin-mkii-v1"
+            or any(grant.get(k) is not True for k in ("panel_control", "panel_mute_only", "readonly"))
+            or not re.fullmatch(r"(?:[0-9a-f]{32} mute)?", grant["value"])):
+        raise ValueError("invalid Twin MkII mute offer")
+    # Bind the marked Mute to the unique physical MON, never HP or a cached value.
+    monitor, = (i for i, row in indexed(tree, "outputs")
+                if row["properties"]["IOType"]["value"] == "Monitor")
+    path = f"/devices/0/outputs/{monitor}/Mute/value"
+    mute = tree["children"]["outputs"]["children"][monitor]["properties"]["Mute"]
+    if mute.get("type") != "bool" or type(values.get(path)) is not bool:
+        raise ValueError("missing MON mute readback")
+    return grant["value"], path, values[path]
+
+
+def cmd_mute_on(conn, args):
+    keys = ("DeviceOnline", "PanelReadOnly", "DeviceTypeID", "PanelControls", "IOType", "Mute")
+    snapshots = panel_snapshots(conn, args, "0", keys)
+    result = "unavailable"
+    observed = {}
+    try:
+        offer, path, before = mute_snapshot(snapshots)
+        if not offer or before:
+            raise ValueError("MON mute-on unavailable")
+        line = (offer + " 1\n").encode()
+        uid = os.getuid()
+        folder = os.lstat(os.path.dirname(args.mute_on))
+        endpoint = os.lstat(args.mute_on)
+        if (not uid or folder.st_uid != uid or folder.st_mode != (stat.S_IFDIR | 0o700)
+                or endpoint.st_uid != uid or not stat.S_ISSOCK(endpoint.st_mode)):
+            raise ValueError("expected an owned socket in a private 0700 directory")
+        with socket.socket(socket.AF_UNIX) as channel:
+            channel.settimeout(args.timeout)
+            channel.connect(args.mute_on)
+            creds = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            if struct.unpack("3i", creds)[1] != uid:
+                raise ValueError("wrong socket owner")
+            result = "unknown"
+            deadline = time.monotonic() + args.timeout
+            channel.sendall(line)
+            channel.shutdown(socket.SHUT_WR)
+            reply = b""
+            while len(reply) <= len(b"declined " + line):
+                channel.settimeout(max(0, deadline - time.monotonic()))
+                data = channel.recv(128)
+                if not data:
+                    break
+                reply += data
+        if reply == b"declined " + line:
+            result = "declined"
+        elif reply == b"applied " + line:
+            updated, current, after = mute_snapshot(snapshots)
+            if current == path:
+                observed[path] = after
+                if not updated and after:
+                    result = "confirmed"
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, KeyboardInterrupt) as e:
+        print(f"MON mute request failed ({e})", file=sys.stderr)
+    if args.json:
+        print(json.dumps(dict(device="0", result=result, snapshot=observed)))
+    if result == "unknown":
+        print("MON mute outcome unknown. Check the hardware. Do not retry.", file=sys.stderr)
+    elif result == "declined":
+        print("MON mute declined", file=sys.stderr)
+    elif result == "confirmed" and not args.json:
+        print("MON mute confirmed on. HP remains live.")
+    return int(result != "confirmed")
+
+
 def cmd_panel(conn: Conn, args) -> int:
+    if args.mute_on is not None:
+        return cmd_mute_on(conn, args)
     keys = ("DeviceOnline", "Name", "PanelReadOnly") + INPUT + PREAMP + OUTPUT
     keys += PANEL_DEVICE + PANEL_INPUT + PANEL_PREAMP + PANEL_OUTPUT
     if args.meters:
@@ -385,8 +474,8 @@ def main(argv=None) -> int:
                                                     "127.0.0.1"))
     p.add_argument("--port", type=int, default=os.environ.get("OA_DAEMON_PORT", DEFAULT_PORT),
                    help="daemon port (client default 4711, stock mixer 4710)")
-    p.add_argument("--timeout", type=float, default=1.0,
-                   help="seconds to wait for a reply (default 1.0)")
+    p.add_argument("--timeout", type=float,
+                   help="reply timeout in seconds (default 1, or 4 for --mute-on)")
     sub = p.add_subparsers(dest="verb", required=True)
     s = sub.add_parser("set", help="set PATH VALUE")
     s.add_argument("path")
@@ -397,13 +486,22 @@ def main(argv=None) -> int:
     w.add_argument("paths", nargs="+")
     w.add_argument("--for", dest="duration", type=float, default=None,
                    metavar="SECONDS", help="stop after this long")
-    panel = sub.add_parser("panel", help="show preamp and monitor settings",
+    panel = sub.add_parser("panel", allow_abbrev=False, help="show preamp and monitor settings",
                           description="Show cached mixer values or fresh observer readback.")
     panel.add_argument("--device", help="device index in this daemon's tree")
     panel.add_argument("--json", action="store_true", help="emit one JSON object per line")
     panel.add_argument("--meters", action="store_true", help="include meter readings")
     panel.add_argument("--watch", action="store_true", help="print changes until Ctrl-C")
+    panel.add_argument("--mute-on", metavar="SOCKET",
+                       help="request Twin MkII MON mute via an absolute local socket path (HP stays live)")
     args = p.parse_args(argv)
+    if args.timeout is None:
+        # Two seconds for the native control, then a fresh observer read.
+        args.timeout = 4.0 if args.verb == "panel" and args.mute_on is not None else 1.0
+    if args.verb == "panel" and args.mute_on is not None:
+        if (args.host != "127.0.0.1" or args.device not in (None, "0") or args.watch
+                or args.meters or not os.path.isabs(args.mute_on)):
+            p.error("--mute-on requires an absolute socket path, 127.0.0.1, device 0 and no --watch or --meters")
     if not 1 <= args.port <= 65535:
         p.error("expected a port from 1 to 65535")
     if not math.isfinite(args.timeout) or args.timeout <= 0:

@@ -41,3 +41,30 @@ words. A live panel doesn't establish whether audio is flowing.
 If the card changes, a sample is invalid or its age reaches one second,
 the daemon goes offline and exits. Check the original session and card
 identity before starting another observation.
+
+## Optional local MON mute
+
+The [native one-way control](../driver/TWIN-MKII.md#optional-one-way-mon-mute)
+is off by default. It requires a matching opt-in driver and an already
+running cold duplex session. It has only been exercised in software.
+Keep ordinary observation passive. Do not start a second owner.
+
+For a separately authorized check, the ordinary user who has access to
+that card's ALSA control node starts the observer with both
+`--observe-panel CARD` and `--panel-mute-socket PATH`. Use a new absolute
+socket path inside an owned, private directory of mode 0700. The owner
+locks the one volatile ALSA element. Engine and helper writes stay closed.
+
+The same user can explicitly request mute with
+`python3 tools/oa-daemon-client.py --port 4710 panel --mute-on PATH --json`.
+The Linux Console built with `panel-compat` accepts
+`--panel --engine 127.0.0.1:4710 --monitor-socket PATH` for the same action.
+Neither `--writes` nor connecting to TCP grants access. The two ordinary
+layouts continue to show observed state without this socket.
+
+A successful result means MON mute was read back. Headphones are unaffected.
+A physical unmute can lead to another offer. No client should replay a
+previous action. Treat an unknown outcome as a reason to check the panel
+and end the session. Quit the observer before checking driver ownership and
+removing the module. A previous socket is never removed automatically on
+startup.

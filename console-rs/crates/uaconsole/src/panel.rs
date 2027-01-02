@@ -164,14 +164,15 @@ impl Button {
 
 // Keep the full row as the pointer and keyboard target, including any
 // caption to the left. Only a confirmed state can name the next action.
-fn mute_button(ui: &mut Ui, row: Rect, caption_width: f32, muted: Option<bool>, Button { id, available }: Button) {
+fn mute_button(ui: &mut Ui, row: Rect, caption_width: f32, muted: Option<bool>,
+               Button { id, available }: Button, muted_label: &str) {
     let button = row.inset(caption_width, 0.0, 0.0, 0.0);
     let Some(muted) = muted else {
         label(ui, button, "—", 12.0, DIM, Align::Center);
         return;
     };
     let (title, fill, text) = if muted {
-        ("UNMUTE", MUTE_FILL, Rgba::WHITE)
+        (muted_label, MUTE_FILL, Rgba::WHITE)
     } else {
         ("MUTE", BASE, if available { TEXT } else { DIM })
     };
@@ -312,7 +313,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         inserts::engine_chain(ui, monitor_row, mixer, strip);
         // A stock strip mute is not an independent hardware monitor send.
         if let Some(muted) = mixer.surface_input_mute(index) {
-            mute_button(ui, mute_row, 0.0, Some(muted), Button::new(mixer, PanelControl::InputMute(index)));
+            mute_button(ui, mute_row, 0.0, Some(muted), Button::new(mixer, PanelControl::InputMute(index)), "UNMUTE");
         }
         return;
     }
@@ -321,7 +322,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         switch(ui, monitor_row, if chain { "Monitor" } else { "Input monitoring" }, Some(monitor), GREEN,
                Button::new(mixer, PanelControl::InputMonitoring(index)));
         mute_button(ui, mute_row, 0.0, Some(muted),
-                    Button::new(mixer, PanelControl::InputMute(index)));
+                    Button::new(mixer, PanelControl::InputMute(index)), "UNMUTE");
         return;
     }
     let active = mixer.panel_input_monitor(index);
@@ -673,7 +674,7 @@ mod tests {
         for enabled in [false, true] {
             for (muted, title) in [(None, "—"), (Some(false), "MUTE"), (Some(true), "UNMUTE")] {
                 let mut ui = Ui::new(&assets);
-                mute_button(&mut ui, row, 78.0, muted, Button { id: enabled.then(|| id.clone()), available: enabled });
+                mute_button(&mut ui, row, 78.0, muted, Button { id: enabled.then(|| id.clone()), available: enabled }, "UNMUTE");
                 assert_eq!(ui.list.text_in(row).as_deref(), Some(title));
                 assert_eq!(ui.hit_rect(&id), (enabled && muted.is_some()).then_some(row));
                 let red = ui.list.items.iter().any(|d| matches!(d, Draw::Fill { color, .. }
