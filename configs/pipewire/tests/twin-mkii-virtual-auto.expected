@@ -1,0 +1,7 @@
+[apollo-io] Virtual loopbacks: no Input Strip live on a Virtual input (configs/pipewire/tests/twin-mkii-dsp_state-analog.txt)
+[apollo-io] Channel map: configs/pipewire/tests/twin-mkii-io_map-48k.txt (record 16 ch, playback 10 ch)
+[apollo-io] source apollo_mic_1             "Apollo Mic 1" <- AUX0 [MIC/LINE/HIZ 1]
+[apollo-io] source apollo_mic_2             "Apollo Mic 2" <- AUX1 [MIC/LINE/HIZ 2]
+[apollo-io] source apollo_mic_stereo        "Apollo Mic 1+2" <- AUX0 AUX1 [MIC/LINE/HIZ 1 + MIC/LINE/HIZ 2]
+[apollo-io] source apollo_spdif_in          "Apollo S/PDIF In" <- AUX8 AUX9 [S/PDIF L + S/PDIF R]
+[apollo-io] sink   apollo_monitor           "Apollo Monitor L/R" <- AUX0 AUX1 [MON L + MON R]

@@ -5,12 +5,10 @@
 #   configs/pipewire/tests/run-dry-run-tests.sh            check
 #   configs/pipewire/tests/run-dry-run-tests.sh --update   rewrite the .expected files
 #
-# x4-io_map-*.txt are real captures from an Apollo x4; their .expected files
-# were produced by the script as it was before it learned other models, so a
-# passing run shows the x4 result did not change.  The other fixtures are
+# x4-io_map-48k.txt and x4-io_map-192k.txt are x4 captures. The snapshots
+# retain the original x4 routing with explicit target policy added.
+# The Twin MkII DUO map and analog strip lines were captured on native Thunderbolt 2. Other maps are
 # synthesized from devices/*.json by tools/gen-io-map-fixture.py.
-# (The default run without --extra/--virtual is a subset of this output;
-# x4-virtual-auto.expected checks the default Virtual choice.)
 
 set -u
 unset CDPATH
@@ -21,40 +19,39 @@ cd "$ROOT" || exit 1
 update=0
 [ "${1:-}" = "--update" ] && update=1
 fail=0
+check_map() {
+    local exp=$1 out
+    shift
+    if ! out="$(bash configs/pipewire/setup-apollo-io.sh --dry-run "$@" 2>&1)"; then
+        printf 'FAIL %s\n%s\n' "$exp" "$out"
+        fail=1
+    elif [ "$update" = 1 ]; then
+        printf '%s\n' "$out" > "$exp"
+        echo "wrote $exp"
+    elif [ "$out" = "$(cat "$exp" 2>/dev/null)" ]; then
+        echo "ok   $exp"
+    else
+        echo "FAIL $exp"
+        diff <(printf '%s\n' "$out") "$exp" | head -20
+        fail=1
+    fi
+}
+
+# Force all Virtual pairs to exercise the map independently of strip state.
+# AUX4/5 is Virtual 1+2 on the MkII but physical LINE 3/4 on x4 playback.
 for f in configs/pipewire/tests/*-io_map-*.txt; do
-    exp="${f%.txt}.expected"
     case "$f" in
         *x4-io_map-48k.txt|*x4-io_map-192k.txt) extra="" ;;   # captures: the pre-multi-model set
         *) extra="--extra" ;;
     esac
-    out="$(bash configs/pipewire/setup-apollo-io.sh --dry-run -v $extra --virtual --io-map "$f" 2>&1)"
-    if [ "$update" = 1 ]; then
-        printf '%s\n' "$out" > "$exp"
-        echo "wrote $exp"
-    elif [ "$out" = "$(cat "$exp" 2>/dev/null)" ]; then
-        echo "ok   $f"
-    else
-        echo "FAIL $f"
-        diff <(printf '%s\n' "$out") "$exp" | head -20
-        fail=1
-    fi
+    check_map "${f%.txt}.expected" -v $extra --virtual --io-map "$f"
 done
 
-# The default Virtual choice: a pair gets its loopbacks only when the driver's
-# dsp_state shows a live Input Strip on both inputs (here 1+2; 3+4 is not,
-# Virtual 4's strip is still queued)
-f=configs/pipewire/tests/x4-io_map-48k.txt
-exp=configs/pipewire/tests/x4-virtual-auto.expected
-out="$(bash configs/pipewire/setup-apollo-io.sh --dry-run --io-map "$f" \
-    --dsp-state configs/pipewire/tests/x4-dsp_state-virtual.txt 2>&1)"
-if [ "$update" = 1 ]; then
-    printf '%s\n' "$out" > "$exp"
-    echo "wrote $exp"
-elif [ "$out" = "$(cat "$exp" 2>/dev/null)" ]; then
-    echo "ok   $exp"
-else
-    echo "FAIL $exp"
-    diff <(printf '%s\n' "$out") "$exp" | head -20
-    fail=1
-fi
+# By default both Virtual strips must be live. Only 1+2 qualify on the x4
+# (Virtual 4 is queued). The MkII has just two live analog strips.
+for spec in x4:virtual twin-mkii:analog; do
+    base=configs/pipewire/tests/${spec%:*}
+    check_map "$base-virtual-auto.expected" --io-map "$base-io_map-48k.txt" \
+        --dsp-state "$base-dsp_state-${spec#*:}.txt"
+done
 exit $fail

@@ -1,0 +1,203 @@
+"""Exercise setup-apollo-io.sh with synthetic PipeWire metadata, entirely offline."""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+HERE = Path(__file__).resolve().parent
+
+
+def apollo(label, device, card=None, widths=(16, 10)):
+    def obj(kind, props):
+        props["alsa.driver_name"] = "ua_apollo"
+        return {"type": "PipeWire:Interface:" + kind, "info": {"props": props}}
+
+    dev = obj("Device", {} if card is None else {"api.alsa.card": card})
+    dev["id"] = device
+    result = [dev]
+    for direction, width in zip(("input", "output"), widths):
+        props = {"node.name": f"alsa_{direction}.{label}.pro-{direction}-0", "audio.channels": width}
+        if card is not None:
+            props.update({"api.alsa.pcm.card": str(card), "device.id": device})
+        result.append(obj("Node", props))
+    return result
+
+
+class CardSelection(unittest.TestCase):
+    def setup_map(self, objects, *, expected=None, model="twin-mkii", card="2", rate="48k",
+                  delay=False, status=" 99. Apollo Twin MkII [alsa]", restart=None,
+                  restart_error=None, switching=False, omit_model=False):
+        # Restrict PATH to the tools used for file processing. Neither the
+        # desktop nor the service manager can be contacted from this test.
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            for name in ("awk", "cat", "grep", "mkdir", "python3"):
+                (home / name).symlink_to(shutil.which(name))
+            stubs = """
+pw-cli() { return 0; }
+pw-dump() {
+    if [ -s "$HOME/switching" ]; then
+        : > "$HOME/switching"
+        old=${DUMP//pro-input-0/multichannel-input}
+        echo "${old//pro-output-0/multichannel-output}"
+    else
+        echo "$DUMP"
+    fi
+}
+wpctl() {
+    if [ "$1" = status ]; then echo "$STATUS"; fi
+    if [ "$1" = set-profile ]; then
+        echo "$2" >> "$HOME/profiles"
+        printf '%s' "$SWITCHING" > "$HOME/switching"
+    fi
+}
+systemctl() {
+    [ -n "$RESTART" ] || return 1
+    if [ "$2" = restart ]; then DUMP="$RESTART"; fi
+}
+sleep() { :; }
+source "$@"
+"""
+            fixture = HERE / f"{model}-io_map-{rate}.txt"
+            if omit_model:
+                lines = fixture.read_text().splitlines(keepends=True)
+                fixture = home / "io_map"
+                fixture.write_text("".join(line for line in lines if not line.startswith("model")))
+            args = ["bash", "-c", stubs, "mock", str(HERE.parent / "setup-apollo-io.sh"),
+                    "--io-map", str(fixture), "--virtual"]
+            if delay:
+                args += ["--output-delay", "apollo_monitor=12"]
+            if card:
+                args += ["--card", card]
+            result = subprocess.run(args, env={"PATH": folder, "HOME": folder,
+                                               "DUMP": json.dumps(objects), "STATUS": status,
+                                               "SWITCHING": "1" if switching else "",
+                                               "RESTART": "" if restart is None else json.dumps(restart)},
+                                    executable=shutil.which("bash"), text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            config = home / ".config/pipewire/pipewire.conf.d/apollo-io-map.conf"
+            if restart_error:
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(restart_error, result.stdout)
+                self.assertTrue(config.is_file())
+                self.assertIn(f"Unverified config remains at {config}", result.stdout)
+                self.assertIn("may already be active", result.stdout)
+                self.assertNotIn("Setup complete!", result.stdout)
+                self.assertEqual((home / "profiles").read_text().split(), expected)
+                return
+            if expected is None:
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(config.exists())
+                if omit_model:
+                    self.assertFalse((home / "profiles").exists())
+                self.assertIn("[apollo-io] ERROR:", result.stdout)
+                return
+            device, name = expected
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn(f"Found Apollo device ID: {device}\n", result.stdout)
+            self.assertNotIn("Unverified config", result.stdout)
+            generated = config.read_text()
+            if delay:
+                self.assertIn("libpipewire-module-filter-chain", generated)
+            for module in generated.split("{ name = libpipewire-module-")[1:]:
+                self.assertEqual(module.count("node.target"), 1)
+                props = module.split("node.target")[1].split("}")[0]
+                self.assertIn("node.dont-fallback  = true", props)
+                self.assertIn("node.linger         = true", props)
+                self.assertNotIn("node.dont-reconnect", module)
+            targets = {line.split('"')[1] for line in generated.splitlines()
+                       if "node.target" in line}
+            self.assertEqual(targets, {f"alsa_input.{name}.pro-input-0",
+                                       f"alsa_output.{name}.pro-output-0"})
+            if restart:
+                self.assertEqual((home / "profiles").read_text().split(), [str(device), "52"])
+
+    def test_restart_reselects_the_same_card(self):
+        old = apollo("mkii", 12, 2)
+        other = apollo("x4", 12, 1, (22, 24))
+        self.setup_map(old, expected=(12, "mkii"), restart=other + apollo("mkii", 52, 2))
+        self.setup_map(old, expected=["12"], restart=other, restart_error="did not return")
+        self.setup_map(old, expected=["12", "52"], restart=apollo("changed", 52, 2),
+                       restart_error="node names changed")
+
+    def test_profile_switch_before_and_after_restart(self):
+        self.setup_map(apollo("mkii", 12, 2), expected=(12, "mkii"), switching=True,
+                       restart=apollo("mkii", 52, 2))
+
+    def test_profile_metadata_overrides_name(self):
+        pair = apollo("mkii", 12, 2)
+        props = pair[1]["info"]["props"]
+        props["device.profile.name"] = "pro-input-0"
+        self.setup_map(pair, expected=(12, "mkii"))
+        props["device.profile.name"] = "multichannel-input"
+        self.setup_map(pair)
+        del props["device.profile.name"]
+        props["node.name"] = "alsa_input.mkii.multichannel-input"
+        self.setup_map(pair)
+
+    def test_x4_at_192k(self):
+        # Both captured maps expose 22/24 ALSA channels. Only DMA slots shrink.
+        self.setup_map(apollo("x4", 11, 2, (22, 24)), expected=(11, "x4"),
+                       model="x4", rate="192k", restart=apollo("x4", 52, 2, (22, 24)))
+        self.setup_map(apollo("x4", 11, 2, (20, 20)), model="x4", rate="192k")
+
+    def test_delayed_sink_target(self):
+        self.setup_map(apollo("mkii", 12, 2), expected=(12, "mkii"), delay=True)
+
+    def test_target_name_collision_across_cards(self):
+        self.setup_map(apollo("same", 11, 1) + apollo("same", 12, 2))
+
+    def test_select_each_card(self):
+        devices = apollo("x4", 11, 1, (22, 24)) + apollo("mkii", 12, 2)
+        self.setup_map(devices, expected=(12, "mkii"))
+        self.setup_map(devices[::-1], expected=(11, "x4"), model="x4", card="1")
+        self.setup_map(devices, card="")
+
+    def test_missing_numbers(self):
+        old = apollo("old", 11)
+        self.setup_map(old, expected=(11, "old"))
+        self.setup_map(old + apollo("new", 12, 2), expected=(12, "new"))
+        self.setup_map(old + apollo("other", 12))
+        self.setup_map(old + apollo("other", 12, 1)[1:])
+
+    def test_text_fallback(self):
+        nodes = apollo("old", 99)[1:]
+        self.setup_map(nodes, expected=(99, "old"), card="")
+        self.setup_map(nodes, card="", status=" 99. Apollo Twin MkII [alsa]\n 100. Apollo Twin MkII [alsa]")
+        self.setup_map([], card="", omit_model=True, status=" 99. Apollo USB [alsa]")
+
+    def test_card_on_device_only(self):
+        pair = apollo("other", 11, 1) + apollo("mkii", 12, 2)
+        for obj in pair:
+            p = obj["info"]["props"]
+            if "api.alsa.card" in p:
+                p["alsa.card"] = p.pop("api.alsa.card")
+            else:
+                del p["api.alsa.pcm.card"]
+        self.setup_map(pair, expected=(12, "mkii"))
+        for obj in pair:
+            obj["info"]["props"].pop("device.id", None)
+        self.setup_map(pair)
+
+    def test_node_only_numbers(self):
+        pair = apollo("other", 11, 1) + apollo("mkii", 12, 2)
+        for dev in pair[::3]:
+            del dev["info"]["props"]["api.alsa.card"]
+        self.setup_map(pair, expected=(12, "mkii"))
+
+    def test_incomplete_or_conflicting(self):
+        self.setup_map(apollo("other", 11, 1))
+        self.setup_map(apollo("duplicate", 11, 2) + apollo("mkii", 12, 2))
+        self.setup_map(apollo("mkii", 12, 2, (16, 24)))
+        self.setup_map(apollo("mkii", 12, 2, (22, 10)))
+        self.setup_map(apollo("other", 11, 1) + apollo("mkii", 12, 2)[:-1])
+        conflict = apollo("mkii", 12, 2)
+        conflict[1]["info"]["props"]["alsa.card"] = 1
+        self.setup_map(conflict)
+
+
+if __name__ == "__main__":
+    unittest.main()

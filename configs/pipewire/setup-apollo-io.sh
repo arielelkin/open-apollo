@@ -8,6 +8,10 @@
 #   bash ~/apollo-linux/configs/pipewire/setup-apollo-io.sh
 #
 # Can also be called from a systemd user service.
+# WirePlumber 0.4 may route streams to the default device when the Apollo
+# is missing. Its policy ignores node.dont-fallback and node.linger.
+# On WirePlumber 0.5 the virtual sink can stay visible but silent until the
+# named hardware node returns. Select another output if needed.
 #
 # Options:
 #   --dry-run        print the loopbacks that would be created and exit
@@ -528,6 +532,15 @@ check_delays() {
 
 # ── Step 3: Config generation ──
 
+# Wait for the named ALSA node when pro-audio starts late (WirePlumber 0.5).
+# WirePlumber 0.4 ignores dont-fallback and linger. Its dont-reconnect can
+# destroy streams before pro-audio is available, so keep reattachment enabled.
+emit_target() {
+    echo "                node.target         = \"$1\""
+    echo "                node.dont-fallback  = true"
+    echo "                node.linger         = true"
+}
+
 # An output sink with a host delay: a filter-chain of builtin "delay" nodes,
 # one per channel, between the Audio/Sink apps write to and the ALSA output.
 # The delay is a fixed time (frames / RATE seconds).
@@ -564,7 +577,7 @@ emit_delayed_sink() {   # name desc pos names silent frames out_node
     echo "                audio.position      = [ FL FR ]"
     echo "            }"
     echo "            playback.props = {"
-    echo "                node.target         = \"$out_node\""
+    emit_target "$out_node"
     echo "                audio.position      = [ $pos ]"
     echo "                stream.dont-remix   = true"
     echo "            }"
@@ -602,7 +615,7 @@ emit_config() {   # input_node output_node
             echo "            capture.props = {"
             echo "                audio.position      = [ $pos ]"
             echo "                stream.dont-remix   = true"
-            echo "                node.target         = \"$in_node\""
+            emit_target "$in_node"
             echo "                node.passive        = true"
             echo "            }"
             echo "            playback.props = {"
@@ -623,7 +636,7 @@ emit_config() {   # input_node output_node
             echo "                audio.position      = [ FL FR ]"
             echo "            }"
             echo "            playback.props = {"
-            echo "                node.target         = \"$out_node\""
+            emit_target "$out_node"
             echo "                audio.position      = [ $pos ]"
             echo "                stream.dont-remix   = true"
             echo "            }"
@@ -669,8 +682,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
     print_items
     if [ "$VERBOSE" -eq 1 ]; then
         echo
-        emit_config "<alsa_input.pci-ADDR.multichannel-input>" \
-                    "<alsa_output.pci-ADDR.multichannel-output>"
+        emit_config "<alsa_input.pci-ADDR.pro-input-0>" \
+                    "<alsa_output.pci-ADDR.pro-output-0>"
     fi
     exit 0
 fi
@@ -683,42 +696,113 @@ log "PipeWire is up"
 
 # ── Step 5: Find Apollo ALSA device and set pro-audio profile ──
 
-# The Apollo is the card driven by ua_apollo whatever its name ("Apollo x4",
-# "Apollo x8p", "Unknown UA Device"): match PipeWire's alsa.driver_name, and
-# alsa.card when the card number is known.
+# ACP may report api.alsa.card on the device and api.alsa.pcm.card on
+# its nodes. Apply the io_map only to that card. For example, MkII Virtual
+# 1+2 positions on an x4 would send audio to LINE 3+4.
 PW_QUERY_PY='
-import json, sys
-want, mode = sys.argv[1], sys.argv[2]
+import json, re, sys
+want, mode, rec, play, selected = sys.argv[1:]
 try:
     objs = json.load(sys.stdin)
 except Exception:
     sys.exit(0)
-inp = out = dev = ""
+
+def cards(props):
+    return {str(props[k]) for k in ("alsa.card", "api.alsa.card", "api.alsa.pcm.card")
+            if k in props}
+
+devices = {}
+nodes = []
+all_names = []
 for obj in objs:
-    props = obj.get("info", {}).get("props", {})
+    props = (obj.get("info") or {}).get("props") or {}
+    if obj.get("type") == "PipeWire:Interface:Node":
+        all_names.append(props.get("node.name"))
     if props.get("alsa.driver_name") != "ua_apollo":
         continue
-    if want and str(props.get("alsa.card", want)) != want:
-        continue
-    if obj.get("type") == "PipeWire:Interface:Device" and not dev:
-        dev = str(obj["id"])
-    name = props.get("node.name", "")
-    if "input" in name and not inp:
-        inp = name
-    if "output" in name and not out:
-        out = name
-print({"device": dev, "node-in": inp, "node-out": out}[mode])
-'
-pw_query() { pw-dump 2>/dev/null | python3 -c "$PW_QUERY_PY" "$APOLLO_CARD" "$1" 2>/dev/null || true; }
+    if obj.get("type") == "PipeWire:Interface:Device":
+        devices[str(obj["id"])] = cards(props)
+    elif obj.get("type") == "PipeWire:Interface:Node":
+        nodes.append(props)
 
-# wpctl device id of the Apollo; wpctl status text only as a fallback
+# Some devices expose their card number only on the PCM nodes. Allow the
+# older numberless layout only if all available evidence points to one card.
+seen_cards = {want} if want else set()
+seen_devices = set(devices)
+for p in nodes:
+    parent = str(p.get("device.id", ""))
+    seen_cards.update(cards(p))
+    if parent:
+        seen_devices.add(parent)
+    if parent in devices:
+        devices[parent].update(cards(p))
+for ids in devices.values():
+    seen_cards.update(ids)
+single = len(seen_devices) <= 1 and len(seen_cards) <= 1
+
+if devices:
+    matches = [dev for dev, ids in devices.items()
+               if single or (want and ids == {want})]
+    if len(matches) != 1 or (selected and selected != matches[0]):
+        sys.exit(0)
+    selected = matches[0]
+elif not single:
+    sys.exit(0)
+if mode == "device":
+    print(selected or "unlisted")
+    sys.exit(0)
+
+def node(direction, width):
+    exact, unknown = [], []
+    for p in nodes:
+        name = p.get("node.name", "")
+        # A full-width multichannel pair can outlive set-profile. Prefer
+        # ACP profile metadata, else use the profile suffix WirePlumber
+        # appends to each ALSA name (possibly with a deduplication index).
+        profile = p.get("device.profile.name")
+        if not name:
+            continue
+        if profile:
+            if not re.fullmatch(rf"pro-{direction}(?:-[0-9]+)?", profile):
+                continue
+        elif not re.search(rf"\.pro-{direction}(?:-[0-9]+)?(?:\.[0-9]+)?$", name):
+            continue
+        parent = str(p.get("device.id", ""))
+        ids = cards(p)
+        if parent and parent != selected:
+            continue
+        if len(ids) > 1 or (ids and want and ids != {want}):
+            continue
+        if parent or (ids and want):
+            exact.append(p)
+        elif single:
+            unknown.append(p)
+    candidates = exact or unknown
+    if len(candidates) == 1 and str(candidates[0].get("audio.channels", width)) == width:
+        # WirePlumber resolves names across the graph, independently of card ID.
+        name = candidates[0]["node.name"]
+        if all_names.count(name) == 1:
+            return name
+
+inp, out = node("input", rec), node("output", play)
+if inp and out and inp != out:
+    print(inp, out, sep="\t")
+'
+pw_query() {
+    pw-dump 2>/dev/null | python3 -c "$PW_QUERY_PY" "$APOLLO_CARD" "$1" \
+        "$REC_N" "$PLAY_N" "${2:-}" 2>/dev/null || true
+}
+
+# Text fallback only when pw-dump has no Apollo device, never on a mismatch.
 find_device_id() {
     local id name
     id=$(pw_query device)
-    if [ -z "$id" ]; then
-        name=$(model_of "" "$APOLLO_CARD")
-        id=$(wpctl status 2>/dev/null | grep '\[alsa\]' | grep -F "${name:-Apollo}" \
-            | grep -oP '[0-9]+' | head -1 || true)
+    if [ "$id" = unlisted ]; then
+        name=$(model_of "$IO_MAP_FILE" "$APOLLO_CARD")
+        [ -n "$name" ] || return 0
+        id=$(wpctl status 2>/dev/null | grep '\[alsa\]' | grep -F "$name" \
+            | awk 'match($0, /[0-9]+\./) { id=substr($0,RSTART,RLENGTH-1); n++ }
+                   END { if (n == 1) print id }' || true)
     fi
     echo "$id"
 }
@@ -731,7 +815,7 @@ for _ in 1 2 3 4 5; do
 done
 
 if [ -z "$DEVICE_ID" ]; then
-    die "Apollo device (alsa.driver_name ua_apollo) not found in PipeWire. Is the driver loaded?"
+    die "Cannot identify one ua_apollo device in PipeWire for this channel map. Check the driver and --card N."
 fi
 
 log "Found Apollo device ID: $DEVICE_ID"
@@ -744,17 +828,26 @@ else
     log "Warning: failed to set pro-audio profile (may already be set)"
 fi
 
-# Brief pause for node creation after profile change
-sleep 1
-
 # ── Step 6: Discover ALSA node names ──
 
-# Find Apollo pro-audio node names via pw-dump (reliable, handles any PCI address)
-INPUT_NODE=$(pw_query node-in)
-OUTPUT_NODE=$(pw_query node-out)
+# A profile switch can briefly expose both the old and new nodes. Wait for
+# a unique matching pair in one snapshot, never combine two snapshots.
+wait_for_nodes() {
+    local pair
+    for _ in 1 2 3 4 5; do
+        pair=$(pw_query nodes "$1")
+        if [ -n "$pair" ]; then
+            echo "$pair"
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
 
-[ -z "$INPUT_NODE" ] && die "Apollo pro-audio input node not found. Is pro-audio profile active?"
-[ -z "$OUTPUT_NODE" ] && die "Apollo pro-audio output node not found. Is pro-audio profile active?"
+NODES=$(wait_for_nodes "$DEVICE_ID") ||
+    die "Cannot identify one Apollo pro-audio input and output matching the card and channel map. If the digital mode changed, restart PipeWire and retry."
+IFS=$'\t' read -r INPUT_NODE OUTPUT_NODE <<< "$NODES"
 
 log "Input node:  $INPUT_NODE"
 log "Output node: $OUTPUT_NODE"
@@ -777,6 +870,8 @@ log "  Sinks:   $(summary_line snk)"
 # PipeWire reads conf.d on startup, so we need a restart to pick up the new config.
 if systemctl --user is-active pipewire.service &>/dev/null; then
     log "Restarting PipeWire to load new config..."
+    # Include service failures and timeouts as well as card/name drift.
+    trap 'log "WARNING: Unverified config remains at $CONF_FILE and may already be active. Re-run setup when the card is ready, or remove this file and restart PipeWire." >&2' EXIT
     systemctl --user restart pipewire.service
     sleep 2
     wait_for_pipewire
@@ -789,16 +884,21 @@ if systemctl --user is-active pipewire.service &>/dev/null; then
         [ -n "$NEW_DEVID" ] && break
         sleep 1
     done
-    if [ -n "$NEW_DEVID" ]; then
-        wpctl set-profile "$NEW_DEVID" 1 2>/dev/null || true
-        log "Re-set pro-audio profile (device $NEW_DEVID)"
-    fi
+    [ -n "$NEW_DEVID" ] ||
+        die "The selected Apollo did not return after PipeWire restarted."
+    wpctl set-profile "$NEW_DEVID" 1 2>/dev/null || true
+    ACTIVE_NODES=$(wait_for_nodes "$NEW_DEVID") ||
+        die "Cannot verify the selected Apollo after PipeWire restarted."
+    [ "$ACTIVE_NODES" = "$NODES" ] ||
+        die "Apollo node names changed after PipeWire restarted. Re-run setup for this card."
+    trap - EXIT
+    log "Verified pro-audio nodes on device $NEW_DEVID"
 fi
 
 # ── Step 9: Verify ──
 
 sleep 2
-SOURCES=$(wpctl status 2>/dev/null | grep -c 'Apollo' || echo 0)
+SOURCES=$(wpctl status 2>/dev/null | grep -c 'Apollo' || true)
 log "Apollo nodes visible in wpctl: $SOURCES"
 
 if [ "$SOURCES" -gt 0 ]; then
