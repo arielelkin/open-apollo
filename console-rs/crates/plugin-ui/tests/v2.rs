@@ -460,6 +460,97 @@ fn manifest_release(tag: &str, spec_entry: &str, built: &[&str]) -> (PathBuf, Pa
 const ALL: &[&str] = &["v2_panel", "chrome.bx.power", "chrome.bx.undo", "chrome.bx.bank"];
 
 #[test]
+fn legacy_effect_keeps_the_conventional_window_preferences() {
+    use plugin_ui::{LunaLibrary, legacy::EFFECT};
+    let (specs, art) = manifest_release("legacy-window", r#""v2_test": {"ready": true}"#, ALL);
+    std::fs::write(specs.join("PluginSpec_v2_test.json"), SPEC.replace("UAD V2 Test", EFFECT)).unwrap();
+    let lib = PluginSpecLibrary::open_with_art(&specs, &art).unwrap();
+    let html = art.join("1176LN Legacy.lunacomponent/gui.bundle/Contents/Resources/html");
+    std::fs::create_dir_all(html.join("images")).unwrap();
+    std::fs::write(html.join("index.html"), "").unwrap();
+    let luna = LunaLibrary::scan(&[art]);
+    let open = |specs, web| PluginWindow::open(SLOT, EFFECT, "Insert", specs, Some(&luna), web).content;
+    assert!(matches!(open(Some(&lib), true), Content::Web(_)));
+    assert!(matches!(open(Some(&lib), false), Content::Spec(_)));
+    assert!(matches!(open(None, false), Content::Generic(_)));
+    std::fs::remove_dir_all(specs.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn same_sized_sprites_from_an_older_recipe_need_reimport() {
+    let (specs, art) = manifest_release("m-revision", r#""v2_test": {"ready": true}"#, ALL);
+    // A pin can be checked against the selected PNG on older imports.
+    let mut bytes = 600_u32.to_le_bytes().to_vec();
+    bytes.extend(200_u32.to_le_bytes());
+    bytes.extend([40, 40, 40, 255].repeat(600 * 200));
+    let correct = hex(&bytes);
+    for (pin, reported, ready) in [
+        (Some(correct.as_str()), None, true),
+        (Some(correct.as_str()), Some("00"), false),
+        (Some("12"), Some("00"), false),
+        (Some("12"), None, false),
+        (Some("12"), Some("12"), true),
+        (None, None, true),
+    ] {
+        let mut lib = PluginSpecLibrary::open_with_art(&specs, &art).unwrap();
+        let output = serde_json::json!({"w":600, "h":200, "rgba":pin});
+        let recipe = serde_json::json!({"status":"verified", "output":output});
+        lib.recipes.sprites.insert("v2_panel".into(), serde_json::from_value(recipe).unwrap());
+        lib.manifest.as_mut().unwrap().sprites.get_mut("v2_panel").unwrap().rgba = reported.map(str::to_owned);
+        let s = lib.spec_for_effect("UAD V2 Test").unwrap();
+        let expected = if ready { Availability::Ready } else { Availability::Pending(vec!["v2_panel".into()]) };
+        assert_eq!(lib.availability(&s), expected);
+        assert_eq!(lib.sprite_key("v2_panel").is_some(), ready);
+    }
+    std::fs::remove_dir_all(specs.parent().unwrap()).ok();
+}
+
+#[test]
+fn specs_only_placeholder_layers_are_pending_reimport() {
+    for (id, hash) in [
+        ("P_realverb_pro_diffusion_box", "dfcc91b2d84dc941ec2e3b26a98507b2c1899eb4b939150d87a0125b769493c3"),
+        ("moog_multimode_filter_xl_8165_4", "f7c59e2a049af6abb1c18d2dd6ce28b3fda5031517a25d68b0d6faae2b2e4586"),
+    ] {
+        let (specs, art) = manifest_release(id, r#""v2_test": {"ready": true}"#, ALL);
+        let spec = PluginSpec::from_json(&SPEC.replace("v2_panel", id)).unwrap();
+        let images = art.join("Images");
+        std::fs::rename(images.join("v2_panel@2x.png"), images.join(format!("{id}@2x.png"))).unwrap();
+        let mut lib = PluginSpecLibrary::open_with_art(&specs, &art).unwrap();
+        let sprites = &mut lib.manifest.as_mut().unwrap().sprites;
+        let mut old = sprites.remove("v2_panel").unwrap();
+        old.rgba = Some(hash.into());
+        sprites.insert(id.into(), old);
+        assert!(lib.recipes.is_empty());
+        assert!(lib.sprite_key(id).is_none());
+        assert_eq!(lib.availability(&spec), Availability::Pending(vec![id.into()]));
+        std::fs::remove_dir_all(specs.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn pinned_sprite_without_manifest_checks_the_selected_png_and_ignores_hidden_rgb() {
+    let (specs, art) = release("pin-no-manifest", RECIPES);
+    let primary = art.join("Images/v2_panel@2x.png");
+    let fallback = art.join("Images/v2_panel.png");
+    png(&fallback, 1, 1, [1, 2, 3, 0]);
+    let pin = hex(&[1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    let key = || {
+        let mut lib = PluginSpecLibrary::open_with_art(&specs, &art).unwrap();
+        let recipe = serde_json::json!({"status":"verified", "output":{"w":1,"h":1,"rgba":pin}});
+        lib.recipes.sprites.insert("v2_panel".into(), serde_json::from_value(recipe).unwrap());
+        lib.sprite_key("v2_panel")
+    };
+    assert!(key().is_none());
+    std::fs::remove_file(&primary).unwrap();
+    assert_eq!(key().as_deref(), Some("spec:Images/v2_panel.png"));
+    png(&fallback, 1, 1, [1, 2, 3, 1]);
+    assert!(key().is_none());
+    std::fs::write(&fallback, b"bad png").unwrap();
+    assert!(key().is_none());
+    std::fs::remove_dir_all(specs.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn manifest_readiness_gates_the_panel() {
     // Ready: the importer says so and every sprite the (patched) spec draws is built.
     let ready =

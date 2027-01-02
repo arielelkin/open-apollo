@@ -132,6 +132,13 @@ impl Availability {
     }
 }
 
+#[derive(Clone)]
+enum Sprite {
+    Key(Arc<str>),
+    Stale,
+    Missing,
+}
+
 /// The specs in one folder, indexed by effect name. Specs are decoded on first use and cached.
 pub struct PluginSpecLibrary {
     pub folder: PathBuf,
@@ -150,7 +157,7 @@ pub struct PluginSpecLibrary {
     pub failures: BTreeMap<String, String>,
     legacy: bool,
     cache: Mutex<HashMap<PathBuf, Arc<PluginSpec>>>,
-    sprite_keys: Mutex<HashMap<String, Option<Arc<str>>>>,
+    sprite_keys: Mutex<HashMap<String, Sprite>>,
     texts: Mutex<HashMap<String, Option<TextValue>>>,
 }
 
@@ -284,29 +291,80 @@ impl PluginSpecLibrary {
     /// legacy folder then tries the art root (`oa-art:Images/…`). None when no file exists, or
     /// when the id's recipe says it cannot be made (no-recipe, deferred). Resolved once per id.
     pub fn sprite_key(&self, name: &str) -> Option<Arc<str>> {
+        match self.sprite(name) {
+            Sprite::Key(key) => Some(key),
+            Sprite::Stale | Sprite::Missing => None,
+        }
+    }
+
+    fn sprite(&self, name: &str) -> Sprite {
         if let Some(hit) = self.sprite_keys.lock().get(name) {
             return hit.clone();
         }
-        let blocked =
-            self.recipes.status(name).is_some_and(|s| matches!(s, RecipeStatus::NoRecipe | RecipeStatus::Deferred));
+        let sprite = self.resolve_sprite(name);
+        self.sprite_keys.lock().insert(name.to_string(), sprite.clone());
+        sprite
+    }
+
+    fn resolve_sprite(&self, name: &str) -> Sprite {
+        if !valid_id(name) || matches!(self.recipes.status(name), Some(RecipeStatus::NoRecipe | RecipeStatus::Deferred)) {
+            return Sprite::Missing;
+        }
         let files = [format!("{name}@2x.png"), format!("{name}.png")];
-        let mut key = None;
-        if !blocked && valid_id(name) {
-            let dir = self.images_dir.file_name().and_then(|n| n.to_str()).unwrap_or("Images").to_string();
-            key = files
-                .iter()
-                .find(|f| self.images_dir.join(f).is_file())
-                .map(|f| Arc::<str>::from(format!("{}:{dir}/{f}", ImageCache::SPEC_SCHEME)));
-            if key.is_none() && self.legacy {
-                let art = self.art_root.join("Images");
-                key = files
-                    .iter()
-                    .find(|f| art.join(f).is_file())
-                    .map(|f| Arc::<str>::from(format!("{}:Images/{f}", Self::ART_SCHEME)));
+        if let Some(file) = files.iter().find(|f| self.images_dir.join(f).is_file()) {
+            if self.stale_sprite(name, &self.images_dir.join(file)) {
+                return Sprite::Stale;
+            }
+            let dir = self.images_dir.file_name().and_then(|n| n.to_str()).unwrap_or("Images");
+            return Sprite::Key(format!("{}:{dir}/{file}", ImageCache::SPEC_SCHEME).into());
+        }
+        if self.legacy {
+            let art = self.art_root.join("Images");
+            if let Some(file) = files.iter().find(|f| art.join(f).is_file()) {
+                return Sprite::Key(format!("{}:Images/{file}", Self::ART_SCHEME).into());
             }
         }
-        self.sprite_keys.lock().insert(name.to_string(), key.clone());
-        key
+        Sprite::Missing
+    }
+
+    // A previous import can have the same ids and frame dimensions, but
+    // different pixels. Use the same decoded RGBA pin as oa-assets.
+    fn stale_sprite(&self, name: &str, path: &Path) -> bool {
+        if self.legacy {
+            return false;
+        }
+        let reported = self.manifest.as_ref().and_then(|m| m.sprites.get(name)).and_then(|s| s.rgba.as_deref());
+        let pin = self.recipes.sprites.get(name).and_then(|r| r.output.as_ref()).and_then(|o| o.rgba.as_deref());
+        // Specs-only releases leave recipe data in the importer. Recognize
+        // the earlier placeholder layers until the user regenerates them.
+        let placeholder = match name {
+            "P_realverb_pro_diffusion_box" => Some("dfcc91b2d84dc941ec2e3b26a98507b2c1899eb4b939150d87a0125b769493c3"),
+            "moog_multimode_filter_xl_8165_4" => Some("f7c59e2a049af6abb1c18d2dd6ce28b3fda5031517a25d68b0d6faae2b2e4586"),
+            _ => None,
+        };
+        if pin.is_none() && placeholder.is_none() {
+            return false;
+        }
+        // Older manifests omit rgba. Check the selected file once, before
+        // caching its key, using oa-assets' canonical transparent pixels.
+        let decoded;
+        let actual = if let Some(hash) = reported {
+            hash
+        } else {
+            let Some(mut image) = houston::ImageData::decode_png(path) else { return true };
+            for pixel in image.rgba.chunks_exact_mut(4) {
+                if pixel[3] == 0 {
+                    pixel.fill(0);
+                }
+            }
+            let mut hash = Sha256::new();
+            hash.update(image.width.to_le_bytes());
+            hash.update(image.height.to_le_bytes());
+            hash.update(&image.rgba);
+            decoded = format!("{:x}", hash.finalize());
+            &decoded
+        };
+        pin.map_or(placeholder == Some(actual), |expected| expected != actual)
     }
 
     /// A text the importer extracted (`Text/<id>.txt` or `Text/<id>.json` under the art root).
@@ -381,20 +439,21 @@ impl PluginSpecLibrary {
         let entry = manifest.and_then(|m| m.specs.get(stem));
         // Built: the file exists and the importer lists it (manifest), or its recipe can make it
         // (recipes only: a stray file for an id no recipe makes does not count).
-        let built = |id: &str| {
-            self.sprite_key(id).is_some()
+        for id in spec.sprite_names() {
+            let sprite = self.sprite(id);
+            let built = matches!(sprite, Sprite::Key(_))
                 && match manifest {
                     Some(m) => m.sprites.is_empty() || m.sprites.contains_key(id),
                     None => self.legacy || self.recipes.is_empty() || self.recipes.is_buildable(id),
-                }
-        };
-        for id in spec.sprite_names() {
-            if built(id) {
+                };
+            if built {
                 continue;
             }
             let makeable = match self.recipes.status(id) {
                 Some(s) => s.is_buildable(),
-                None => manifest.is_some() && entry.is_none(),
+                // The importer can regenerate obsolete placeholder layers
+                // even in specs-only releases with no local recipes.
+                None => matches!(sprite, Sprite::Stale) || (manifest.is_some() && entry.is_none()),
             };
             if self.legacy || makeable { pending.push(id.to_string()) } else { unavailable.push(id.to_string()) }
         }

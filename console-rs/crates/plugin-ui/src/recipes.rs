@@ -2,7 +2,7 @@
 //! about each sprite and text id a schema-2 spec references. The importer (`oa-assets`) runs the
 //! recipes against the user's own UA install and writes the results under the art root
 //! ([`crate::library::ArtLocator`]); plugin-ui never runs them. It reads only an id's `status`,
-//! its `output.sha256` (texts are checked against it) and a text recipe's `kind`; every other
+//! its output hashes (`rgba` for sprites, `sha256` for text) and a text recipe's `kind`; every other
 //! field is the importer's and is ignored here, so the recipe format can grow.
 
 use std::collections::HashMap;
@@ -75,6 +75,8 @@ impl<'de> Deserialize<'de> for RecipeStatus {
 pub struct RecipeOutput {
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub rgba: Option<String>,
     #[serde(default)]
     pub w: Option<u32>,
     #[serde(default)]

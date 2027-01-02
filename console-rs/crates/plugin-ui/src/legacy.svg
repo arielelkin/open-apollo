@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="280" font-family="DejaVu Sans, sans-serif">
+  <defs>
+    <linearGradient id="face" x2="0" y2="1">
+      <stop stop-color="#394047"/><stop offset="1" stop-color="#1b2025"/>
+    </linearGradient>
+    <linearGradient id="lip" x2="0" y2="1">
+      <stop stop-color="#111519"/><stop offset=".55" stop-color="#23292f"/><stop offset="1" stop-color="#60676c"/>
+    </linearGradient>
+    <radialGradient id="paper" cy=".22" r=".92">
+      <stop stop-color="#fff5ce"/><stop offset=".65" stop-color="#f8da9a"/><stop offset="1" stop-color="#d39246"/>
+    </radialGradient>
+    <g id="bolt">
+      <circle r="7" fill="url(#lip)"/><circle r="5" fill="#42484b"/>
+      <path d="M-3 2 L3 -2" stroke="#15191b" stroke-width="2"/>
+    </g>
+  </defs>
+  <rect width="820" height="280" fill="#0f1215"/>
+  <rect x="2" y="2" width="816" height="276" rx="4" fill="url(#face)" stroke="#464d52"/>
+  <path d="M30 3V277M790 3V277M31 49H789M31 241H789" fill="none" stroke="#171c21"/>
+  <path d="M31 3V277M791 3V277M31 50H789M31 242H789" fill="none" stroke="#ffffff" opacity=".09"/>
+  <use href="#bolt" x="16" y="24"/><use href="#bolt" x="804" y="24"/>
+  <use href="#bolt" x="16" y="256"/><use href="#bolt" x="804" y="256"/>
+  <g fill="#f3f2e9">
+    <text x="50" y="34" font-weight="bold" font-size="22">1176LN</text>
+    <text x="156" y="33" font-size="15" letter-spacing="3" fill="#f6bf72">LEGACY</text>
+    <text x="769" y="31" font-size="12" text-anchor="end" letter-spacing="3">LIMITING AMPLIFIER</text>
+  </g>
+  <path d="M252 26H564" stroke="#565e63"/>
+  <g id="native-meter">
+  <rect x="589" y="86" width="185" height="119" rx="9" fill="url(#lip)"/>
+  <rect x="592" y="89" width="179" height="113" rx="7" fill="#0f1113"/>
+  <rect x="598" y="95" width="167" height="101" rx="3" fill="url(#paper)"/>
+  <path d="M610.74 137.97 A105 105 0 0 1 751.26 137.97" stroke="#5d4834" fill="none" stroke-width="1.5"/>
+  </g>
+  <g font-size="11" fill="#babfc2" letter-spacing="1">
+    <text x="51" y="263">DRAG TO ADJUST</text>
+    <text x="769" y="263" text-anchor="end">CLICK TO SELECT RATIO</text>
+  </g>
+</svg>

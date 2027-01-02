@@ -331,7 +331,52 @@ fn builds_a_synthetic_install() {
     std::fs::write(recipes.join("test.json"), doc.to_string()).unwrap();
     let rep = build_with(&t.join("win"), &out, &["test".into()], &opts, &mut |_, _| {}).unwrap();
     assert!(rep.specs.iter().any(|s| s.id == "test" && s.ready));
+
+    // The alternate contains the same PNG at a different offset. Check both
+    // the rendered pixels and provenance. Never mask a changed primary file.
+    doc["inputs"]["dll:UAD Other.dll"] =
+        serde_json::json!({"kind": "dll", "file": "UAD Other.dll", "root": "powered-plugins"});
+    doc["blobs"]["shared"] = serde_json::json!({
+        "in": "dll:UAD Other.dll", "also": ["dll:UAD Test.dll"],
+        "carve": [0, pc.len()], "sha": sha256(&pc), "dec": "png"
+    });
+    doc["sprites"]["t_carve"]["build"][0] = serde_json::json!({"op":"load", "blob":"shared"});
+    // A cached sprite reached through another alias must retain the selected DLL.
+    for (alias, source) in [("t_copy", "t_carve"), ("t_copy_again", "t_copy")] {
+        doc["sprites"][alias] = serde_json::json!({
+            "status": "verified", "build": [{"op": "sprite", "id": source}],
+            "output": {"w": 5, "h": 4, "rgba": want_carve}
+        });
+    }
+    std::fs::write(recipes.join("test.json"), doc.to_string()).unwrap();
+    let build = || build_with(&t.join("win"), &out, &["test".into()], &opts, &mut |_, _| {}).unwrap();
+    assert!(build().failures().next().is_none());
+    let m: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(m["sprites"]["t_carve"]["rgba"], want_carve);
+    assert_eq!(m["sprites"]["t_carve"]["inputs"], serde_json::json!({"dll:UAD Test.dll": sha256(&dll)}));
+    assert_eq!(m["sprites"]["t_copy_again"]["inputs"], m["sprites"]["t_carve"]["inputs"]);
+    std::fs::write(dir.join("UAD Other.dll"), &pa).unwrap();
+    assert!(build().failures().any(|s| s.id == "t_carve"));
+    std::fs::write(dir.join("UAD Other.dll"), &pc).unwrap();
+    assert!(build().failures().next().is_none());
+    let m: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(m["sprites"]["t_carve"]["inputs"], serde_json::json!({"dll:UAD Other.dll": sha256(&pc)}));
+    assert_eq!(m["sprites"]["t_copy_again"]["inputs"], m["sprites"]["t_carve"]["inputs"]);
     std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn selective_import_needs_only_its_own_toolbar_assets() {
+    let book = super::builtin_book().unwrap();
+    let shared = |id: &str, sprite: &str| book.shared_for(id).iter().any(|s| s == sprite);
+    assert!(shared("ampeg_svtvr_classic", "chrome.bx.toolbaraboutbnt"));
+    assert!(shared("bx_subsynth", "chrome.bx.bank"));
+    assert!(!shared("bx_subsynth", "chrome.bx.toolbaraboutbnt"));
+    assert!(!shared("bx_subsynth", "chrome.bx.mix"));
+    assert!(shared("neve_88rs", "neve_88rs_8001_strip"));
+    for panel in ["oxford_envolution", "oxford_inflator", "realverb_pro", "moog_multimode_filter_xl"] {
+        assert!(book.shared_for(panel).is_empty(), "{panel}");
+    }
 }
 
 #[test]
@@ -400,7 +445,9 @@ fn builtin_recipes_are_consistent() {
                     blobs(b, &mut ks);
                     for k in ks {
                         let bl = f.blobs.get(&k).unwrap_or_else(|| panic!("{id}: unknown blob {k}"));
-                        assert!(f.inputs.contains_key(&bl.input), "{id}: blob input {} not declared", bl.input);
+                        for source in std::iter::once(&bl.input).chain(&bl.also) {
+                            assert!(f.inputs.contains_key(source), "{id}: blob input {source} not declared");
+                        }
                     }
                 }
                 Status::Runtime | Status::Deferred => assert!(s.kind.is_some(), "{id}: no kind"),

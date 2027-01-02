@@ -163,23 +163,28 @@ pub struct PluginMeta {
     pub vst_ids: Vec<String>,
 }
 
+/// Accepts integers or decimal strings under either manifest version's key.
+pub(crate) fn manifest_render_id(manifest: &Value) -> Option<u32> {
+    let number = |key: &str| {
+        let value = &manifest[key];
+        value
+            .as_u64()
+            .and_then(|number| u32::try_from(number).ok())
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+    };
+    number("renderID").or_else(|| number("renderid"))
+}
+
 /// Manifest version 2 writes `renderID`/`vstID`, version 1 `renderid`/`vstids`.
 pub fn parse_plugin_manifest(v: &Value) -> PluginMeta {
     let text = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let number =
-        |k: &str| v[k].as_u64().map(|n| n as u32).or_else(|| v[k].as_str().and_then(|s| s.trim().parse().ok()));
     let mut vst_ids = split_ids(v["vstID"].as_str().unwrap_or_default());
     for id in split_ids(v["vstids"].as_str().unwrap_or_default()) {
         if !vst_ids.contains(&id) {
             vst_ids.push(id);
         }
     }
-    PluginMeta {
-        name: text("name"),
-        plugin_id: text("plugin_id"),
-        render_id: number("renderID").or_else(|| number("renderid")),
-        vst_ids,
-    }
+    PluginMeta { name: text("name"), plugin_id: text("plugin_id"), render_id: manifest_render_id(v), vst_ids }
 }
 
 /// One UA VST3 bundle: `Contents\Resources\{manifest,moduleinfo}.json`.
@@ -832,6 +837,21 @@ mod tests {
         assert!(out.join(STORE).join("notes.txt").exists());
         assert_eq!(r.totals()["plugins"], 1);
         assert!(find_plugin(&read_manifest(&out).unwrap(), "UAD UA 1176AE").is_none());
+    }
+
+    #[test]
+    fn manifest_render_ids_reject_overflow_and_invalid_values() {
+        let cases = [
+            (json!({"renderID": 4294969296_u64}), None),
+            (json!({"renderid": "4294969296"}), None),
+            (json!({"renderID": 4294969296_u64, "renderid": " 2001 "}), Some(2001)),
+            (json!({"renderID": -1, "renderid": "-1"}), None),
+            (json!({"renderID": "1.5", "renderid": false}), None),
+            (json!({"renderID": u32::MAX}), Some(u32::MAX)),
+        ];
+        for (manifest, expected) in cases {
+            assert_eq!(parse_plugin_manifest(&manifest).render_id, expected, "{manifest}");
+        }
     }
 
     #[test]

@@ -152,7 +152,7 @@ pub fn build_with(
     opts: &Options,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Report, String> {
-    let book = match &opts.recipes {
+    let mut book = match &opts.recipes {
         Some(d) => load_book(d)?,
         None => builtin_book()?,
     };
@@ -202,20 +202,7 @@ pub fn build_with(
             });
             continue;
         }
-        let mut ins = Vec::new();
-        let mut stack = vec![id.clone()];
-        let mut seen = BTreeSet::new();
-        while let Some(x) = stack.pop() {
-            if !seen.insert(x.clone()) {
-                continue;
-            }
-            if let Some((f, s)) = book.sprite(&x)
-                && let Some(b) = &s.build
-            {
-                recipe::inputs(b, &f.blobs, &mut ins);
-                recipe::deps(b, &mut stack);
-            }
-        }
+        let ins = sprite_inputs(&book, id);
         needed_inputs.extend(ins.iter().cloned());
         jobs.push((ins.first().cloned().unwrap_or_default(), id.clone()));
     }
@@ -224,7 +211,22 @@ pub fn build_with(
             needed_inputs.insert(t.input.clone());
         }
     }
+    // A vendor toolbar can be byte-identical across several products.
+    // Select a present source before launching workers so the manifest
+    // names the DLL actually read. The usual hash checks still apply.
+    for blob in book.files.iter().flat_map(|f| f.blobs.values()) {
+        if needed_inputs.contains(&blob.input) {
+            needed_inputs.extend(blob.also.iter().cloned());
+        }
+    }
     let paths = resolve_inputs(root, &book, &needed_inputs);
+    for blob in book.files.iter_mut().flat_map(|f| f.blobs.values_mut()) {
+        if !paths.contains_key(&blob.input)
+            && let Some(source) = blob.also.iter().find(|id| paths.contains_key(*id))
+        {
+            blob.input = source.clone();
+        }
+    }
     jobs.sort();
 
     let images = out.join("Images");
@@ -287,6 +289,26 @@ pub fn build_with(
     Ok(Report { sprites: results, texts, specs: specs_out, out: out.to_path_buf() })
 }
 
+/// Walk each referenced sprite once, using its own file's blob table.
+/// Repeat after source selection so the manifest records any alternate DLLs.
+fn sprite_inputs(book: &Book, id: &str) -> Vec<String> {
+    let mut ins = Vec::new();
+    let mut stack = vec![id.to_owned()];
+    let mut seen = BTreeSet::new();
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x.clone()) {
+            continue;
+        }
+        if let Some((f, s)) = book.sprite(&x)
+            && let Some(b) = &s.build
+        {
+            recipe::inputs(b, &f.blobs, &mut ins);
+            recipe::deps(b, &mut stack);
+        }
+    }
+    ins
+}
+
 type Made = (SpriteResult, Option<(String, BTreeMap<String, String>)>);
 
 fn make_one(runner: &mut run::Runner, id: &str, images: &Path) -> Made {
@@ -324,10 +346,7 @@ fn make_one(runner: &mut run::Runner, id: &str, images: &Path) -> Made {
         r.outcome = Outcome::Failed(format!("write: {e}"));
         return (r, None);
     }
-    let mut ins = Vec::new();
-    if let Some(b) = &s.build {
-        recipe::inputs(b, &f.blobs, &mut ins);
-    }
+    let ins = sprite_inputs(runner.book, id);
     let inputs = ins.into_iter().filter_map(|i| runner.read.get(&i).map(|h| (i, h.clone()))).collect();
     (r, Some((hash, inputs)))
 }
