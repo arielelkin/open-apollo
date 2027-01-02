@@ -380,6 +380,7 @@ impl Shared {
 enum GuardedSet {
     Parameter { load_id: String, value: f64 },
     Insert { chain: String, replace_load: Option<String>, title: String },
+    RecordTap { chain: String, pre: bool },
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
     Panel {
         nonce: String, permission: panel::Permission, expected: PanelValue, target: PanelValue, until_ns: i64, updates: u64,
@@ -671,6 +672,16 @@ impl EngineHandle {
         self.request_guarded_set(generation, property, GuardedSet::Insert {
             chain: chain.into(), replace_load: replace_load.map(str::to_owned), title: title.into(),
         })
+    }
+
+    pub(crate) fn request_record_tap(
+        &self, generation: u64, channel: usize, chain: &str, pre: bool,
+    ) -> Result<PendingReply> {
+        if channel > 99 || !valid_plugin_load_id(chain) {
+            return Err(Error::Other("invalid recording tap change".into()));
+        }
+        let property = format!("/devices/0/inputs/{channel}/RecordPreEffects");
+        self.request_guarded_set(generation, &property, GuardedSet::RecordTap { chain: chain.into(), pre })
     }
 
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
@@ -1243,6 +1254,7 @@ impl Task {
                         GuardedSet::Parameter { load_id, value } => (
                             format!("if_plugin={load_id}"), Value::Number(value).wire_text(false),
                         ),
+                        GuardedSet::RecordTap { chain, pre } => (format!("if_chain={chain}"), pre.to_string()),
                         GuardedSet::Insert { chain, replace_load, title } => {
                             let guard = match replace_load {
                                 Some(load) => format!("if_chain={chain}&if_plugin={load}"),

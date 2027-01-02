@@ -8,9 +8,31 @@ use crate::error::Error;
 pub(super) struct Change {
     slot: InsertPaths,
     chain: String,
-    replace_load: Option<String>,
-    title: String,
+    target: Target,
     phase: Phase,
+}
+
+enum Target {
+    Insert { replace_load: Option<String>, title: String },
+    RecordTap { pre: bool, layout: Layout },
+}
+
+// A tap recomposes the existing chain. No slot may move, appear, disappear
+// or be replaced, even if a replacement would reuse its title and instance.
+#[derive(PartialEq)]
+struct Layout {
+    channel: usize,
+    stereo: Option<bool>,
+    io_type: String,
+    sample_rate: Option<Value>,
+    slots: Vec<(String, Option<Load>)>,
+}
+
+#[derive(PartialEq)]
+struct Load {
+    id: String,
+    title: String,
+    instance: u64,
 }
 
 enum Phase {
@@ -31,6 +53,23 @@ fn echoes_guards(msg: &crate::Message, chain: &str, replace_load: Option<&str>) 
         }
 }
 
+impl Change {
+    fn acknowledged(&self, node: &str, msg: &crate::Message) -> bool {
+        match &self.target {
+            Target::Insert { replace_load, title } => {
+                msg.path == format!("{}/value", self.slot.effect_name())
+                    && echoes_guards(msg, &self.chain, replace_load.as_deref())
+                    && msg.data.as_ref().and_then(Json::as_str) == Some(title.as_str())
+            }
+            Target::RecordTap { pre, .. } => {
+                msg.path == format!("{node}/RecordPreEffects/value")
+                    && echoes_guards(msg, &self.chain, None)
+                    && msg.data.as_ref().and_then(Json::as_bool) == Some(*pre)
+            }
+        }
+    }
+}
+
 impl Store {
     /// Runtime capability and revision advertised on an active input leader.
     pub fn native_chain_id(&self, slot: &InsertPaths) -> Option<&str> {
@@ -42,7 +81,7 @@ impl Store {
         }
         let (0, channel, _) = InsertPaths::input_slot(&slot.base)? else { return None };
         let strip = self.topology_for_device(0)?.all_inputs.iter().find(|s| s.index == channel)?;
-        if strip.insert(slot.index) != Some(slot) {
+        if !strip.inserts.contains(slot) {
             return None;
         }
         let property = self.property(&format!("{node}/NativeChainId"))?;
@@ -68,11 +107,74 @@ impl Store {
         self.insert_errors.get(input(slot)?).map(String::as_str)
     }
 
-    /// None requires an explicitly vacant slot. Some requires the same owned load.
-    pub fn can_change_insert(&self, slot: &InsertPaths, chain: &str, expected_load: Option<&str>) -> bool {
+    fn can_change_chain(&self, slot: &InsertPaths, chain: &str) -> bool {
         self.writer.writes_enabled && self.connection().is_some_and(|h| h.allows_writes())
             && !self.insert_change_pending(slot)
             && self.native_chain_id(slot) == Some(chain)
+    }
+
+    fn record_tap_layout(&self, slot: &InsertPaths, pre: bool) -> Option<Layout> {
+        let (0, channel @ 0..=99, _) = InsertPaths::input_slot(&slot.base)? else { return None };
+        let strip = self.topology_for_device(0)?.input(channel)?;
+        let path = strip.record_pre_effects();
+        let tap = self.property(&path)?;
+        if self.value("/NativeRecordTapSupported") != Some(&Value::Bool(true))
+            || self.value("/NativeChainSupported").is_some_and(|v| v != &Value::Bool(true))
+            || tap.meta.readonly || tap.meta.enabled == Some(false)
+            || !matches!(tap.meta.ty.as_deref(), None | Some("bool"))
+            || tap.value != Some(Value::Bool(pre)) || self.model.holds.contains_key(&path)
+        {
+            return None;
+        }
+        let stereo = match self.value(&strip.stereo()) {
+            Some(Value::Bool(s)) if *s == strip.is_stereo() => Some(*s),
+            None if !strip.is_stereo() => None,
+            _ => return None,
+        };
+        let mut slots = Vec::new();
+        let unison = strip.preamp.as_ref().map(|p| &p.unison).filter(|s| self.tree().has_node(&s.base));
+        for current in strip.inserts.iter().chain(unison) {
+            if current.index > 3 || self.model.changing_plugins.contains(&current.base) {
+                return None;
+            }
+            let load = if current != slot && self.vacant_insert(current) {
+                None
+            } else {
+                let id = self.owned_plugin_load(current)?;
+                Some(Load {
+                    id: id.into(),
+                    title: self.value(&current.effect_name())?.as_str()?.into(),
+                    instance: self.value(&current.effect_instance())?.as_i64()? as u64,
+                })
+            };
+            slots.push((current.base.clone(), load));
+        }
+        Some(Layout {
+            channel, stereo, io_type: strip.io_type.clone()?, sample_rate: self.value("/SampleRate").cloned(), slots,
+        })
+    }
+
+    /// The caller must name a live ordinary insert on the input leader.
+    /// True records before the ordinary inserts (MON), false after (REC). Unison is upstream of both.
+    pub fn can_change_record_tap(&self, slot: &InsertPaths, chain: &str, pre: bool) -> bool {
+        self.can_change_chain(slot, chain) && self.record_tap_layout(slot, !pre).is_some()
+    }
+
+    /// Send once. As for an insert assignment, success here only starts the
+    /// request. Use insert_change_pending and insert_change_error for the result.
+    pub fn change_record_tap(&mut self, slot: &InsertPaths, chain: &str, pre: bool) -> bool {
+        if !self.can_change_chain(slot, chain) {
+            return false;
+        }
+        let Some(layout) = self.record_tap_layout(slot, !pre) else { return false };
+        let Some(handle) = self.connection() else { return false };
+        let result = handle.request_record_tap(self.generation, layout.channel, chain, pre);
+        self.track_change(slot, chain, Target::RecordTap { pre, layout }, result)
+    }
+
+    /// None requires an explicitly vacant slot. Some requires the same owned load.
+    pub fn can_change_insert(&self, slot: &InsertPaths, chain: &str, expected_load: Option<&str>) -> bool {
+        self.can_change_chain(slot, chain)
             && self.property(&slot.effect_name()).is_some_and(|p| {
                 !p.meta.readonly && p.meta.enabled != Some(false) && p.meta.ty.as_deref() == Some("string")
             })
@@ -95,13 +197,21 @@ impl Store {
         {
             return false;
         }
-        let (Some(handle), Some(node)) = (self.connection(), input(slot)) else { return false };
-        match handle.request_insert_change(self.generation, &slot.effect_name(), chain, replace_load, title) {
+        let Some(handle) = self.connection() else { return false };
+        let result = handle.request_insert_change(self.generation, &slot.effect_name(), chain, replace_load, title);
+        let target = Target::Insert { replace_load: replace_load.map(str::to_owned), title: title.into() };
+        self.track_change(slot, chain, target, result)
+    }
+
+    fn track_change(
+        &mut self, slot: &InsertPaths, chain: &str, target: Target, result: super::Result<PendingReply>,
+    ) -> bool {
+        let Some(node) = input(slot) else { return false };
+        match result {
             Ok(reply) => {
                 self.insert_errors.remove(node);
                 self.insert_changes.insert(node.into(), Change {
-                    slot: slot.clone(), chain: chain.into(), replace_load: replace_load.map(str::to_owned),
-                    title: title.into(), phase: Phase::Sending(reply),
+                    slot: slot.clone(), chain: chain.into(), target, phase: Phase::Sending(reply),
                 });
                 self.model.revision += 1;
                 true
@@ -119,9 +229,7 @@ impl Store {
             let Phase::Sending(pending) = &change.phase else { continue };
             let Some(reply) = pending.try_take() else { continue };
             let error = match reply {
-                Ok(msg) if msg.path == format!("{}/value", change.slot.effect_name())
-                    && echoes_guards(&msg, &change.chain, change.replace_load.as_deref())
-                    && msg.data.as_ref().and_then(Json::as_str) == Some(change.title.as_str()) => None,
+                Ok(msg) if change.acknowledged(node, &msg) => None,
                 Ok(_) => Some("Insert result unknown (invalid acknowledgement)".into()),
                 Err(Error::Engine { message, .. }) => Some(message),
                 Err(e) => Some(format!("Insert result unknown ({e})")),
@@ -138,14 +246,16 @@ impl Store {
     }
 
     pub(super) fn finish_insert_change(&mut self, node: &str, refreshed: bool) {
-        let Some(Change { slot, chain, replace_load, title, phase: Phase::Reading { error, .. } }) =
+        let Some(Change { slot, chain, target, phase: Phase::Reading { error, .. } }) =
             self.insert_changes.remove(node) else { return };
         let confirmed = refreshed && self.native_chain_id(&slot).is_some_and(|id| id != chain)
-            && if title.is_empty() {
-                self.vacant_insert(&slot)
-            } else {
-                self.owned_plugin_load(&slot).is_some_and(|id| Some(id) != replace_load.as_deref())
-                    && self.value(&slot.effect_name()).and_then(Value::as_str) == Some(title.as_str())
+            && match target {
+                Target::RecordTap { pre, layout } => self.record_tap_layout(&slot, pre) == Some(layout),
+                Target::Insert { title, .. } if title.is_empty() => self.vacant_insert(&slot),
+                Target::Insert { replace_load, title } => {
+                    self.owned_plugin_load(&slot).is_some_and(|id| Some(id) != replace_load.as_deref())
+                        && self.value(&slot.effect_name()).and_then(Value::as_str) == Some(title.as_str())
+                }
             };
         // Retirement can fail after commit. Keep the error AND the fresh tree.
         if let Some(message) = error.or_else(|| (!confirmed).then(|| "Insert result unknown (check the current chain)".into())) {
@@ -208,6 +318,154 @@ mod tests {
         wait(|| { store.drain(); store.status() == &Status::Live });
         let slot = store.topology().input(0).unwrap().insert(0).unwrap().clone();
         (server, store, slot)
+    }
+
+    const TAP: &str = "/devices/0/inputs/0/RecordPreEffects";
+    const LAST: &str = "/devices/0/inputs/0/effects/3";
+    const NEXT: &str = "dddddddddddddddddddddddddddddddd";
+
+    fn tap_tree() -> Tree {
+        let mut initial = tree(true);
+        initial.set_value("/NativeRecordTapSupported", true.into());
+        initial.set_value("/NativeChainSupported", true.into());
+        initial.set_property(TAP, crate::Property::from_json(&json!({"type":"bool","value":true})));
+        initial.set_value(&format!("{INPUT}/Stereo"), false.into());
+        let first = &format!("{INPUT}/effects/0");
+        initial.insert_node(&tree(false).node_json(first), &format!("{INPUT}/effects/1"));
+        initial.insert_node(&initial.node_json(first), LAST);
+        initial.set_value(&format!("{LAST}/PluginLoadId"), "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into());
+        initial.set_value(&format!("{LAST}/EffectInstance"), 101.into());
+        initial
+    }
+
+    #[test]
+    fn tap_moves_a_sparse_chain_in_both_directions_and_shares_the_input_lock() {
+        let mut initial = tap_tree();
+        initial.set_value(&format!("{INPUT}/Stereo"), true.into());
+        initial.set_value("/devices/0/inputs/1/Stereo", true.into());
+        initial.set_value("/devices/0/inputs/1/Active", false.into());
+        let (server, mut store, first) = live_with_tree(initial, false);
+        let last = InsertPaths::from_slot(LAST);
+        store.set_writes_enabled(true);
+        for (i, chain, next, pre) in [(1, LOADED, NEXT, false), (2, NEXT, EMPTY, true)] {
+            assert!(store.can_change_record_tap(&last, chain, pre));
+            assert!(store.change_record_tap(&last, chain, pre));
+            assert_eq!(store.value(TAP), Some(&Value::Bool(!pre)));
+            assert!(store.insert_change_pending(&first));
+            assert!(!store.change_insert(&first, chain, Some(LOAD), ""));
+            assert!(!store.change_record_tap(&first, chain, pre));
+            wait(|| server.raw_write_commands().len() == i);
+            let request = &server.raw_write_commands()[i - 1];
+            assert!(request.starts_with(&format!("set {TAP}/value?if_chain={chain}&func_id=")));
+            assert!(request.ends_with(&format!(" {pre}")));
+            let mut fresh = server.current_tree();
+            fresh.set_value(&format!("{INPUT}/NativeChainId"), next.into());
+            server.set_node(INPUT, &fresh.node_json(INPUT));
+            wait(|| { store.drain(); !store.insert_change_pending(&first) });
+            assert_eq!(store.insert_change_error(&first), None);
+            assert_eq!(store.value(TAP), Some(&Value::Bool(pre)));
+            assert_eq!(store.native_chain_id(&last), Some(next));
+        }
+        assert_eq!(server.raw_write_commands().len(), 2);
+    }
+
+    #[test]
+    fn tap_requires_a_live_owned_slot_and_a_known_writable_destination() {
+        let (server, mut store, slot) = live_with_tree(tap_tree(), false);
+        assert!(!store.change_record_tap(&slot, LOADED, false));
+        store.set_writes_enabled(true);
+        assert!(store.can_change_record_tap(&slot, LOADED, false));
+        assert!(!store.change_record_tap(&slot, EMPTY, false));
+        assert!(!store.change_record_tap(&slot, LOADED, true));
+        for path in ["effects/1", "effects/2", "preamps/0/effects/0"] {
+            assert!(!store.change_record_tap(&InsertPaths::from_slot(format!("{INPUT}/{path}")), LOADED, false));
+        }
+        for metadata in [
+            json!({"value":true, "readonly":true}), json!({"value":true, "enabled":false}),
+            json!({"value":true, "type":"int"}), json!({"value":1}), json!({}),
+        ] {
+            store.model.tree.set_property(TAP, crate::Property::from_json(&metadata));
+            assert!(!store.change_record_tap(&slot, LOADED, false));
+        }
+        store.model.tree.set_value(TAP, true.into());
+        for (key, bad) in [
+            ("/NativeRecordTapSupported".into(), false.into()), ("/NativeRecordTapSupported".into(), 1.into()),
+            (format!("{INPUT}/Active"), false.into()), (format!("{LAST}/Status"), "Loading".into()),
+            (format!("{LAST}/PluginLoadId"), "".into()), (format!("{LAST}/EffectInstance"), 0.into()),
+        ] {
+            let old = store.value(&key).unwrap().clone();
+            store.model.tree.set_value(&key, bad);
+            assert!(!store.change_record_tap(&slot, LOADED, false));
+            store.model.tree.set_value(&key, old);
+        }
+        assert!(store.can_change_record_tap(&slot, LOADED, false));
+        store.disconnect();
+        assert!(!store.change_record_tap(&slot, LOADED, false));
+        assert!(server.raw_write_commands().is_empty());
+    }
+
+    #[test]
+    fn tap_requires_the_exact_bool_guard_and_path_in_the_receipt() {
+        let (_server, mut store, slot) = live_with_tree(tap_tree(), false);
+        store.set_writes_enabled(true);
+        assert!(store.change_record_tap(&slot, LOADED, false));
+        let change = &store.insert_changes[INPUT];
+        let good = json!({"path":format!("{TAP}/value"),"parameters":{"if_chain":LOADED,"func_id":3},"data":false});
+        assert!(change.acknowledged(INPUT, &crate::Message::from_json(good.clone()).unwrap()));
+        for (key, value) in [
+            ("path", json!(TAP)), ("parameters", json!({"if_chain":NEXT})),
+            ("parameters", json!({"if_chain":LOADED,"if_plugin":LOAD})),
+            ("data", json!(true)), ("data", json!(0)), ("data", json!("false")),
+        ] {
+            let mut msg = good.clone();
+            msg[key] = value;
+            assert!(!change.acknowledged(INPUT, &crate::Message::from_json(msg).unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_tap_push_cannot_complete_a_partial_readback() {
+        let (server, mut store, slot) = live_with_tree(tap_tree(), false);
+        store.set_writes_enabled(true);
+        assert!(store.change_record_tap(&slot, LOADED, false));
+        wait(|| { store.poll_insert_changes(); store.checking_insert(INPUT, store.revision()) });
+        let sent = store.revision();
+        let mut partial = server.current_tree().node_json(INPUT);
+        partial["properties"]["NativeChainId"]["value"] = json!(NEXT);
+        partial["properties"].as_object_mut().unwrap().remove("RecordPreEffects");
+        server.set_node(INPUT, &partial);
+        store.apply([(TAP.into(), false.into())]);
+        assert!(!store.apply_subtree(INPUT, sent, &partial));
+        wait(|| { store.drain(); !store.insert_change_pending(&slot) });
+        assert!(store.insert_change_error(&slot).is_some());
+        assert_eq!(server.raw_write_commands().len(), 1);
+    }
+
+    #[test]
+    fn tap_requires_a_new_revision_requested_mode_and_unchanged_layout_on_readback() {
+        for (key, value) in [
+            ("NativeChainId", LOADED.into()), ("RecordPreEffects", true.into()), ("RecordPreEffects", 0.into()),
+            ("effects/0/PluginLoadId", EMPTY.into()), ("effects/3/EffectInstance", 102.into()),
+            ("effects/3/EffectName", "Other".into()), ("IOType", "Mic".into()), ("Stereo", true.into()),
+            ("effects/1", Value::Null), ("effects/2", Value::Null),
+        ] {
+            let (server, mut store, slot) = live_with_tree(tap_tree(), false);
+            store.set_writes_enabled(true);
+            assert!(store.change_record_tap(&slot, LOADED, false));
+            wait(|| !server.raw_write_commands().is_empty());
+            let mut next = server.current_tree();
+            next.set_value(&format!("{INPUT}/NativeChainId"), NEXT.into());
+            let path = format!("{INPUT}/{key}");
+            if value == Value::Null {
+                next.insert_node(&next.node_json(LAST), &path);
+            } else {
+                next.set_value(&path, value);
+            }
+            server.set_node(INPUT, &next.node_json(INPUT));
+            wait(|| { store.drain(); !store.insert_change_pending(&slot) });
+            assert!(store.insert_change_error(&slot).is_some(), "{key}");
+            assert_eq!(server.raw_write_commands().len(), 1);
+        }
     }
 
     #[test]

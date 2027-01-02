@@ -1116,7 +1116,7 @@ impl Store {
         }
         let Some(root) = msg.data else { return };
         let tree = Tree::from_node(&root);
-        let optional = ["/NativeReplacementSupported", "/NativeUnisonSupported",
+        let optional = ["/NativeReplacementSupported", "/NativeRecordTapSupported", "/NativeUnisonSupported",
                         "/NativeDelayCompSupported", "/NativeMonoOnly"];
         for path in HOST_LIMITS.into_iter().chain(optional) {
             if !self.model.tree.has_property(path) && let Some(prop) = tree.property(path) {
@@ -1215,6 +1215,8 @@ impl Store {
             let (parent, name) = path::split(p);
             self.path_revision(p) > sent
                 && (METADATA_TRIGGERS.contains(&name)
+                    // A newer push must not supply the tap missing from a guarded readback.
+                    || (name == "RecordPreEffects" && self.checking_insert(node, sent))
                     || (name == "Status" && before.contains_key(&path::join(parent, "EffectName"))))
         }) {
             self.refresh_due.entry(node.to_owned()).or_insert_with(Instant::now);
