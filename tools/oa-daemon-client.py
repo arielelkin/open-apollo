@@ -31,7 +31,8 @@ with an absolute dB value from -96 to 0 in half-dB steps, or use mute,
 dim or mono with on or off.
 With preamp controls enabled, use --set-gain CHANNEL DB with an absolute gain
 from 10 to 65 dB in whole-dB steps on the channel's current source. Use
---set-preamp CHANNEL lowcut|phase on|off to request a preamp switch setting.
+--set-preamp CHANNEL lowcut|phase|pad on|off for a switch setting or
+--set-preamp CHANNEL source mic|line for the rear input source.
 
 The daemon speaks NUL-terminated messages: commands are text
 ("set <path> <value>"), replies and pushes are JSON {"path":..., "data":...}.
@@ -379,7 +380,12 @@ OUTPUT_FIELDS = {
     "dim": ("MON dim", "Monitor", "DimOn", "bool"),
     "mono": ("MON mono", "Monitor", "MixToMono", "bool"),
 }
-PREAMP_SWITCHES = {"lowcut": ("LowCut", "low cut"), "phase": ("Phase", "phase")}
+PREAMP_FIELDS = {
+    "lowcut": ("LowCut", "low cut"),
+    "phase": ("Phase", "phase"),
+    "source": ("IOType", "source"),
+    "pad": ("Pad", "PAD"),
+}
 PANEL_EDIT_OPTIONS = ("--mute", "--set-output", "--set-gain", "--set-preamp")
 OUTPUT_WINDOW_NS = 2_000_000_000
 OUTPUT_QUEUE_NS = 500_000_000
@@ -620,7 +626,7 @@ def cmd_engine_output(conn, args):
         label = f"Input {key[4:]} gain"
     elif args.set_preamp:
         channel, field, _ = args.set_preamp[0]
-        label = f"Input {channel} {PREAMP_SWITCHES[field][1]}"
+        label = f"Input {channel} {PREAMP_FIELDS[field][1]}"
     else:
         label = OUTPUT_FIELDS[key][0]
     result = "unavailable"
@@ -650,7 +656,7 @@ def cmd_engine_output(conn, args):
         remaining = engine_remaining(args)
         conn.sock.settimeout(engine_remaining(args, dispatch=True, since=started))
         result = "unknown"
-        reply = request(conn, "set", path + "?" + query, remaining, show(target), tagged_errors_only=True)
+        reply = request(conn, "set", path + "?" + query, remaining, json.dumps(target), tagged_errors_only=True)
         engine_remaining(args)
         if not reply:
             raise ValueError("missing receipt")
@@ -714,23 +720,29 @@ def preamp_snapshot(tree, values, eligible):
         props = preamps.get("0", {}).get("properties", {})
         path = preamp + "/Gain/value"
         prop = props.get("Gain", {})
-        source = values.get(base + "/IOType/value")
+        source_path = base + "/IOType/value"
+        source = values.get(source_path)
         if (prop.get("type") != "float" or prop.get("readonly") is not True or path not in values
                 or io.get("type") != "string" or io.get("readonly") is not True
                 or source not in ("Line", "Mic")):
             raise ValueError("missing marked physical preamp readback")
         lane = [key]
-        for field, (prop_name, _) in PREAMP_SWITCHES.items():
-            prop = props.get(prop_name, {})
+        for field, (prop_name, _) in PREAMP_FIELDS.items():
+            prop = io if field == "source" else props.get(prop_name, {})
             if "panel_action" not in prop:
+                continue
+            action = f"{field}{channel}"
+            lane.append(action)
+            if field == "source":
+                readings[action] = (source_path, source)
                 continue
             switch_path = f"{preamp}/{prop_name}/value"
             value = values.get(switch_path)
             if prop.get("type") != "bool" or prop.get("readonly") is not True or type(value) is not bool:
                 raise ValueError("missing marked physical preamp switch readback")
-            switch_key = f"{field}{channel}"
-            lane.append(switch_key)
-            readings[switch_key] = (switch_path, value)
+            if field == "pad" and action in eligible_keys and source != "Mic":
+                raise ValueError("PAD requires a Mic source")
+            readings[action] = (switch_path, value)
         offered = bool(eligible_keys.intersection(lane))
         readings[key] = (path, gain_db(values[path], allow_zero=source == "Line" or not offered))
         reported = preamp + "/HiZ/value" in values
@@ -759,7 +771,7 @@ def output_snapshot(snapshot):
             or grant.get("panel_backend") != "engine-v1"
             or grant.get("panel_control") is not True or grant.get("readonly") is not True
             or not re.fullmatch(r"(?:[0-9a-f]{32}(?:" + OUTPUT_GRANT + "|" + MIXER_GRANT
-                                + r"(?: (?:gain|lowcut|phase)[1-9][0-9]*)*))?", grant["value"])):
+                                + r"(?: (?:gain|lowcut|phase|source|pad)[1-9][0-9]*)*))?", grant["value"])):
         raise ValueError("invalid output offer")
     nonce, _, offer = grant["value"].partition(" ")
     profile, *keys = offer.split(" ")
@@ -814,7 +826,17 @@ def confirm_output(snapshots, offer, key, target, successor):
     expected = before.copy()
     expected[key] = (before[key][0], target)
     confirmation = output_snapshot(next(snapshots))
-    if (confirmation != (successor, expected, sources, eligible_preamps)
+    # Each snapshot already checks canonical grant order and uniqueness.
+    changed = set(eligible_preamps).symmetric_difference(confirmation[3])
+    if key.startswith("source"):
+        channel = int(key[6:])
+        sources = sources.copy()
+        sources[channel] = (target, *sources[channel][1:])
+        changed.discard(f"pad{channel}")
+    elif key.startswith("gain") or key in ("level", "mute", "dim", "mono"):
+        # A gain or MON edit can cross the owner's relay eligibility boundary.
+        changed = {action for action in changed if not action.startswith(("source", "pad"))}
+    if (changed or confirmation[:3] != (successor, expected, sources)
             or output_snapshot(next(snapshots)) != confirmation):
         raise ValueError("output readback changed or did not match the receipt")
     return confirmation[1][key][1]
@@ -864,7 +886,12 @@ def report_output(args, label, result, observed):
         print("MON mute confirmed on. HP remains live.")
     elif result == "confirmed" and not args.json:
         value, = observed.values()
-        setting = f"{value:g} dB" if type(value) is not bool else ("on" if value else "off")
+        if isinstance(value, str):
+            setting = value
+        elif type(value) is bool:
+            setting = "on" if value else "off"
+        else:
+            setting = f"{value:g} dB"
         print(f"{label} confirmed {setting}.")
     return int(result != "confirmed")
 
@@ -1004,7 +1031,7 @@ def main(argv=None) -> int:
     action.add_argument("--set-gain", action="append", nargs=2, metavar=("CHANNEL", "DB"),
                         help="set the numbered input on its current source from 10 to 65 dB in whole-dB steps")
     action.add_argument("--set-preamp", action="append", nargs=3, metavar=("CHANNEL", "FIELD", "VALUE"),
-                        help="set lowcut or phase on/off on the numbered input")
+                        help="set source mic/line or lowcut, phase or pad on/off on the numbered input")
     args = p.parse_args(argv)
     args.engine_edit = args.verb == "panel" and bool(args.mute or args.set_output or args.set_gain or args.set_preamp)
     if args.engine_socket is not None:
@@ -1052,12 +1079,17 @@ def main(argv=None) -> int:
         channel, field, value = args.set_preamp[0]
         if not re.fullmatch(r"[1-9][0-9]*", channel):
             p.error("expected a positive channel number")
-        if field not in PREAMP_SWITCHES:
-            p.error("expected lowcut or phase")
-        if value not in ("on", "off"):
-            p.error("expected on or off")
+        if field not in PREAMP_FIELDS:
+            p.error("expected lowcut, phase, source or pad")
+        if field == "source":
+            if value not in ("mic", "line"):
+                p.error("expected mic or line")
+            args.panel_target = value.capitalize()
+        else:
+            if value not in ("on", "off"):
+                p.error("expected on or off")
+            args.panel_target = value == "on"
         args.panel_key = field + channel
-        args.panel_target = value == "on"
     if args.verb == "panel" and args.set_output:
         if len(args.set_output) != 1:
             p.error("expected a single --set-output action")
