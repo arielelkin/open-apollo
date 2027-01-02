@@ -11,7 +11,7 @@ from plugin_transactions import PluginTransactions, Outcome
 from state_tree import StateTree
 from helper_tree import HelperTree
 from synthetic_native import FIELD
-from synthetic_native_chain import Composition, Driver, Source, compose, slot
+from synthetic_native_chain import Driver, Source, compose, slot
 
 
 def model(maximum=4):
@@ -530,32 +530,135 @@ def test_plain_input_rejoins_its_configured_group_when_last_effect_removed():
 
 
 
-class StagedComposition(Composition):
-    """A startup over one command page: created staged, nothing routes it on its own."""
-    needs_staging = True
+def staged_model(start_staged, compensation=False):
+    from native_chain_composer import ComposedChain
 
-    def stage_bundle(self):
-        return dict(create_arguments=dict(self.create_arguments(), stage=True), initialize_chunks=())
+    state, helper, driver, backend, tx = delay_model() if compensation else model()
+    original = backend.composer
 
+    def staged(providers, **kwargs):
+        composed = original(providers, **kwargs)
+        if not any(p.name == 'second' for p in providers):
+            return composed
+        # Exercise the real page splitter. CREATE and the first SERVICE each fill
+        # a page, with the retained controls and delays only in the final SERVICE.
+        arguments = composed.create_arguments()
+        pages = tuple(word for value in (1, 2) for _ in range(254)
+                      for word in (0x00140004, 10 << 24 | 7, 0, value))
+        arguments['commands'] = pages + arguments['commands']
+        return ComposedChain(arguments, composed.effects, (), composed.observations + ((10, 7, (2,)),))
 
-def staged_model(start_staged):
-    state, helper, driver, backend, tx = model()
-    backend.composer = lambda providers, **kw: (StagedComposition if any(p.name == 'second' for p in providers)
-                                                else Composition)(providers, kw['channels'], kw['slots'])
+    backend.composer = staged
     backend.start_staged = start_staged
     return state, helper, driver, backend, tx
 
 
-def test_a_staged_chain_on_an_empty_input_is_started_by_the_driver():
-    state, helper, driver, backend, tx = staged_model(True)
+@pytest.mark.parametrize('compensation', [False, True])
+def test_staged_rebuild_initializes_every_page_before_readback_and_swap(compensation):
+    _, _, driver, backend, tx = staged_model(False, compensation)
+    assert tx.load(slot(0), 'first').committed
+    assert tx.load(slot(1), 'second').committed
+    assert tx.control(slot(1), FIELD, .71).committed
+    old = backend._leases[slot(1)]
+    driver.calls.clear()
+    if compensation:
+        assert backend.set_compensation('Long').status is Outcome.CONFIRMED
+        assert driver.strips.record == (1000,)*4
+    else:
+        assert tx.unload(slot(0)).committed
+    new = backend._leases[slot(1)]
+    native = new.native.handle
+    assert new.loaded.handle == old.loaded.handle
+    assert set(driver.memory) == driver.active == {native}
+    assert driver.memory[native][new.provider.base_row, 0] == 71
+    calls = [call for call in driver.calls if call[0] != 'strips']
+    assert calls[0] == ('create', native, True, True)
+    assert [call[0] for call in calls[1:5]] == ['write', 'write', 'write', 'read']
+    assert [call[2][3] for call in calls[1:3]] == [1, 2]
+    assert ('swap', old.native.handle, native) in calls
+    assert calls[-1] == ('destroy', old.native.handle)
+
+
+@pytest.mark.parametrize('compensation', [False, True])
+@pytest.mark.parametrize('uncertain', [False, True])
+def test_staged_rebuild_handles_missing_or_unconfirmed_last_write(compensation, uncertain):
+    _, _, driver, backend, tx = staged_model(False, compensation)
+    if compensation:
+        assert tx.load(slot(0, 0), 'first').committed  # another candidate precedes the staged one
+    assert tx.load(slot(0), 'first').committed
+    assert tx.load(slot(1), 'second').committed
+    previous, active = dict(backend._leases), set(driver.active)
+    driver.calls.clear()
+    service, interrupted = driver.service, []
+
+    def interrupt_last_page(native, *, writes=(), read=None):
+        if writes and driver.memory[native.handle].get((10, 7)) == 2:
+            interrupted.append(native.handle)
+            if uncertain:
+                raise OSError(errno.EIO, 'unconfirmed final page')
+            return ()  # reported success but the values will be missing at readback
+        return service(native, writes=writes, read=read)
+
+    driver.service = interrupt_last_page
+    if compensation:
+        result = backend.set_compensation('Long')
+        assert result.status is (Outcome.INDETERMINATE if uncertain else Outcome.FAILED)
+        assert backend.compensation_setting == 'Medium' and driver.strips.record == (200,)*4
+    else:
+        result = tx.unload(slot(0))
+        assert not result.committed and result.quarantined is uncertain
+    assert len(interrupted) == 1 and not active.intersection(interrupted)
+    assert driver.active == active and backend._leases == previous
+    assert not any(c[0] in ('swap', 'start') for c in driver.calls)
+    if uncertain:
+        assert not driver.valid and not backend.publisher.connected
+        assert not any(c[0] == 'destroy' for c in driver.calls)
+    else:
+        assert driver.valid and set(driver.memory) == active
+        assert not backend._pending and not backend._compensating
+
+
+def test_malformed_late_page_rejects_entire_compensation_plan_before_io(monkeypatch):
+    from native_chain_composer import ComposedChain
+
+    _, _, driver, backend, tx = staged_model(True, compensation=True)
+    assert tx.load(slot(0, 0), 'first').committed
     assert tx.load(slot(0), 'second').committed
+    stage = ComposedChain.stage_bundle
+
+    def truncated(chain):
+        bundle = stage(chain)
+        bundle['initialize_chunks'] += ((0x00140005, 10 << 24, 0, 1),)
+        return bundle
+
+    monkeypatch.setattr(ComposedChain, 'stage_bundle', truncated)
+    driver.calls.clear()
+    assert backend.set_compensation('Long').status is Outcome.FAILED
+    assert not driver.calls and driver.valid and not backend._compensating
+
+
+@pytest.mark.parametrize('compensation', [False, True])
+def test_a_staged_chain_on_an_empty_input_is_started_by_the_driver(monkeypatch, compensation):
+    from native_chain_composer import ComposedChain
+
+    stage, bundles = ComposedChain.stage_bundle, []
+
+    def record_bundle(chain):
+        bundles.append(chain)
+        return stage(chain)
+
+    monkeypatch.setattr(ComposedChain, 'stage_bundle', record_bundle)
+    state, helper, driver, backend, tx = staged_model(True, compensation)
+    assert tx.load(slot(0), 'second').committed
+    assert len(bundles) == 1
     create = next(c for c in driver.calls if c[0] == 'create')
     assert create[2] is True and create[3] is True            # staged, and still a chain
     assert ('start', create[1]) in driver.calls and create[1] in driver.active
 
 
-def test_an_old_driver_refuses_a_staged_load_instead_of_a_silent_plugin():
-    state, helper, driver, backend, tx = staged_model(False)
+@pytest.mark.parametrize('compensation', [False, True])
+def test_an_old_driver_refuses_a_staged_load_instead_of_a_silent_plugin(compensation):
+    state, helper, driver, backend, tx = staged_model(False, compensation)
     result = tx.load(slot(0), 'second')
     assert not result.committed and not result.quarantined and 'update the driver' in result.detail
     assert not driver.active and not any(c[0] == 'create' for c in driver.calls)

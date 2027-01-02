@@ -7,7 +7,8 @@ from plugin_native_chain import NativeChainBackend
 from plugin_transactions import PluginTransactions
 from test_plugin_driver import Ioctl, create
 from test_plugin_native import FIELD
-from test_plugin_native_chain import Composition, Source, model, slot
+from synthetic_native_chain import Composition, Source, slot
+from test_plugin_native_chain import model
 
 
 PREAMP = '/devices/0/inputs/2/preamps/0/effects/0'

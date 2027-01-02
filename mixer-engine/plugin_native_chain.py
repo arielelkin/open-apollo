@@ -10,7 +10,7 @@ import logging
 import re
 
 from plugin_driver import START_REFUSALS, SWAP_REFUSALS
-from native_carrier import DSP_INPUTS, VIRTUAL_INPUTS, input_pair
+from native_carrier import DSP_INPUTS, MAX_COMMAND_WORDS, VIRTUAL_INPUTS, blocks, input_pair
 from plugin_native import NativePluginBackend, _Lease
 from plugin_delay import InputLatency, plan_compensation
 from plugin_publication import LoadedPlugin, OwnedHandle
@@ -41,6 +41,12 @@ class _Chain:
     leases: dict
     sources: dict
     composed: object = None
+
+
+@dataclass(frozen=True)
+class _Startup:
+    arguments: dict
+    chunks: tuple
 
 
 @dataclass
@@ -204,10 +210,9 @@ class NativeChainBackend(NativePluginBackend):
             # All recipe/metadata checks happen before any device operation.
             for channels, previous in self._chains.items():
                 sources = copy.deepcopy(previous.sources)
-                composed, arguments, ordered = self._compose(sources, channels, by_channels[channels])
+                composed, startup, ordered = self._compose(sources, channels, by_channels[channels])
                 retained = self._retained(composed, ordered, previous, None)
-                arguments['stage'] = True
-                prepared.append((previous, sources, composed, arguments, ordered, retained))
+                prepared.append((previous, sources, composed, startup, ordered, retained))
         except Exception:
             log.exception('native chain: compensation policy %r refused', setting)
             return CompensationOutcome(Outcome.FAILED, setting, detail='Compensation policy validation failed')
@@ -216,11 +221,11 @@ class NativeChainBackend(NativePluginBackend):
         self._compensation_transition = candidates
         try:
             strips_before = self._compensation_io(self.driver.strip_delays)
-            for previous, sources, composed, arguments, ordered, retained in prepared:
-                native = self._compensation_io(self.driver.create, **arguments)
-                candidate = self._compensation_io(self._candidate, native, composed, sources, ordered, previous, None, 0, retained)
+            for previous, sources, composed, startup, ordered, retained in prepared:
+                candidate = self._compensation_io(self._create_candidate, startup, composed, sources,
+                                                  ordered, previous, None, 0, retained)
                 candidates.append((previous, candidate))
-                self._observe(native, composed.observations)
+                self._observe(candidate.native, composed.observations)
             record, monitor, capacity = [0]*4, [0]*4, [0]*4
             for item in inputs:
                 for channel in item.channels:
@@ -306,35 +311,21 @@ class NativeChainBackend(NativePluginBackend):
             if key not in prospective:
                 continue
             providers = copy.deepcopy(prospective[key])
-            composed, arguments, ordered = self._compose(providers, key, planned[key],
-                                                         self._record_pre(key, record_pre))
-            if composed.needs_staging and not previous[key] and not self.start_staged:
-                raise ValueError('this chain needs a driver that can start a staged chain '
-                                 '(UA_FEAT2_PLUGIN_START_STAGED): update the driver')
+            composed, startup, ordered = self._compose(providers, key, planned[key],
+                                                       self._record_pre(key, record_pre))
             retained = self._retained(composed, ordered, previous[key], slot if key == channels else None)
-            if previous[key]:
-                arguments['stage'] = True
-            recipes[key] = providers, composed, arguments, ordered, retained
+            recipes[key] = providers, composed, startup, ordered, retained
         return _BatchChange(slot, channels, previous, recipes, inputs)
 
     def _allocate_batch(self, change, serial):
         self._pending[change.channels] = change
         try:
             change.strips_before = self._compensation_io(self.driver.strip_delays)
-            for key, (sources, composed, arguments, ordered, retained) in change.recipes.items():
-                stage = composed.stage_bundle() if composed.needs_staging else None
-                # The staged recipe is the same chain: keep its chain/Unison flags.
-                create_arguments = (dict(stage['create_arguments'], **{k: arguments[k] for k in ('chain', 'unison')
-                                                                         if k in arguments})
-                                    if stage is not None else arguments)
-                native = self._compensation_io(self.driver.create, **create_arguments)
-                if stage is not None:
-                    for writes in stage['initialize_chunks']:
-                        self._compensation_io(self.driver.service, native, writes=writes)
-                candidate = self._compensation_io(self._candidate, native, composed, sources, ordered,
+            for key, (sources, composed, startup, ordered, retained) in change.recipes.items():
+                candidate = self._compensation_io(self._create_candidate, startup, composed, sources, ordered,
                     change.previous[key], change.slot if key == change.channels else None, serial, retained)
                 change.candidates[key] = candidate
-                self._observe(native, composed.observations)
+                self._observe(candidate.native, composed.observations)
         except ValueError as error:
             log.warning('native chain: allocation refused on %s: %s', change.slot, error)
             return Outcome.FAILED
@@ -656,8 +647,28 @@ class NativeChainBackend(NativePluginBackend):
             self.publisher.validate(view.initial(OwnedHandle(
                 1, self.publisher.owner, self.publisher.generation)))
         self._validate_observations(composed.observations)
-        arguments = (composed.stage_bundle()['create_arguments'] if composed.needs_staging
-                     else composed.create_arguments())
+        # Keep CREATE and every later page from one bundle. Plan the entire
+        # startup before any chain in a batch can reach the driver.
+        chunks = ()
+        if composed.needs_staging:
+            if channels not in self._chains and not self.start_staged:
+                raise ValueError('this chain needs a driver that can start a staged chain '
+                                 '(UA_FEAT2_PLUGIN_START_STAGED): update the driver')
+            stage = composed.stage_bundle()
+            arguments = dict(stage['create_arguments'])
+            if arguments.get('stage') is not True:
+                raise ValueError('inactive staged creation required')
+            arguments['commands'] = tuple(arguments['commands'])
+            chunks = tuple(tuple(chunk) for chunk in stage['initialize_chunks'])
+            for page in (arguments['commands'], *chunks):
+                if (not 4 <= len(page) <= MAX_COMMAND_WORDS
+                        or any(type(word) is not int or not 0 <= word <= 0xffffffff
+                               for block in blocks(page) for word in block)):
+                    raise ValueError('bounded staged WRITE page required')
+        else:
+            arguments = composed.create_arguments()
+            if channels in self._chains:
+                arguments['stage'] = True
         if (tuple(arguments.get('input_pair', ())) != input_pair(channels)
                 or type(arguments.get('dsp')) is not int or not 0 <= arguments['dsp'] < 8):
             raise ValueError('composer physical layout differs')
@@ -666,7 +677,7 @@ class NativeChainBackend(NativePluginBackend):
             if not self.unison:
                 raise ValueError('Unison header is unsupported')
             arguments['unison'] = True
-        return composed, arguments, ordered
+        return composed, _Startup(arguments, chunks), ordered
 
     def _retained(self, composed, ordered, previous, changed_slot):
         """Check regenerated encoder metadata against both current public views."""
@@ -697,9 +708,12 @@ class NativeChainBackend(NativePluginBackend):
             retained[slot] = loaded
         return retained
 
-    def _candidate(self, native, composed, sources, ordered, previous, changed_slot, serial, retained):
+    def _create_candidate(self, startup, composed, sources, ordered, previous, changed_slot, serial, retained):
+        native = self.driver.create(**startup.arguments)
         if type(native.handle) is not int or not 0 < native.handle <= 0xffffffff:
             raise ValueError('bounded native instance identity required')
+        for writes in startup.chunks:
+            self.driver.service(native, writes=writes)
         leases = {}
         for slot, view in zip(ordered, composed.effects):
             if previous and slot in previous.leases and slot != changed_slot:
@@ -764,39 +778,26 @@ class NativeChainBackend(NativePluginBackend):
             sources[slot] = source
             if self.compensation_supported:
                 return self._prepare_compensated(slot, channels, sources, old)
-            composed, arguments, ordered = self._compose(sources, channels)
+            composed, startup, ordered = self._compose(sources, channels)
             retained = self._retained(composed, ordered, previous, slot)
-            chunks = ()
-            if composed.needs_staging:
-                if not previous and not self.start_staged:
-                    raise ValueError('this chain needs a driver that can start a staged chain '
-                                     '(UA_FEAT2_PLUGIN_START_STAGED): update the driver')
-                stage = composed.stage_bundle()
-                arguments = dict(stage['create_arguments'], **{k: arguments[k] for k in ('chain', 'unison')
-                                                                if k in arguments})
-                chunks = stage['initialize_chunks']
-            elif previous:
-                arguments['stage'] = True
             self._serial += 1
         except Exception as error:
             log.warning('native chain: load on %s refused: %s', slot, error)
             return PrepareOutcome(Outcome.FAILED, detail='Native chain validation failed'
                                   + (f': {error}' if isinstance(error, ValueError) else ''))
         try:
-            native = self.driver.create(**arguments)
-            for writes in chunks:
-                self.driver.service(native, writes=writes)
-            candidate = self._candidate(native, composed, sources, ordered, previous, slot, self._serial, retained)
+            candidate = self._create_candidate(startup, composed, sources, ordered, previous,
+                                               slot, self._serial, retained)
         except Exception:
             self.invalidate()
             return PrepareOutcome(Outcome.INDETERMINATE, detail='Native chain CREATE unconfirmed')
         change = _Change(slot, previous, candidate)
-        change.start_staged = bool(chunks or composed.needs_staging) and not previous
+        change.start_staged = composed.needs_staging and not previous
         self._pending[channels] = change
         prepared = PreparedPlugin(change, candidate.leases[slot].loaded,
                                   old.loaded.handle if old else None)
         try:
-            self._observe(native, composed.observations)
+            self._observe(candidate.native, composed.observations)
         except Exception:
             return PrepareOutcome(Outcome.FAILED, prepared, 'Native chain initial readback unconfirmed')
         return PrepareOutcome(Outcome.CONFIRMED, prepared)
@@ -888,18 +889,17 @@ class NativeChainBackend(NativePluginBackend):
             return RetireOutcome(Outcome.CONFIRMED, handle, retired=True)
         try:
             sources = copy.deepcopy({p: source for p, source in previous.sources.items() if p != slot})
-            composed, arguments, ordered = self._compose(sources, previous.channels)
+            composed, startup, ordered = self._compose(sources, previous.channels)
             retained = self._retained(composed, ordered, previous, None)
-            arguments['stage'] = True
         except Exception:
             return RetireOutcome(Outcome.FAILED, handle, previous_retained=True,
                                  detail='Surviving chain validation failed')
         try:
-            native = self.driver.create(**arguments)
-            candidate = self._candidate(native, composed, sources, ordered, previous, None, 0, retained)
+            candidate = self._create_candidate(startup, composed, sources, ordered, previous, None, 0, retained)
         except Exception:
             self.invalidate()
             return RetireOutcome(Outcome.INDETERMINATE, handle)
+        native = candidate.native
         try:
             self._observe(native, composed.observations)
         except Exception:
