@@ -844,6 +844,9 @@ impl App {
     // panning or resizing, even a stationary pointer could change the level.
     fn view_changed(&mut self) {
         self.cancel_panel_drag();
+        if self.source.uses_panel() {
+            self.overlays.invalidate_modal_geometry();
+        }
         self.changed();
     }
 

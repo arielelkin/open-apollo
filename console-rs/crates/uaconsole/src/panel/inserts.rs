@@ -345,21 +345,30 @@ fn catalog_menu(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input:
 
 pub const PARAM_HEADER: f32 = 36.;
 
+pub fn fits_parameter_row(width: f32, height: f32) -> bool {
+    width >= 240. && height >= PARAM_HEADER + plugin_ui::generic::ROW_H
+}
+
 // The shared editor without the artwork layout's assignment, preset,
 // power and licensing controls. Keep the Close hit in read-only mode.
 pub fn parameters(ui: &mut Ui, rect: Rect, window: &plugin_ui::PluginWindow,
                   params: &plugin_ui::ParamSnapshot, editable: bool) {
     let plugin_ui::Content::Generic(panel) = &window.content else { return };
     let header = Rect { h: PARAM_HEADER, ..rect };
-    let close = header.inset(header.w - 60., 4., 4., 4.);
+    let close = header.inset((header.w - 60.).max(0.), 4., 4., 4.);
     ui.fill(header, CARD);
-    fit_label(ui, header.inset(12., 0., 223., 0.), &window.chrome.title, 15., TEXT, Align::Left);
-    let note = if editable { "Drag or Tab + arrows" } else { "Read only" };
-    label(ui, header.inset(header.w - 220., 0., 72., 0.), note, 12., DIM, Align::Right);
+    let note_width = if header.w >= 360. { 148. } else if !editable { 64. } else { 0. };
+    fit_label(ui, header.inset(12., 0., 75. + note_width, 0.), &window.chrome.title, 15., TEXT, Align::Left);
+    if note_width > 0. {
+        let note = if editable { "Drag or Tab + arrows" } else { "Read only" };
+        let r = header.inset((header.w - 72. - note_width).max(0.), 0., 72., 0.);
+        label(ui, r, note, 12., DIM, Align::Right);
+    }
     ui.fill(close, LINE);
     label(ui, close, "Close", 12., TEXT, Align::Center);
     let control = Control::PluginWindow(rack::PluginWindowButton::Close);
     ui.hit(close, ControlId { strip: window.slot.clone(), control }, HitKind::Tap);
+    if !fits_parameter_row(rect.w, rect.h) { return; }
     let first = ui.hits.len();
     let body = rect.inset(0., PARAM_HEADER, 0., 0.);
     panel.build(ui, body, params);

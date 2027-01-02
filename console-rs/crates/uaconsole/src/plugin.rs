@@ -194,6 +194,7 @@ impl PluginUiHook {
             hits: Vec::new(),
             interaction: Interaction::default(),
             row_focus: None,
+            viewport: None,
             panel_gesture: false,
             meter_poll: MeterPoller::new(),
             origin: (0.0, 0.0),
@@ -231,6 +232,7 @@ pub struct WindowPanel {
     interaction: Interaction,
     /// Parameter ordinal, independent of scrolling and the number of segments in a row.
     row_focus: Option<u16>,
+    viewport: Option<Rect>,
     /// A press went to the spec panel's own gestures (its moves and release follow it).
     panel_gesture: bool,
     /// The spec panel's meters (read-only VendorSpecific gets while the window is open).
@@ -453,10 +455,17 @@ impl Panel for WindowPanel {
         self.close(model);
     }
 
+    fn fit_viewport(&mut self, area: Rect) {
+        if self.surface_editable.is_some() {
+            self.viewport = Some(area);
+        }
+    }
+
     fn size(&self) -> (f32, f32) {
         if self.surface_editable.is_some() {
             let (w, h) = self.window.editor_size(&self.snapshot);
-            return (w, h.min(14. * plugin_ui::generic::ROW_H + 8.) + inserts::PARAM_HEADER);
+            let h = h.min(14. * plugin_ui::generic::ROW_H + 8.) + inserts::PARAM_HEADER;
+            return self.viewport.map_or((w, h), |area| (w.min(area.w), h.min(area.h)));
         }
         self.window.size(&self.snapshot)
     }
@@ -465,6 +474,21 @@ impl Panel for WindowPanel {
         self.origin = (rect.x, rect.y);
         let first = ui.hits.len();
         if let Some(editable) = self.surface_editable {
+            // The viewport can shrink around a focused row, or grow while scrolled to the end.
+            let height = (rect.h - inserts::PARAM_HEADER).max(0.);
+            if !inserts::fits_parameter_row(rect.w, rect.h) {
+                self.row_focus = None;
+            }
+            if let Content::Generic(panel) = &mut self.window.content {
+                let mut scroll = panel.scroll;
+                if let Some(k) = self.row_focus
+                    && let Some(i) = panel.rows(&self.snapshot).iter().position(|&id| id == k)
+                {
+                    let row = plugin_ui::GenericPanel::row_layout(rect.w, i).row;
+                    scroll = scroll.clamp(row.max_y() - height, row.y);
+                }
+                panel.scroll_by(scroll - panel.scroll, height, &self.snapshot);
+            }
             inserts::parameters(ui, rect, &self.window, &self.snapshot, editable);
             if let Some(k) = self.row_focus
                 && let Some(hit) = ui.hits[first..].iter().find(|h| matches!(h.id.control,
@@ -525,20 +549,18 @@ impl Panel for WindowPanel {
         self.refresh(model);
         if self.surface_editable != Some(true) || self.window.loading { return PanelResponse::Handled; }
 
+        let (width, height) = self.size();
+        if !inserts::fits_parameter_row(width, height) {
+            return PanelResponse::Handled;
+        }
         if key == Tab {
-            let height = self.size().1 - inserts::PARAM_HEADER;
-            let Content::Generic(panel) = &mut self.window.content else { return PanelResponse::Ignored };
-            // Traverse the whole list, including rows outside the current viewport.
-            let rows = panel.rows(&self.snapshot);
-            let mut order: Vec<_> = rows.into_iter().enumerate().filter(|(_, k)| self.snapshot.writable(*k)).collect();
+            let Content::Generic(panel) = &self.window.content else { return PanelResponse::Ignored };
+            // Traverse the whole list. Build reveals the row in the current viewport.
+            let mut order = panel.rows(&self.snapshot);
+            order.retain(|&k| self.snapshot.writable(k));
             if shift { order.reverse(); }
-            let next = order.iter().position(|&(_, k)| Some(k) == self.row_focus)
-                .and_then(|i| order.get(i + 1)).or(order.first());
-            self.row_focus = next.map(|&(_, k)| k);
-            if let Some(&(i, _)) = next {
-                let row = plugin_ui::GenericPanel::row_layout(plugin_ui::generic::WIDTH, i).row;
-                panel.scroll_by(panel.scroll.clamp(row.max_y() - height, row.y) - panel.scroll, height, &self.snapshot);
-            }
+            self.row_focus = order.iter().position(|&k| Some(k) == self.row_focus)
+                .and_then(|i| order.get(i + 1)).or(order.first()).copied();
             return PanelResponse::Handled;
         }
 
@@ -577,6 +599,11 @@ impl Panel for WindowPanel {
                 self.close(model);
                 return PanelResponse::Close;
             }
+            if let PointerEvent::Wheel { lines, .. } = ev
+                && (!lines.is_finite() || lines == 0.)
+            {
+                return PanelResponse::Ignored;
+            }
             if matches!(ev, PointerEvent::Down { .. } | PointerEvent::Wheel { .. }) {
                 self.row_focus = None;
             }
@@ -586,8 +613,7 @@ impl Panel for WindowPanel {
                 return PanelResponse::Handled;
             }
             if let PointerEvent::Wheel { lines, .. } = ev {
-                if !lines.is_finite() { return PanelResponse::Ignored; }
-                let height = self.size().1 - inserts::PARAM_HEADER;
+                let height = (self.size().1 - inserts::PARAM_HEADER).max(0.);
                 if let Content::Generic(panel) = &mut self.window.content && !self.interaction.is_dragging() {
                     panel.scroll_by(-lines * crate::app::SCROLL_PER_LINE, height, &self.snapshot);
                 }
@@ -601,10 +627,14 @@ impl Panel for WindowPanel {
             if matches!(ev, PointerEvent::Down { .. })
                 && let Some(hit) = self.hits.iter().rev().find(|h| h.rect.contains(x + dx, y + dy))
                 && let Control::PluginParam(k) | Control::PluginStep(k, _) = hit.id.control
-                && (editable != self.surface_editable || !previous.params.keys().eq(self.snapshot.params.keys())
-                    || previous.params.get(&k) != self.snapshot.params.get(&k))
             {
-                return PanelResponse::Handled;
+                if editable != self.surface_editable || !previous.params.keys().eq(self.snapshot.params.keys())
+                    || previous.params.get(&k) != self.snapshot.params.get(&k)
+                    || !self.snapshot.writable(k)
+                {
+                    return PanelResponse::Handled;
+                }
+                self.row_focus = Some(k);
             }
         }
         // A load in flight: the panel is locked; only Close answers.
@@ -993,11 +1023,17 @@ mod tests {
         (slot, tree)
     }
 
-    #[test]
-    fn stock_modal_keys_scroll_skip_disabled_rows_and_stop_at_replacement() {
+    struct StockEditor {
+        server: ua_engine::MockEngine,
+        slot: InsertPaths,
+        load: &'static str,
+        m: EngineMixer,
+        stack: crate::overlay::OverlayStack,
+    }
+
+    fn stock_editor() -> StockEditor {
         use std::time::{Duration, Instant};
         use ua_engine::{MockEngine, MockOptions, Property};
-        use winit::keyboard::NamedKey::{ArrowRight, ArrowUp, Tab};
 
         let (slot, mut tree) = stock_slot();
         let load = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1029,7 +1065,6 @@ mod tests {
         let assets = assets();
         let mut stack = crate::panel::overlays(&assets, &m);
         let mut view = rack::ViewState::default();
-        let area = Rect::new(0., 0., 960., 508.);
         let mut keys = crate::panel::Keyboard::default();
         keys.select_input(0);
         assert!(stack.route_panel(&mut m, &mut view, &mut keys, &direct));
@@ -1043,6 +1078,105 @@ mod tests {
             assert!(Instant::now() < deadline, "slot refresh");
             std::thread::sleep(Duration::from_millis(5));
         }
+        StockEditor { server, slot, load, m, stack }
+    }
+
+    #[test]
+    fn stock_modal_keeps_close_and_last_row_visible_after_resize() {
+        use winit::keyboard::NamedKey::{ArrowRight, Tab};
+        let StockEditor { server, mut stack, mut m, slot, load } = stock_editor();
+        let assets = assets();
+        let wide = Rect::new(0., 0., 960., 508.);
+        let small = Rect::new(75., 58., 480., 300.);
+        stack.build(&mut Ui::new(&assets), wide);
+        stack.modal_key(Tab, true, false, &mut m);
+        for area in [wide, small, Rect::new(80., 50., 308., 245.), wide] {
+            stack.build(&mut Ui::new(&assets), area);
+            for target in [Control::PluginWindow(B::Close), Control::PluginStep(19, 1)] {
+                let r = stack.top_hits().iter().find(|h| h.id.control == target).unwrap().rect;
+                assert!(r.x >= area.x && r.y >= area.y && r.max_x() <= area.max_x() && r.max_y() <= area.max_y(),
+                    "{target:?} outside {area:?} at {r:?}");
+            }
+        }
+        let (x, y) = small.center();
+        stack.build(&mut Ui::new(&assets), small);
+        for (lines, target) in [(100., Control::PluginParam(0)), (-100., Control::PluginStep(19, 1))] {
+            stack.pointer(PointerEvent::Wheel { x, y, lines, fine: false }, &mut m);
+            stack.build(&mut Ui::new(&assets), small);
+            let r = stack.top_hits().iter().find(|h| h.id.control == target).unwrap().rect;
+            assert!(r.y >= small.y && r.max_y() <= small.max_y());
+        }
+        stack.modal_key(Tab, true, false, &mut m);
+        stack.build(&mut Ui::new(&assets), Rect::new(60., 80., 308., 60.));
+        assert_eq!(stack.top_hits().len(), 1);
+        stack.modal_key(ArrowRight, false, false, &mut m);
+        assert_eq!(m.store().pending_plugin_value(&slot, load, 19), None);
+        let close = &stack.top_hits()[0];
+        assert_eq!(close.id.control, Control::PluginWindow(B::Close));
+        let (x, y) = close.rect.center();
+        stack.pointer(PointerEvent::Down { x, y, double: false }, &mut m);
+        assert!(!stack.modal());
+        assert!(server.raw_write_commands().is_empty());
+    }
+
+    #[test]
+    fn stock_modal_resize_blocks_old_hits_and_arrows_until_rebuilt() {
+        use winit::keyboard::NamedKey::{ArrowRight, Tab};
+        let StockEditor { server, slot, load, mut stack, mut m } = stock_editor();
+        let assets = assets();
+        let area = Rect::new(0., 0., 256., 300.);
+        stack.build(&mut Ui::new(&assets), area);
+        stack.modal_key(Tab, true, false, &mut m);
+        stack.build(&mut Ui::new(&assets), area);
+        let (x, y) = stack.top_hits().iter().find(|h| h.id.control == Control::PluginStep(19, 1))
+            .unwrap().rect.center();
+        // Resized, before RedrawRequested. The old step is under the pointer.
+        stack.cancel_modal_drag(&mut m);
+        stack.invalidate_modal_geometry();
+        stack.modal_key(ArrowRight, false, false, &mut m);
+        let arrow = m.store().pending_plugin_value(&slot, load, 19);
+        stack.pointer(PointerEvent::Down { x, y, double: false }, &mut m);
+        let click = m.store().pending_plugin_value(&slot, load, 19);
+        stack.pointer(PointerEvent::Up { x, y }, &mut m);
+        assert_eq!((arrow, click), (None, None));
+        assert!(server.raw_write_commands().is_empty());
+        stack.build(&mut Ui::new(&assets), Rect::new(0., 0., 213., 300.));
+        assert_eq!(stack.top_hits().len(), 1);
+        stack.build(&mut Ui::new(&assets), area);
+        stack.modal_key(Tab, true, false, &mut m);
+        stack.modal_key(ArrowRight, false, false, &mut m);
+        assert_eq!(m.store().pending_plugin_value(&slot, load, 19), Some(0.5));
+        stack.cancel_modal_drag(&mut m);
+        stack.invalidate_modal_geometry();
+        assert!(stack.dismiss_top(&mut m));
+    }
+
+    #[test]
+    fn stock_modal_arrows_follow_clicked_controls() {
+        use winit::keyboard::NamedKey::{ArrowRight, Tab};
+        let StockEditor { server: _server, slot, load, mut stack, mut m } = stock_editor();
+        let assets = assets();
+        let area = Rect::new(0., 0., 960., 508.);
+        for (i, target, expected) in [(0, Control::PluginParam(0), 0.401), (19, Control::PluginStep(19, 1), 1.)] {
+            if i == 19 { stack.modal_key(Tab, true, false, &mut m); }
+            stack.build(&mut Ui::new(&assets), area);
+            let (x, y) = stack.top_hits().iter().find(|h| h.id.control == target).unwrap().rect.center();
+            stack.pointer(PointerEvent::Down { x, y, double: false }, &mut m);
+            stack.pointer(PointerEvent::Up { x, y }, &mut m);
+            stack.pointer(PointerEvent::Wheel { x, y, lines: 0., fine: false }, &mut m);
+            stack.modal_key(ArrowRight, true, false, &mut m);
+            assert_eq!(m.store().pending_plugin_value(&slot, load, i), Some(expected), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn stock_modal_keys_scroll_skip_disabled_rows_and_stop_at_replacement() {
+        use std::time::{Duration, Instant};
+        use winit::keyboard::NamedKey::{ArrowRight, ArrowUp, Tab};
+        let StockEditor { server, slot, load, mut stack, mut m } = stock_editor();
+        let assets = assets();
+        let area = Rect::new(0., 0., 960., 508.);
+        let deadline = Instant::now() + Duration::from_secs(10);
         stack.build(&mut Ui::new(&assets), area);
         assert!(!stack.top_hits().iter().any(|h| matches!(h.id.control, Control::PluginStep(..))));
         stack.modal_key(Tab, true, false, &mut m);

@@ -90,6 +90,8 @@ pub trait Panel {
     fn matches_plugin(&self, _strip_id: &str, _slot: u8, _model: &dyn MixerModel) -> bool {
         false
     }
+    /// Allow an embedded editor to fit the visible mixer before layout and hit testing.
+    fn fit_viewport(&mut self, _area: Rect) {}
     /// Preferred size in window points; the stack centres it in the visible area.
     fn size(&self) -> (f32, f32);
     /// Draws into `rect` (window points; drawing is clipped to it). Hit regions added to `ui`
@@ -287,6 +289,7 @@ pub struct OverlayStack {
     hook: Box<dyn PluginHook>,
     /// Visible window area (points) at the last build; panels are centred in it.
     area: Rect,
+    modal_geometry_stale: bool,
     /// The top panel took the pointer-down: moves and the release go to it.
     captured: bool,
     opening_parameters: bool,
@@ -308,6 +311,7 @@ impl OverlayStack {
             panels: Vec::new(),
             hook,
             area: Rect::default(),
+            modal_geometry_stale: false,
             captured: false,
             opening_parameters: false,
             focus: None,
@@ -498,7 +502,7 @@ impl OverlayStack {
 
     /// Modal edits are one step per press, independent of engine echo timing.
     pub fn modal_key(&mut self, key: NamedKey, shift: bool, repeat: bool, model: &mut dyn MixerModel) -> bool {
-        if repeat || self.captured || !self.modal() { return false; }
+        if repeat || self.captured || self.modal_geometry_stale || !self.modal() { return false; }
         match self.panels.last_mut().unwrap().key_press(key, shift, model) {
             PanelResponse::Close => self.dismiss_top(model),
             PanelResponse::Handled => true,
@@ -511,6 +515,11 @@ impl OverlayStack {
         if self.captured && self.modal() {
             self.pointer(PointerEvent::Up { x: 0., y: 0. }, model);
         }
+    }
+
+    /// Called after cancelling the old capture. Events may precede the next redraw.
+    pub fn invalidate_modal_geometry(&mut self) {
+        self.modal_geometry_stale = self.modal();
     }
 
     /// Escape: closes the top modal panel.
@@ -537,8 +546,10 @@ impl OverlayStack {
     /// Draws the panels after the mixer. `area` is the visible part of the window in points.
     pub fn build(&mut self, ui: &mut Ui, area: Rect) {
         self.area = area;
+        self.modal_geometry_stale = false;
         let hits = ui.hits.len();
         for i in 0..self.panels.len() {
+            self.panels[i].fit_viewport(area);
             let r = self.rect_of(&*self.panels[i]);
             if self.panels[i].modal() && !ui.windowed() {
                 ui.fill(area, DIM);
@@ -563,6 +574,7 @@ impl OverlayStack {
 
     /// Routes a pointer event (window points) to the top panel.
     pub fn pointer(&mut self, ev: PointerEvent, model: &mut dyn MixerModel) -> Routed {
+        if self.modal_geometry_stale && self.modal() { return Routed::Consumed; }
         // The second press of a double-click on Parameters may fall on a
         // control, or outside the newly centred dialog and dismiss it.
         if let PointerEvent::Down { double, .. } = ev

@@ -62,9 +62,11 @@ impl GenericPanel {
 
     pub fn row_layout(width: f32, i: usize) -> RowLayout {
         let row = Rect::new(0.0, 4.0 + i as f32 * ROW_H, width, ROW_H);
-        let index = Rect::new(PAD, row.y, 22.0, ROW_H);
-        let name = Rect::new(index.max_x() + 10.0, row.y, 130.0, ROW_H);
-        let value = Rect::new(width - PAD - 84.0, row.y, 84.0, ROW_H);
+        // Narrow embedded views need room between the name and value for the selector.
+        let scale = (width / 400.).clamp(0., 1.);
+        let index = Rect::new(PAD, row.y, 22.0 * scale, ROW_H);
+        let name = Rect::new(index.max_x() + 10.0, row.y, 130.0 * scale, ROW_H);
+        let value = Rect::new(width - PAD - 84.0 * scale, row.y, 84.0 * scale, ROW_H);
         let control = Rect::new(name.max_x() + 10.0, row.y + 3.0, (value.x - 10.0 - (name.max_x() + 10.0)).max(40.0), ROW_H - 6.0);
         RowLayout { row, index, name, control, value }
     }
