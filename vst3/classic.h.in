@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Configured from classics.json. The permanent class code distinguishes
+// titles even when their hardware render IDs and control layouts coincide.
+#define OA_KEY "@key@"
+#define OA_ENV "OPEN_APOLLO_@upper@"
+#define OA_NAME "Open Apollo @display@"
+constexpr uint32_t classCode = @code@;
+constexpr char effectCategory[] = "@category@";
+constexpr bool reverb = @reverb@;
+constexpr bool stereoBus = @stereo@;
+// Gain position on the two sides of the centre detent. The dB taper is nonlinear.
+constexpr double knobPercent(size_t index, double normalized) {
+    return @bipolar@ && index < 4 ? (normalized - 0.5) * 200. : normalized * 100.;
+}
+constexpr Positions strides{@strides@};
+constexpr Positions maxima{@maximums@};
+constexpr Positions initialPositions{@initial@};
+struct Knob {
+    const char16_t* label;
+    const char16_t* steps[@max_steps@];
+};
+constexpr Knob knobs[] = {
+@knobs@};
+constexpr size_t knobCount = sizeof(knobs) / sizeof(*knobs);
+static_assert(knobCount > 0 && knobCount <= maxima.size());

@@ -82,3 +82,32 @@ xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp' \
 The client sources are GPL-2.0-only. The pinned Steinberg SDK components
 use the MIT license. Keep [the SDK notice](VST3-SDK-LICENSE.txt) in the
 bundle's `Contents/Resources` when distributing builds.
+
+## Select additional clients
+
+The same build can select mono and stereo layouts by their permanent
+keys in [classics.json](classics.json). For example, the following
+builds the mono Gray compressor, stereo 1176 and mono 88RS with their
+graphical editors. The mono 1176 target above is independent.
+
+```sh
+cmake -S vst3 -B build/clients -DCMAKE_BUILD_TYPE=Release \
+    -DVST3_SDK_ROOT="$VST3_SDK_ROOT" -DBUILD_TESTING=ON \
+    -DOPEN_APOLLO_EDITOR=ON '-DOPEN_APOLLO_CLASSICS=gray;lnst;neve88'
+cmake --build build/clients
+ctest --test-dir build/clients --output-on-failure
+```
+
+`OPEN_APOLLO_CLASSICS=ON` selects every buildable client. The Rev E
+identifier (`reve`) remains reserved. Use a fresh build directory when
+changing the list to avoid picking up bundles from an earlier build.
+These targets produce developer bundles for host testing. They do not
+run a metadata generator, install a session service, replace existing
+plug-ins or enable new titles on a device.
+
+Each selected layout has a host test with a simulated owner. The tests
+check controller ranges, state upgrades, identity, channel order, bypass
+and return timing. Stereo return tests exchange left and right on purpose
+to catch accidental duplication. Passing one proves the client contract
+only. Verify each DSP title and channel layout separately using authorized
+hardware, including parameter response, metering and tail behaviour.

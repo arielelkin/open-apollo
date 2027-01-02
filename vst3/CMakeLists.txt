@@ -15,6 +15,7 @@ if(BUILD_TESTING)
 endif()
 
 option(OPEN_APOLLO_1176 "Build the Linux 1176LN VST3 client with a local SDK" OFF)
-if(OPEN_APOLLO_1176)
+set(OPEN_APOLLO_CLASSICS "OFF" CACHE STRING "Additional clients (ON or semicolon-separated catalogue keys)")
+if(OPEN_APOLLO_1176 OR OPEN_APOLLO_CLASSICS)
     include(sdk.cmake)
 endif()

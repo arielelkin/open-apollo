@@ -15,8 +15,13 @@ namespace oa {
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
+#ifdef OA_CLASSIC
+static const FUID effectId(0x7DF193AA, 0xD8694D4B, 0x80DFBC46, 0x27175500 | classCode);
+static const FUID controllerId(0xAB3D4CAE, 0x6E834738, 0xB71C04A0, 0xB0F42200 | classCode);
+#else
 static const FUID effectId(0x26157F4B, 0xD6B4461A, 0x9E9B8567, 0x4AFB9B2A);
 static const FUID controllerId(0x608F6773, 0x17E346A1, 0xACBC85EE, 0x504DDD89);
+#endif
 
 // Preserve the original active stream byte for byte. Only a deliberately
 // released insert carries this flag. No handles or grants enter the project.
@@ -93,6 +98,27 @@ public:
                            STR16("Applying preset"), STR16("Releasing DSP"), STR16("DSP released")})
             activity->appendString(name);
         parameters.addParameter(activity);
+#ifdef OA_CLASSIC
+        for (size_t i = 0; i < knobCount; ++i) {
+            const ParamID id = knobId(i);
+            const auto& spec = knobs[i];
+            if (spec.steps[0]) {
+                auto* choices = new StringListParameter(spec.label, id, nullptr,
+                                    ParameterInfo::kCanAutomate | ParameterInfo::kIsList);
+                for (uint32_t j = 0; j <= maxima[i]; ++j)
+                    choices->appendString(spec.steps[j]);
+                choices->getInfo().defaultNormalizedValue = defaults[id];
+                choices->setNormalized(defaults[id]);
+                parameters.addParameter(choices);
+            } else {
+                // Normalized range only. Physical scales differ across titles.
+                auto* knob = new RangeParameter(spec.label, id, STR16("%"),
+                                                knobPercent(i, 0.), 100, knobPercent(i, defaults[id]));
+                knob->setPrecision(3);
+                parameters.addParameter(knob);
+            }
+        }
+#else
         auto knob = [&](const TChar* name, ParamID id, double lo, double hi) {
             auto* p = new RangeParameter(name, id, nullptr, lo, hi, lo + (hi - lo) * defaults[id]);
             p->setPrecision(2);
@@ -109,6 +135,7 @@ public:
         parameters.addParameter(choices);
         parameters.addParameter(STR16("Gain Reduction"), nullptr, 0, 0.,
                                 ParameterInfo::kIsReadOnly, reduction);
+#endif
         auto* sync = new StringListParameter(STR16("Controls"), synchronization, nullptr,
                                 ParameterInfo::kIsReadOnly | ParameterInfo::kIsList);
         for (auto* name : {STR16("Unavailable"), STR16("Fixed preset"), STR16("Applying"),
@@ -141,6 +168,21 @@ public:
         }
         return EditController::notify(message);
     }
+#ifdef OA_CLASSIC
+    // Generic host editors may display either plain or formatted values.
+    tresult PLUGIN_API setParamNormalized(ParamID id, ParamValue x) override {
+        if (!std::isfinite(x))
+            return kResultFalse;
+        return EditController::setParamNormalized(id, normalized(id, x));
+    }
+    ParamValue PLUGIN_API plainParamToNormalized(ParamID id, ParamValue plain) override {
+        const auto x = EditController::plainParamToNormalized(id, plain);
+        return std::isfinite(x) ? normalized(id, x) : 0.;
+    }
+    ParamValue PLUGIN_API normalizedParamToPlain(ParamID id, ParamValue x) override {
+        return EditController::normalizedParamToPlain(id, std::isfinite(x) ? normalized(id, x) : 0.);
+    }
+#endif
     tresult PLUGIN_API getParamStringByValue(ParamID id, ParamValue x, String128 text) override {
         if (isKnob(id) && std::isfinite(x))
             x = normalized(id, x);
