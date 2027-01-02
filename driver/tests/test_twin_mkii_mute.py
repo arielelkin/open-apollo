@@ -9,6 +9,8 @@ def test_mkii_mute_on():
     audio = csrc.source('ua_audio.c')
     assert 'static bool mkii_outputs;' in core
     assert 'module_param(mkii_outputs, bool, 0444);' in core
+    assert 'static bool mkii_gains;' in core
+    assert 'module_param(mkii_gains, bool, 0444);' in core
     assert 'static bool mkii_mute_on;' in core
     assert 'module_param(mkii_mute_on, bool, 0444);' in core
     assert 'ua->mkii_duplex ? ua_mkii_mute_init(ua) : ua_mixer_init(ua)' in audio
@@ -30,7 +32,8 @@ def test_mkii_mute_on():
             lost.index('spin_lock_irqsave(&audio->lock') <
             lost.index('snd_pcm_stop_xrun('))
     defs = ('UA_RB_', 'UA_REG_MIXER_', 'UA_MIXER_RB_WORDS', 'UA_MIXER_BATCH_COUNT',
-            'UA_MIXER_SETTING_STRIDE', 'UA_AX_CTRL_START', 'UA_REG_AX_CONTROL', 'UA_REG_AX_STATUS')
+            'UA_MIXER_SETTING_STRIDE', 'UA_AX_CTRL_START', 'UA_REG_AX_CONTROL', 'UA_REG_AX_STATUS',
+            'UA_PREAMP_PARAM_', 'UA_PREAMP_GAIN_', 'UA_MAX_PREAMP_CH')
     defines = '\n'.join(line for line in header.replace('\\\n', '').splitlines()
                         if line.startswith('#define ') and line.split()[1].startswith(defs))
     actual = '\n'.join(csrc.extract(core, sig) for sig in (
@@ -38,21 +41,25 @@ def test_mkii_mute_on():
         'void ua_mixer_flush_settings('))
     definitions = '\n'.join((
         csrc.between(header, '#define UA_MON_PARAM_OUT_PAD_A', '#define UA_BUS_ANALOG_IN'),
+        csrc.between(header, 'struct ua_preamp_state {', '/* Monitor section state cache'),
         csrc.extract(header, 'enum ua_mkii_offer {') + ';',
+        csrc.extract(header, 'struct ua_mkii_setting {') + ';',
         csrc.extract(header, 'struct ua_mkii_output {') + ';',
     ))
     monitor = '\n'.join((
-        csrc.between(core, '#define UA_MIXER_KIND_NONE', 'static const s8 ua_kind_arm_ch'),
-        csrc.between(core, '#define UA_KIND_SET_2A_2D', '#include "ua_mkii_mute.h"'),
+        csrc.between(core, '#define UA_MIXER_KIND_NONE', '#define UA_PHANTOM_RESYNC_MS'),
+        csrc.extract(core, 'static bool ua_preamp_phase_inverted('),
+        csrc.extract(core, 'static int ua_preamp_setting('),
     ))
+    admission = csrc.extract(audio, 'bool ua_mkii_admission_ready(')
+    inputs = csrc.between(admission, 'if (rb[0] == U32_MAX', '/* The service cannot refresh')
     csrc.build_and_run(defines + '\n' + csrc.source('tests/twin_mkii_mute.c').replace(
-        '/* definitions */', definitions).replace('/* functions */', '\n'.join((
+        '/* definitions */', definitions).replace('/* input guards */', inputs).replace('/* functions */', '\n'.join((
             csrc.extract(header, 'static inline u32 ua_mixer_setting_reg('),
             csrc.extract(audio, 'bool ua_mkii_mute_pcm_ready('),
             csrc.extract(audio, 'static bool ua_mkii_ax_matches('),
             csrc.extract(audio, 'static void ua_audio_check_ax_faults('),
             csrc.extract(audio, 'static void ua_audio_poll_transport('),
             actual, monitor, csrc.source('ua_mkii_mute.h'),
-            csrc.extract(header, 'static inline int ua_preamp_gain_db_from_code('),
             csrc.extract(audio, 'static void ua_mixer_state_proc_read('),
         ))), extra=('-Wno-unused-parameter',))

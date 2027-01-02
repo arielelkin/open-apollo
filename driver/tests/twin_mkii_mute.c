@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdio.h>
 typedef uint8_t u8;
+typedef int8_t s8;
 typedef uint32_t u32;
 typedef unsigned long long u64;
 typedef int64_t s64;
@@ -19,6 +20,7 @@ typedef int64_t s64;
 #define SNDRV_PCM_STREAM_PLAYBACK 0
 #define UA_GCC_OPTIMIZE(x)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define GENMASK(h, l) ((U32_MAX >> (31 - (h))) & (U32_MAX << (l)))
 #define ua_device_mode_word(ua, value) ((value) & 0xff)
 #define BIT(n) (1U << (n))
@@ -42,10 +44,10 @@ typedef int64_t s64;
 #define lockdep_assert_held(p) assert(*(p))
 #define ktime_get_boottime_ns() now
 #define signal_pending(p) cancelled
-#define ua_mkii_admission_ready(u, parked) admission_ok
+#define ua_mkii_admission_ready(u, parked) (admission_ok && inputs_ready((u)->mixer_rb_data))
 #define ua_strips_mkii_monitor(u) mock_direct
-#define ua_mkii_pcm_ready(u) (link_ok && admission_ok && !mock_direct)
-#define ua_instances_analog_conflict(u, i, m) stage(u)
+#define ua_mkii_pcm_ready(u) (link_ok && ua_mkii_admission_ready(u, false) && !mock_direct)
+#define ua_instances_analog_conflict(u, i, m) stage(u, i)
 #define SNDRV_CTL_ELEM_TYPE_INTEGER64 6
 #define SNDRV_CTL_ELEM_IFACE_CARD 0
 #define SNDRV_CTL_ELEM_ACCESS_WRITE 2
@@ -62,6 +64,9 @@ struct snd_info_buffer { char text[1024]; };
 /* definitions */
 
 struct ua_audio {
+	struct ua_preamp_state preamp[2];
+	unsigned int num_hiz;
+	void *model;
 	int timer_lock, dma_sem;
 	bool transport_running, mkii_mute_stopped, dsp_service_running, irq_dead;
 	bool mkii_play_ready, mkii_staging, mkii_play_stopped, period_timer_running;
@@ -94,7 +99,7 @@ struct snd_kcontrol_new {
 	int (*put)(struct snd_kcontrol *, struct snd_ctl_elem_value *);
 };
 
-static bool mkii_mute_on, mkii_outputs, mixer_mailbox, cancelled, link_ok, admission_ok;
+static bool mkii_mute_on, mkii_outputs, mkii_gains, mixer_mailbox, cancelled, link_ok, admission_ok;
 static int mock_direct;
 static struct snd_kcontrol_new copy;
 static const struct snd_kcontrol_new *added;
@@ -103,10 +108,18 @@ static struct snd_kcontrol ctl = { .chip = &u };
 static struct snd_ctl_elem_value val;
 #define request val.value.integer64.value
 static u64 now;
-static u32 wr, rd, registers[6], values[6];
+static u32 wr, rd, registers[14], values[14];
 static int writes, ticks, interrupt_tick;
 static enum { CLOCK_LOSS, EXPIRE, SHUTDOWN, SIGNAL } interrupt_kind;
-static u32 initial_word, ax_ctrl, transient_ctrl;
+static u32 initial_word, initial_gain, ax_ctrl, transient_ctrl;
+static unsigned int deny_index;
+static u64 corrupt_pending;
+static struct motion {
+	int tick;
+	unsigned int word;
+	u32 bit;
+	bool no_page;
+} motion;
 static int poll_tick;
 static enum {
 	NORMAL, NO_PAGES, NO_ACK, NO_ZERO_ACK, BAD_PAGE, STALL, STOP_BEFORE,
@@ -148,7 +161,7 @@ static u32 ua_read(struct ua_device *dev, u32 reg)
 
 static void ua_write(struct ua_device *dev, u32 reg, u32 value)
 {
-	assert(dev->lock && writes < 6 && !dev->shutdown);
+	assert(dev->lock && writes < 14 && !dev->shutdown);
 	if (dev->mkii_duplex && (mkii_mute_on || mkii_outputs))
 		assert(dev->audio.timer_lock && dev->audio.dma_sem && !dev->audio.mkii_mute_stopped);
 	registers[writes] = reg;
@@ -156,13 +169,21 @@ static void ua_write(struct ua_device *dev, u32 reg, u32 value)
 	if (reg == UA_REG_MIXER_SEQ_WR)
 		wr = value;
 }
-static bool stage(struct ua_device *dev)
+static bool inputs_ready(const u32 *rb)
+{
+	unsigned int i;
+
+	/* input guards */
+	return true;
+}
+
+static bool stage(struct ua_device *dev, unsigned int index)
 {
 	if (fault == LATE_STOP)
 		dev->audio.mkii_mute_stopped = true;
 	if (fault == CANCEL_STAGE)
 		cancelled = true;
-	return false;
+	return index == deny_index;
 }
 static void msleep(int ms);
 /* functions */
@@ -182,14 +203,28 @@ static void sample(void)
 	u.audio.rb_synced_valid = true;
 }
 
-/* Apply the actual two posted words to the simulated panel. */
+/* Apply only the observable setting from the actual posted words. */
 static void consume(void)
 {
+	unsigned int index = request[0] == 8 || request[0] == 9 ? 3 : 2;
 	u32 mask = (values[0] >> 16) | (values[1] & 0xffff0000);
 	u32 value = (values[0] & 0xffff) | (values[1] << 16);
 
-	assert(writes == 3 && u.mkii_output.published);
-	u.mixer_rb_data[2] = (u.mixer_rb_data[2] & ~mask) | (value & mask);
+	assert(writes == (index == 3 ? 7 : 3) && u.mkii_output.published);
+	assert(registers[0] == ua_mixer_setting_reg(index));
+	u.mixer_rb_data[index] = (u.mixer_rb_data[index] & ~mask) | (value & mask);
+}
+
+/* Transient ownership can change even on a wake with no new panel page. */
+enum { CUSTOM = 40, UNISON };
+static void toggle_motion(void)
+{
+	if (motion.word == CUSTOM)
+		u.audio.preamp[motion.bit].custom ^= true;
+	else if (motion.word == UNISON)
+		u.audio.preamp[motion.bit].unison_owned ^= true;
+	else
+		u.mixer_rb_data[motion.word] ^= motion.bit;
 }
 
 static void check_row(const char *row)
@@ -201,6 +236,7 @@ static void check_row(const char *row)
 	assert(!row || strstr(buf.text, row));
 	assert(!!strstr(buf.text, "mute since ") == !!(row && strstr(row, "mute since ")));
 	assert(!!strstr(buf.text, "outputs since ") == !!(row && strstr(row, "outputs since ")));
+	assert(!!strstr(buf.text, "gains mask ") == !!(row && mkii_gains));
 }
 
 static void msleep(int ms)
@@ -208,11 +244,26 @@ static void msleep(int ms)
 	assert(!u.lock && !u.audio.timer_lock && u.ioctl_sem && ++ticks < 110);
 	now += ms * NSEC_PER_MSEC;
 	if (fault == COMPETING && ticks == 1) {
+		s64 op = request[0];
+		if (mkii_gains)
+			request[0] = 2;
 		assert(send() == -EBUSY);
-		if (mkii_outputs)
+		request[0] = op;
+		if (mkii_gains)
+			check_row("outputs since 0 manual 10\ngains mask 0 raw 28 29\n");
+		else if (mkii_outputs)
 			check_row("outputs since 0 manual 10\n");
 	}
 	mutex_lock(&u.lock);
+	if (motion.tick == ticks) {
+		toggle_motion();
+		if (motion.no_page)
+			goto out;
+		sample();
+		toggle_motion();
+	} else if (motion.no_page && motion.tick + 1 == ticks) {
+		toggle_motion();
+	}
 	if (poll_tick == ticks) {
 		/* Two service passes before the waiter wakes. The first has
 		 * no new panel page. AX_CONTROL recovers before the second.
@@ -261,6 +312,7 @@ static void msleep(int ms)
 		}
 		if (fault != KEEP_OLD)
 			consume();
+		u.mixer_zero_pending ^= corrupt_pending;
 		if (fault == INDEPENDENT)
 			u.mixer_rb_data[2] ^= BIT(8);
 		if (fault == BAD_ADMISSION || fault == BAD_ROUTE || fault == BAD_FOCUS) {
@@ -274,10 +326,11 @@ static void msleep(int ms)
 		}
 	}
 	if (ticks == 4 && fault == REVERSE) {
-		u32 target = u.mixer_rb_data[2];
-		u.mixer_rb_data[2] = initial_word;
+		unsigned int index = request[0] == 8 || request[0] == 9 ? 3 : 2;
+		u32 target = u.mixer_rb_data[index];
+		u.mixer_rb_data[index] = index == 3 ? initial_gain : initial_word;
 		sample();
-		u.mixer_rb_data[2] = target;
+		u.mixer_rb_data[index] = target;
 	}
 	if (ticks == 4 && fault == OTHER_RETURN) {
 		u.mixer_rb_data[0] ^= BIT(27);
@@ -310,7 +363,7 @@ out:
 	mutex_unlock(&u.lock);
 }
 
-static void setup(int scenario, bool outputs, u32 word)
+static void setup_panel(int scenario, bool outputs, bool gains, u32 word, u32 flags, u32 gain)
 {
 	u = (struct ua_device) {
 		.audio = { .transport_running = true, .transport_gen = 1, .running_subs = 3,
@@ -318,15 +371,20 @@ static void setup(int scenario, bool outputs, u32 word)
 			.mkii_play_ready = true, .period_timer_running = true },
 		.public_type = 0x12, .mkii_duplex = true, .mkii_prepared = true, .mkii_pcm_open = 3, .host = true,
 		.mixer_ready = true, .mixer_rb_seen = true, .mixer_rb_generation = 9,
-		.mixer_seq_wr = 8, .mixer_rb_data = { [2] = word }
+		.mixer_seq_wr = 8, .mixer_rb_data = { [0] = flags, [2] = word, [3] = gain }
 	};
 	initial_word = word;
+	initial_gain = gain;
+	deny_index = U32_MAX;
+	corrupt_pending = 0;
+	memset(&motion, 0, sizeof(motion));
 	interrupt_tick = poll_tick = 0;
 	wr = rd = 8;
 	now = NSEC_PER_SEC;
 	ticks = writes = 0;
 	fault = scenario;
 	cancelled = false;
+	mkii_gains = gains;
 	mkii_outputs = outputs;
 	mkii_mute_on = !outputs;
 	admission_ok = true;
@@ -339,6 +397,11 @@ static void setup(int scenario, bool outputs, u32 word)
 	request[1] = 1;
 	request[2] = 10;
 	request[3] = now + 700 * NSEC_PER_MSEC;
+}
+
+static void setup(int scenario, bool outputs, u32 word)
+{
+	setup_panel(scenario, outputs, false, word, 0, 0);
 }
 
 #define BASE (BIT(31) | BIT(17) | (54 << 8) | 131)
@@ -536,6 +599,293 @@ static void test_outputs(void)
 	}
 }
 
+#define LIVE (192 | (192 << 8) | BIT(17) | BIT(31))
+#define GAINS (28 | (29 << 6))
+static void gain_setup(int scenario, unsigned int ch)
+{
+	setup_panel(scenario, true, true, LIVE, BIT(27), GAINS);
+	request[0] = 8 + ch;
+	request[1] = 65;
+}
+
+static void test_gain_profile(void)
+{
+	struct snd_ctl_elem_info info = {0};
+	const s64 invalid[][2] = {
+		{8, 0}, {8, 9}, {9, 66}, {9, -1}, {9, S64_MAX}, {8, BIT_ULL(32) + 10},
+		{8, INT64_MIN + 65}, {BIT_ULL(32) + 8, 10}, {INT64_MIN + 9, 10},
+		{3, 1}, {4, 1}, {10, 1}, {11, 0}, {12, 1}, {13, 1}
+	};
+
+	gain_setup(NORMAL, 0);
+	added = NULL;
+	assert(!ua_mkii_mute_init(&u) && added && !writes);
+	assert(!strcmp(added->name, "Twin MkII Panel") && !added->iface && added->access == 6);
+	assert(!added->info(&ctl, &info) && info.type == 6 && info.count == 4);
+	check_row("outputs since 10 manual 10\ngains mask 3 raw 28 29\n");
+	ctl.vd[0].owner = false;
+	assert(added->put(&ctl, &val) == -EPERM && !writes);
+	ctl.vd[0].owner = true;
+	for (unsigned int i = 0; i < ARRAY_SIZE(invalid); i++) {
+		request[0] = invalid[i][0];
+		request[1] = invalid[i][1];
+		assert(send() == -EINVAL && !writes && !ticks);
+	}
+	added = NULL;
+	mkii_mute_on = true;
+	mkii_outputs = false;
+	assert(!ua_mkii_mute_init(&u) && !added && send() == -EPERM);
+	check_row(NULL);
+	for (int ch = 0; ch < 2; ch++) {
+		for (int outputs = 0; outputs <= 1; outputs++) {
+			setup(NORMAL, outputs, BASE);
+			request[0] = 8 + ch;
+			request[1] = 37;
+			assert(send() == -EINVAL && !writes && !ticks);
+		}
+	}
+	/* No eligible gains still permits output edits on the same lease. */
+	setup_panel(NORMAL, true, true, LIVE, 0, 0);
+	check_row("outputs since 10 manual 10\ngains mask 0 raw 0 0\n");
+	assert(send() == 1 && writes == 6);
+	check_row("outputs since 12 manual 10\ngains mask 0 raw 0 0\n");
+	gain_setup(COMPETING, 0);
+	assert(send() == 1 && writes == 14);
+	check_row("outputs since 12 manual 10\ngains mask 3 raw 56 29\n");
+	ticks = writes = 0;
+	fault = NORMAL;
+	request[0] = 5;
+	request[1] = 170;
+	request[2] = u.mixer_rb_generation;
+	assert(send() == 1 && writes == 6 && wr == 12 && rd == 12);
+	check_row("outputs since 17 manual 10\ngains mask 3 raw 56 29\n");
+}
+
+static void test_gain_steps(void)
+{
+	const u32 focus[] = { BIT(27), BIT(27) | BIT(26), 0, 0 };
+	const unsigned int index[] = { 3, 16, 17 }; /* SRAM order */
+
+	for (unsigned int ch = 0; ch < 2; ch++) {
+		for (unsigned int f = 0; f < ARRAY_SIZE(focus); f++) {
+			for (u32 line = 0; line <= 1; line++) {
+				u32 flags = focus[f] | (line << (6 * ch));
+				u32 peer = (f == 3 ? BIT(28) : 0) | (32u << (6 * (1 - ch)));
+				u32 first = line ? 0 : 1;
+
+				for (u32 db = 65; db >= 10; db--) {
+					u32 code = db - 9;
+					u32 base = db == 10 ? 56 : first;
+
+					setup_panel(NORMAL, true, true, LIVE, flags, peer | (base << (6 * ch)));
+					request[0] = 8 + ch;
+					request[1] = db;
+					assert(send() == 1 && ticks == 5 && writes == 14);
+					for (unsigned int i = 0; i < 3; i++) {
+						u32 shift = ch * (i ? 8 : 6);
+						u32 mask = (i ? 255u : 63u) << shift;
+						u32 raw = (i ? db - 10 : code) << shift;
+						unsigned int n = 2 * i;
+
+						assert(registers[n] == ua_mixer_setting_reg(index[i]));
+						assert(registers[n + 1] == registers[n] + 4);
+						assert(values[n] == ((mask << 16) | raw) && !values[n + 1]);
+						assert(registers[n + 7] == registers[n] && !values[n + 7]);
+						assert(registers[n + 8] == registers[n + 1] && !values[n + 8]);
+					}
+					assert(registers[6] == UA_REG_MIXER_SEQ_WR && values[6] == 9);
+					assert(registers[13] == registers[6] && values[13] == 10 && wr == rd && rd == 10);
+					assert(!u.mixer_dirty && !u.mixer_zero_pending && !u.mkii_output.failed);
+					assert(u.mixer_rb_data[0] == flags && u.mixer_rb_data[2] == LIVE);
+					assert(u.mixer_rb_data[3] == (peer | (code << (6 * ch))));
+					assert(u.mkii_output.since == 12 && u.mkii_output.manual == 10);
+					assert(send() == -ESTALE && writes == 14);
+					request[2] = u.mixer_rb_generation;
+					assert(send() == -EALREADY && writes == 14);
+				}
+			}
+		}
+	}
+}
+
+static void test_gain_guards(void)
+{
+	const u32 excluded[] = { BIT(2), BIT(8), BIT(3), BIT(9), BIT(24) };
+	for (unsigned int ch = 0; ch < 2; ch++) {
+		for (unsigned int i = 0; i < ARRAY_SIZE(excluded); i++) {
+			setup_panel(NORMAL, true, true, LIVE, excluded[i], GAINS);
+			check_row("outputs since 0 manual 10\ngains mask 0 raw 28 29\n");
+			request[0] = 8 + ch;
+			request[1] = 10;
+			assert(send() == -ESTALE && !writes);
+		}
+		for (unsigned int bit = 12; bit <= 13; bit++) {
+			setup_panel(NORMAL, true, true, LIVE, 0, GAINS | BIT(bit));
+			check_row("outputs since 10 manual 10\ngains mask 0 raw 28 29\n");
+			request[0] = 8 + ch;
+			request[1] = 10;
+			assert(send() == -ESTALE && !writes);
+		}
+		for (unsigned int line = 0; line <= 1; line++) {
+			for (u32 raw = 0; raw <= 63; raw++) {
+				u32 codes = (raw << (6 * ch)) | (28u << (6 * (1 - ch)));
+				bool eligible = (line || raw) && raw <= 56;
+				char row[90];
+
+				setup_panel(NORMAL, true, true, LIVE, line << (6 * ch), codes);
+				snprintf(row, sizeof(row), "outputs since 10 manual 10\ngains mask %u raw %u %u\n",
+					 eligible ? 3 : BIT(1 - ch), codes & 63, codes >> 6);
+				check_row(row);
+				request[0] = 8 + ch;
+				request[1] = raw == 56 ? 10 : 65;
+				if (eligible)
+					assert(send() == 1 && writes == 14);
+				else
+					assert(send() == -ESTALE && !writes && !ticks);
+			}
+		}
+		gain_setup(NORMAL, ch);
+		u.audio.preamp[ch].custom = true;
+		check_row("outputs since 0 manual 10\ngains mask 0 raw 28 29\n");
+		u.audio.preamp[ch].custom = false;
+		assert(send() == -ESTALE && !writes);
+		mutex_lock(&u.lock);
+		u.audio.preamp[ch].unison_owned = true;
+		sample();
+		mutex_unlock(&u.lock);
+		check_row(ch ? "outputs since 11 manual 11\ngains mask 1 raw 28 29\n" :
+			       "outputs since 11 manual 11\ngains mask 2 raw 28 29\n");
+		request[2] = 11;
+		assert(send() == -ESTALE && !writes);
+		request[0] = 8 + (1 - ch);
+		assert(send() == 1 && writes == 14);
+	}
+}
+
+static void test_gain_motion(void)
+{
+	for (unsigned int ch = 0; ch < 2; ch++) {
+		const struct motion unsafe[] = {
+			{ .word = 0, .bit = BIT(6 * ch) }, /* equally eligible, wrong source */
+			{ .word = 0, .bit = BIT(9) }, { .word = 0, .bit = BIT(3) },
+			{ .word = 0, .bit = BIT(24) }, { .word = 0, .bit = BIT(2) },
+			{ .word = 0, .bit = BIT(8) }, { .word = 3, .bit = BIT(12) },
+			{ .word = 3, .bit = BIT(13) }, { .word = 3, .bit = BIT(ch * 6) },
+			{ .word = CUSTOM, .bit = ch }, { .word = UNISON, .bit = ch },
+			{ .word = CUSTOM, .bit = ch, .no_page = true },
+			{ .word = UNISON, .bit = ch, .no_page = true },
+			{ .word = 3, .bit = BIT(12), .no_page = true },
+			{ .word = 0, .bit = BIT(ch * 6), .no_page = true },
+		};
+		const struct motion independent[] = {
+			{ .word = 0, .bit = BIT(27) }, { .word = 2, .bit = BIT(14) },
+			{ .word = 3, .bit = BIT(28) }, { .word = 6, .bit = BIT(31) },
+			{ .word = 0, .bit = BIT(6 * (1 - ch)) },
+			{ .word = 3, .bit = BIT(6 * (1 - ch)) },
+			{ .word = CUSTOM, .bit = 1 - ch },
+			{ .word = UNISON, .bit = 1 - ch },
+		};
+		for (unsigned int i = 0; i < ARRAY_SIZE(unsafe); i++) {
+			for (int tick = 1; tick <= 4; tick++) {
+				gain_setup(NORMAL, ch);
+				motion = unsafe[i];
+				motion.tick = tick;
+				if (tick == 1)
+					assert(send() == -ESTALE && !writes && !u.mkii_output.failed);
+				else
+					assert(send() == -EIO && writes == (tick == 2 ? 7 : 14) &&
+					       u.mkii_output.failed);
+				assert(ticks == tick);
+			}
+		}
+		for (unsigned int i = 0; i < ARRAY_SIZE(independent); i++) {
+			for (int tick = 1; tick <= 4; tick++) {
+				gain_setup(NORMAL, ch);
+				motion = independent[i];
+				motion.tick = tick;
+				if (tick == 1)
+					assert(send() == -ESTALE && !writes && !u.mkii_output.failed);
+				else
+					assert(send() == 1 && writes == 14 && !u.mkii_output.failed);
+				assert(u.mkii_output.manual == 11u + tick &&
+				       u.mkii_output.since == u.mkii_output.manual);
+			}
+		}
+		/* No-page ownership blip after target and zero ACK. The next
+		 * baseline still includes the superseding independent motion.
+		 */
+		gain_setup(NORMAL, ch);
+		motion = (struct motion){ .tick = 4, .word = CUSTOM, .bit = 1 - ch, .no_page = true };
+		assert(send() == 1 && writes == 14 && u.mkii_output.manual == 14);
+		assert(u.mkii_output.since == 14 && u.mkii_output.gain_mask == 3);
+		/* 57 displays as 65 dB too. It must fail exact confirmation. */
+		gain_setup(NORMAL, ch);
+		motion = (struct motion){ .tick = 4, .word = 3, .bit = BIT(ch * 6) };
+		assert(send() == -EIO && writes == 14 && u.mkii_output.failed);
+	}
+}
+
+static void test_gain_batch(void)
+{
+	const unsigned int denied[] = { 3, 17, 16, U32_MAX, U32_MAX };
+	const int after[] = { NO_ACK, NO_ZERO_ACK, BAD_PAGE, STALL, STOP_AFTER, STOP_ZERO,
+		STOP_FINAL, REVERSE, KEEP_OLD, REMOVE, DEVICE_LOST, DAMAGED, STALE_SEQ, BAD_WR,
+		LOST_WR, TRANSIENT_WR, RETREAT, TRANSIENT_ZERO, BAD_ADMISSION, BAD_ROUTE };
+	const u64 corrupt[] = { BIT(3), BIT(16), BIT(17), BIT(2), BIT_ULL(37) };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(denied); i++) {
+		u32 saved[UA_MIXER_BATCH_COUNT];
+
+		gain_setup(i == 3 ? LATE_STOP : i == 4 ? CANCEL_STAGE : NORMAL, 1);
+		deny_index = denied[i];
+		for (unsigned int j = 0; j < ARRAY_SIZE(saved); j++)
+			saved[j] = u.mixer_val[j] = 0xa53c7f00 + j;
+		assert(send() == -ESTALE && !writes && !u.mkii_output.failed);
+		assert(!u.mixer_dirty && !u.mixer_zero_pending && u.mixer_seq_wr == 8);
+		assert(!memcmp(u.mixer_val, saved, sizeof(saved)));
+		for (unsigned int j = 0; j < ARRAY_SIZE(saved); j++)
+			assert(!u.mixer_mask[j]);
+		mutex_lock(&u.lock);
+		ua_mixer_flush_settings(&u);
+		mutex_unlock(&u.lock);
+		assert(!writes);
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(corrupt); i++) {
+		gain_setup(NORMAL, 0);
+		corrupt_pending = corrupt[i];
+		assert(send() == -EIO && writes == 7 && u.mkii_output.failed);
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(after); i++) {
+		gain_setup(after[i], 1);
+		assert(send() == -EIO && u.mkii_output.failed);
+		int count = writes;
+		assert(count == 7 || count == 14);
+		u.shutdown = false;
+		wr = rd = u.mixer_seq_wr; /* even an eventual ACK cannot restart the flush */
+		mutex_lock(&u.lock);
+		ua_mixer_flush_settings(&u);
+		mutex_unlock(&u.lock);
+		request[0] = 2;
+		request[1] = 1;
+		assert(send() == -EIO && writes == count);
+	}
+	const int phases[] = { 1, 2, 5 };
+	for (unsigned int i = 0; i < ARRAY_SIZE(phases); i++) {
+		for (int kind = CLOCK_LOSS; kind <= SIGNAL; kind++) {
+			gain_setup(NORMAL, 1);
+			interrupt_tick = phases[i];
+			interrupt_kind = kind;
+			if (!i)
+				assert(send() == -ESTALE && !writes && !u.mkii_output.failed);
+			else if (kind == SIGNAL)
+				assert(send() == 1 && writes == 14 && cancelled);
+			else
+				assert(send() == -EIO && writes == (i == 1 ? 7 : 14) &&
+				       u.mkii_output.failed);
+		}
+	}
+}
+
 int main(void)
 {
 	struct snd_ctl_elem_info info = {0};
@@ -652,6 +1002,11 @@ int main(void)
 	assert(send() == -EALREADY && writes == 6);
 
 	test_outputs();
+	test_gain_profile();
+	test_gain_steps();
+	test_gain_guards();
+	test_gain_motion();
+	test_gain_batch();
 
 	/* Normal cards retain both shared flush modes, even with the option set. */
 	for (int mailbox = 0; mailbox <= 1; mailbox++) {

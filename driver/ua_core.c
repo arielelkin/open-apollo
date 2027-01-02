@@ -92,6 +92,11 @@ module_param(mkii_outputs, bool, 0444);
 MODULE_PARM_DESC(mkii_outputs,
 		 "Allow full-range MON and HP1 edits during the first Twin MkII DUO duplex run");
 
+static bool mkii_gains;
+module_param(mkii_gains, bool, 0444);
+MODULE_PARM_DESC(mkii_gains,
+		 "Extend mkii_outputs to ordinary MIC or LINE gain on the Twin MkII DUO");
+
 static bool full_shutdown;
 module_param(full_shutdown, bool, 0444);
 MODULE_PARM_DESC(full_shutdown,
@@ -1575,8 +1580,7 @@ void ua_mixer_flush_settings(struct ua_device *ua)
 	/* Only the fenced waiter may post its zero pass. Even a late DSP
 	 * acknowledgement after a timeout must not trigger another write.
 	 */
-	if (ua->mkii_duplex && (ua->mkii_output.busy || ua->mkii_output.failed) &&
-	    (ua->mixer_zero_pending & BIT_ULL(2)))
+	if (ua->mkii_duplex && (ua->mkii_output.busy || ua->mkii_output.failed))
 		return;
 
 	/* Check DSP idle: SEQ_RD must match our cached SEQ_WR */
@@ -2532,8 +2536,6 @@ ua_monitor_set_param(struct ua_device *ua, unsigned int ch_idx,
 					     hw_val, hw_mask);
 }
 
-#include "ua_mkii_mute.h"
-
 #define UA_PHANTOM_RESYNC_MS	200	/* 48V off before it goes on again */
 
 /**
@@ -2746,6 +2748,8 @@ static int ua_preamp_setting(struct ua_device *ua, unsigned int ch, u32 param_id
 	*encoded = hw_val;
 	return 0;
 }
+
+#include "ua_mkii_mute.h"
 
 int ua_preamp_write_locked(struct ua_device *ua, unsigned int ch, u32 param_id, u32 value)
 {
@@ -5816,6 +5820,10 @@ static int __init ua_init(void)
 {
 	int ret;
 
+	if (mkii_gains && !mkii_outputs) {
+		pr_err(DRIVER_NAME ": mkii_gains requires mkii_outputs\n");
+		return -EINVAL;
+	}
 	if (mkii_outputs && (mkii_mute_on || !mkii_duplex_bdf)) {
 		pr_err(DRIVER_NAME ": mkii_outputs requires mkii_duplex_bdf and excludes mkii_mute_on\n");
 		return -EINVAL;

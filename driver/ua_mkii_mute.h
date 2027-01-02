@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Included by ua_core.c. One write-only control, lease and transaction
- * for either the one-way mute or the explicit full-range output profile.
- * The ordinary ALSA mixer and raw device stay closed on both profiles.
+ * for one-way mute, full-range outputs or outputs plus ordinary gains.
+ * The ordinary ALSA mixer and raw device stay closed on all profiles.
  */
 enum ua_mkii_operation {
 	UA_MKII_LEVEL = 1,
@@ -9,12 +9,16 @@ enum ua_mkii_operation {
 	UA_MKII_HP = 5,
 	UA_MKII_DIM = 6,
 	UA_MKII_MONO = 7,
+	UA_MKII_GAIN1 = 8,
+	UA_MKII_GAIN2 = 9,
 };
 
 static enum ua_mkii_offer ua_mkii_profile(struct ua_device *ua)
 {
-	if (!ua->mkii_duplex || mkii_mute_on == mkii_outputs)
+	if (!ua->mkii_duplex || mkii_mute_on == mkii_outputs || (mkii_gains && !mkii_outputs))
 		return UA_MKII_NO_CONTROL;
+	if (mkii_gains)
+		return UA_MKII_PANEL;
 	return mkii_outputs ? UA_MKII_OUTPUTS : UA_MKII_MUTE_ONLY;
 }
 
@@ -77,35 +81,73 @@ static bool ua_mkii_output_ready(struct ua_device *ua)
 		ua_mkii_mute_fence(ua, S64_MAX, false);
 }
 
+/* Global duplex admission excludes phantom, link and the front jack.
+ * Either relay transition withholds both gains. Check raw GainC before
+ * the display decoder clamps reserved codes to 65 dB.
+ */
+static u32 ua_mkii_gain_mask(const struct ua_device *ua)
+{
+	const u32 *rb = ua->mixer_rb_data;
+	unsigned int ch;
+	u32 mask = 0;
+
+	if (!mkii_gains || (rb[3] & (BIT(12) | BIT(13))))
+		return 0;
+	for (ch = 0; ch < 2; ch++) {
+		const struct ua_preamp_state *p = &ua->audio.preamp[ch];
+		u32 code = UA_RB_PREAMP_GAINC(rb[3], ch);
+
+		if (!p->custom && !p->unison_owned && code <= 56 &&
+		    (code || UA_RB_PREAMP_MICLINE(rb[0], ch)))
+			mask |= BIT(ch);
+	}
+	return mask;
+}
+
+static bool ua_mkii_source_ready(const struct ua_device *ua, u32 gain_mask)
+{
+	const struct ua_mkii_output *s = &ua->mkii_output;
+
+	return s->count == 1 || ((gain_mask & BIT(s->channel)) &&
+		UA_RB_PREAMP_MICLINE(ua->mixer_rb_data[0], s->channel) == s->line);
+}
+
 /* Observe every serviced page before rb_synced is replaced. During an
- * output edit, remember even a physical change that reverses between
+ * edit, remember even a physical change that reverses between
  * waiter wakes. An invalid page can never be repaired for this request.
  */
 void ua_mkii_mute_observe(struct ua_device *ua)
 {
 	struct ua_mkii_output *s = &ua->mkii_output;
+	const struct ua_mkii_setting *field = &s->batch[0];
 	const u32 *old = ua->audio.rb_synced, *rb = ua->mixer_rb_data;
 	u64 gen = ua->mixer_rb_generation;
 	bool continuous, other;
-	u32 delta;
+	u32 gain_mask, delta, word, peer;
 
 	if (!ua_mkii_profile(ua))
 		return;
 	lockdep_assert_held(&ua->lock);
 	continuous = s->generation + 1 == gen && ua->audio.rb_synced_valid;
 	s->generation = gen;
-	other = old[0] != rb[0] || old[3] != rb[3] || old[6] != rb[6];
-	delta = old[2] ^ rb[2];
+	gain_mask = ua_mkii_gain_mask(ua);
+	word = s->published ? field->index : 2;
+	peer = word == 2 ? 3 : 2;
+	other = old[0] != rb[0] || old[peer] != rb[peer] || old[6] != rb[6] ||
+		gain_mask != s->gain_mask;
+	s->gain_mask = gain_mask;
+	delta = old[word] ^ rb[word];
 	if (mkii_outputs) {
-		bool target = s->published && (rb[2] & s->mask) == s->target;
+		bool target = s->published && (rb[word] & field->mask) == field->value;
 
 		/* Keep this generation visible even when the offer is zero.
 		 * Only the posted field reaching its target is exempt.
 		 */
-		if (!continuous || other || (delta && (!target || (delta & ~s->mask))))
+		if (!continuous || other || (delta && (!target || (delta & ~field->mask))))
 			s->manual = gen;
 		/* A third value or a reversal always ends verification. */
-		if (s->published && (!continuous || ((delta & s->mask) && !target)))
+		if (s->published && (!continuous || !ua_mkii_source_ready(ua, gain_mask) ||
+				     ((delta & field->mask) && !target)))
 			s->failed = true;
 	}
 	if (!ua_mkii_mute_fresh(ua) || !ua->audio.transport_running ||
@@ -132,8 +174,8 @@ void ua_mkii_mute_observe(struct ua_device *ua)
 		s->since = gen;
 }
 
-/* A cached eligibility hint for the same panel page. No MMIO or state
- * changes here. Only the put path can validate the actual link and mailbox.
+/* Ownership can change without another page. Retire that baseline until
+ * the service observes a fresh page. Only put validates link and mailbox.
  */
 enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since)
 {
@@ -148,6 +190,10 @@ enum ua_mkii_offer ua_mkii_mute_offer(struct ua_device *ua, u64 *since)
 	    !ua->mixer_ready || !ua->mixer_rb_seen || !ua->host ||
 	    READ_ONCE(ua->audio.dsp_service_count) < 5)
 		return profile;
+	if (s->gain_mask != ua_mkii_gain_mask(ua)) {
+		s->since = 0;
+		return profile;
+	}
 	if (mkii_outputs ? ua_mkii_output_ready(ua) :
 	    !UA_RB_MON_MUTE(ua->mixer_rb_data[2]) && ua_mkii_mute_fence(ua, S64_MAX, false))
 		*since = s->since;
@@ -186,7 +232,7 @@ static int ua_mkii_mute_mailbox(struct ua_device *ua, u32 seq, bool published)
 		if (ua->mixer_mask[i])
 			return -EIO;
 	if (published && wr == seq + 1) {
-		if (!ua->mixer_dirty || ua->mixer_zero_pending != BIT_ULL(2))
+		if (!ua->mixer_dirty || ua->mixer_zero_pending != ua->mkii_output.pending)
 			return -EIO;
 	} else if (ua->mixer_dirty || ua->mixer_zero_pending || wr != seq + (published ? 2 : 0)) {
 		return -EIO;
@@ -201,15 +247,28 @@ static int ua_mkii_mute_mailbox(struct ua_device *ua, u32 seq, bool published)
 static bool ua_mkii_mute_publish(struct ua_device *ua, u64 expires)
 {
 	struct ua_mkii_output *s = &ua->mkii_output;
-	u32 saved = ua->mixer_val[2];
+	u32 saved[ARRAY_SIZE(s->batch)];
+	unsigned int i;
 
-	if (ua_mixer_write_setting_locked(ua, 2, s->target, s->mask))
-		return false;
+	/* The mailbox check proved that all masks and pending bits were
+	 * clear. Save the whole value, including any cached peer lane.
+	 */
+	for (i = 0; i < s->count; i++)
+		saved[i] = ua->mixer_val[s->batch[i].index];
+	for (i = 0; i < s->count; i++) {
+		const struct ua_mkii_setting *f = &s->batch[i];
+
+		if (ua_mixer_write_setting_locked(ua, f->index, f->value, f->mask))
+			goto undo;
+	}
 	if (ua_mkii_mute_fence(ua, expires, true))
 		return true;
+undo:
 	/* Nothing posted. Do not let a later service tick send the request. */
-	ua->mixer_val[2] = saved;
-	ua->mixer_mask[2] = 0;
+	for (i = 0; i < s->count; i++) {
+		ua->mixer_val[s->batch[i].index] = saved[i];
+		ua->mixer_mask[s->batch[i].index] = 0;
+	}
 	ua->mixer_dirty = false;
 	return false;
 }
@@ -220,6 +279,7 @@ static bool ua_mkii_mute_publish(struct ua_device *ua, u64 expires)
 static int ua_mkii_mute_request(struct ua_device *ua, u64 generation, u64 expires)
 {
 	struct ua_mkii_output *s = &ua->mkii_output;
+	const struct ua_mkii_setting *field = &s->batch[0];
 	u64 start = ktime_get_boottime_ns(), last = 0, idle = 0;
 	u64 initial = ua->mixer_rb_generation;
 	u32 seq = ua->mixer_seq_wr;
@@ -232,9 +292,22 @@ static int ua_mkii_mute_request(struct ua_device *ua, u64 generation, u64 expire
 
 	s->rd = seq;
 	for (;;) {
+		u32 gain_mask = ua_mkii_gain_mask(ua);
+
+		/* Even a wake with no new page can reveal an ownership change.
+		 * Once posted, peer movement only cancels continuation.
+		 */
+		if (gain_mask != s->gain_mask) {
+			if (!s->published)
+				s->since = 0;
+			else if (s->since) {
+				s->manual = s->since = s->generation;
+				s->gain_mask = gain_mask;
+			}
+		}
 		if (atomic_read(&ua->shutdown) || (!s->published && signal_pending(current)) ||
 		    ktime_get_boottime_ns() >= expires || !ua_mkii_mute_fresh(ua) ||
-		    !s->since || s->failed ||
+		    !s->since || s->failed || !ua_mkii_source_ready(ua, gain_mask) ||
 		    ((!s->published || mkii_mute_on) && generation < s->since) ||
 		    s->generation != ua->mixer_rb_generation ||
 		    !ua->mixer_ready || !ua->mixer_rb_seen || !ua->host ||
@@ -254,7 +327,7 @@ static int ua_mkii_mute_request(struct ua_device *ua, u64 generation, u64 expire
 		if (status || !ua_mkii_mute_fence(ua, expires, s->published && ua->mixer_dirty))
 			break;
 		if (!s->published) {
-			if ((ua->mixer_rb_data[2] & s->mask) == s->target)
+			if ((ua->mixer_rb_data[field->index] & field->mask) == field->value)
 				return -EALREADY;
 			/* Require another observation armed after admission. */
 			if (last == initial || ua->mkii_panel_sample_ns < start)
@@ -267,7 +340,7 @@ static int ua_mkii_mute_request(struct ua_device *ua, u64 generation, u64 expire
 		} else if (!idle) {
 			idle = ktime_get_boottime_ns();
 		} else if (ua->mkii_panel_sample_ns >= idle) {
-			if ((ua->mixer_rb_data[2] & s->mask) != s->target)
+			if ((ua->mixer_rb_data[field->index] & field->mask) != field->value)
 				break;
 			if (++confirmed == 2)
 				return 1;
@@ -293,13 +366,10 @@ static int ua_mkii_mute_info(struct snd_kcontrol *control, struct snd_ctl_elem_i
 	return 0;
 }
 
-/* Validate signed ALSA fields before narrowing. The caller supplies
- * neither the setting index nor its mask. Only setting 2 is permitted.
- */
-static int ua_mkii_output_encode(struct ua_device *ua, s64 op, s64 target)
+static int ua_mkii_output_encode(struct ua_device *ua, s64 op, s64 target,
+				 struct ua_mkii_setting *field)
 {
-	struct ua_mkii_output *s = &ua->mkii_output;
-	unsigned int index, ch = 0;
+	unsigned int ch = 0;
 	u32 param, raw;
 	int ret;
 
@@ -324,16 +394,57 @@ static int ua_mkii_output_encode(struct ua_device *ua, s64 op, s64 target)
 		return -EINVAL;
 	}
 
-	ret = ua_monitor_setting(ua, ch, param, raw, &index, &s->mask, &s->target);
-	if (ret != 1 || index != 2)
+	ret = ua_monitor_setting(ua, ch, param, raw, &field->index, &field->mask, &field->value);
+	if (ret != 1 || field->index != 2)
 		return -EINVAL;
 	if (param == UA_MON_PARAM_MUTE) {
 		/* The ordinary mask covers both switches. Encode just the ON
 		 * bit to obtain its independent mask, even when clearing it.
 		 */
-		s->mask = s->target;
+		field->mask = field->value;
 		if (!target)
-			s->target = 0;
+			field->value = 0;
+	}
+	return 0;
+}
+
+/* Validate signed ALSA fields before narrowing. Only the typed encoders
+ * select settings and masks. GainC is the only observable triplet field.
+ */
+static int ua_mkii_batch_encode(struct ua_device *ua, s64 op, s64 target)
+{
+	static const u32 params[] = { UA_PREAMP_PARAM_GAIN_C, UA_PREAMP_PARAM_GAIN_A,
+				      UA_PREAMP_PARAM_GAIN_B };
+	struct ua_mkii_output *s = &ua->mkii_output;
+	unsigned int i;
+
+	if (op == UA_MKII_GAIN1 || op == UA_MKII_GAIN2) {
+		if (!mkii_gains || target < UA_PREAMP_GAIN_MIN_DB || target > UA_PREAMP_GAIN_MAX_DB)
+			return -EINVAL;
+		s->channel = op - UA_MKII_GAIN1;
+		s->line = UA_RB_PREAMP_MICLINE(ua->mixer_rb_data[0], s->channel);
+		s->count = ARRAY_SIZE(params);
+		for (i = 0; i < s->count; i++) {
+			struct ua_mkii_setting *f = &s->batch[i];
+			u32 code = i ? ua_preamp_gain_ab(target) : ua_preamp_gain_c(target);
+
+			if (ua_preamp_setting(ua, s->channel, params[i], code,
+					      &f->index, &f->mask, &f->value))
+				return -EINVAL;
+		}
+	} else {
+		s->count = 1;
+		if (ua_mkii_output_encode(ua, op, target, s->batch))
+			return -EINVAL;
+	}
+	s->pending = 0;
+	for (i = 0; i < s->count; i++) {
+		const struct ua_mkii_setting *f = &s->batch[i];
+
+		if (f->index >= UA_MIXER_BATCH_COUNT || !f->mask || (f->value & ~f->mask) ||
+		    (s->pending & BIT_ULL(f->index)))
+			return -EINVAL;
+		s->pending |= BIT_ULL(f->index);
 	}
 	return 0;
 }
@@ -361,7 +472,7 @@ static int ua_mkii_mute_put(struct snd_kcontrol *control, struct snd_ctl_elem_va
 			ret = -EIO;
 		else if (s->busy)
 			ret = -EBUSY;
-		else if (ua_mkii_output_encode(ua, req[0], req[1]))
+		else if (ua_mkii_batch_encode(ua, req[0], req[1]))
 			ret = -EINVAL;
 		else {
 			s->busy = true;
@@ -379,7 +490,8 @@ int ua_mkii_mute_init(struct ua_device *ua)
 {
 	const struct snd_kcontrol_new control = {
 		.iface = SNDRV_CTL_ELEM_IFACE_CARD,
-		.name = mkii_outputs ? "Twin MkII Outputs" : "Twin MkII MON Mute ON",
+		.name = mkii_gains ? "Twin MkII Panel" :
+			mkii_outputs ? "Twin MkII Outputs" : "Twin MkII MON Mute ON",
 		.access = SNDRV_CTL_ELEM_ACCESS_WRITE | SNDRV_CTL_ELEM_ACCESS_VOLATILE,
 		.info = ua_mkii_mute_info,
 		.put = ua_mkii_mute_put,

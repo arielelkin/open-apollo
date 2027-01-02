@@ -999,6 +999,17 @@ struct ua_preamp_state {
 			 * user changes it (nothing is written before that) */
 };
 
+/* Ordinary 10..65 dB targets. The top step is A/B = 55 and C = 56. */
+static inline u32 ua_preamp_gain_ab(int db)
+{
+	return db - 10;
+}
+
+static inline u32 ua_preamp_gain_c(int db)
+{
+	return db - 9;
+}
+
 /* Original ordinary GainC decode; custom PGA requests have no unique inverse. */
 static inline int ua_preamp_gain_db_from_code(u32 code)
 {
@@ -1531,15 +1542,24 @@ enum ua_mkii_offer {
 	UA_MKII_NO_CONTROL,
 	UA_MKII_MUTE_ONLY,
 	UA_MKII_OUTPUTS,
+	UA_MKII_PANEL,
 };
 
-/* Shared by the two exclusive CARD profiles, protected by ua->lock. */
+struct ua_mkii_setting {
+	u32 index, mask, value;
+};
+
+/* Shared by the exclusive CARD profiles, protected by ua->lock. */
 struct ua_mkii_output {
 	u64 generation; /* latest serviced page */
 	u64 since;      /* first unchanged duplex observation, zero if invalid */
 	u64 manual;     /* last panel change other than the requested field */
 	u32 rd;         /* highest mailbox acknowledgement during a request */
-	u32 mask, target;
+	u32 gain_mask;  /* ordinary lanes eligible on the latest page */
+	struct ua_mkii_setting batch[3]; /* observable field first */
+	u64 pending;    /* exact settings expected on the zero pass */
+	unsigned int count, channel;
+	bool line;      /* addressed source at admission for gain */
 	bool busy, published, failed;
 };
 

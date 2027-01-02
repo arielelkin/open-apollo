@@ -7780,8 +7780,8 @@ static int ua_preamp_gain_put(struct snd_kcontrol *kctl,
 	 * field the readback reports) dB-9.  One lock hold, so the three go
 	 * out in the same mailbox commit.
 	 */
-	a = newval - 10;
-	c = newval - 9;
+	a = ua_preamp_gain_ab(newval);
+	c = ua_preamp_gain_c(newval);
 	mutex_lock(&ua->lock);
 	if (ua->audio.preamp[ch].custom || ua->audio.preamp[ch].unison_owned) {
 		mutex_unlock(&ua->lock);
@@ -9277,6 +9277,7 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	u32 rb[UA_MIXER_RB_WORDS];
 	u64 generation, sample_ns, since, manual;
 	enum ua_mkii_offer offer;
+	u32 gain_mask;
 	bool seen;
 	int direct;
 
@@ -9286,6 +9287,7 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 	sample_ns = ua->mkii_panel_sample_ns;
 	offer = ua_mkii_mute_offer(ua, &since);
 	manual = ua->mkii_output.manual;
+	gain_mask = offer == UA_MKII_PANEL && since ? ua->mkii_output.gain_mask : 0;
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
 	seen = ua->mixer_rb_seen;
 	mutex_unlock(&ua->lock);
@@ -9318,8 +9320,11 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 		snd_iprintf(buf, "panel sample_ns %llu\n", sample_ns);
 		if (offer == UA_MKII_MUTE_ONLY)
 			snd_iprintf(buf, "mute since %llu\n", since);
-		else if (offer == UA_MKII_OUTPUTS)
+		else if (offer == UA_MKII_OUTPUTS || offer == UA_MKII_PANEL)
 			snd_iprintf(buf, "outputs since %llu manual %llu\n", since, manual);
+		if (offer == UA_MKII_PANEL)
+			snd_iprintf(buf, "gains mask %u raw %u %u\n", gain_mask,
+				    UA_RB_PREAMP_GAINC(rb[3], 0), UA_RB_PREAMP_GAINC(rb[3], 1));
 		snd_iprintf(buf, "direct monitor %s\n", direct == 0 ? "off" : "unknown");
 		snd_iprintf(buf, "monitor raw %u mute %u dim %u mono %u\n",
 			    UA_RB_MON_VOLUME(rb[2]), UA_RB_MON_MUTE(rb[2]),
