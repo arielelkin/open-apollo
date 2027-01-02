@@ -534,6 +534,9 @@ impl PendingPanel {
             || store.node_revision != before.node_revision
             || store.topology_revision != before.topology_revision
             || session.grants > before.grants + 1
+            // Our own write withdraws the original grant. Withdrawal of
+            // its successor ends this turn, even before a new level arrives.
+            || (session.grants > before.grants && store.value(CONTROLS).and_then(grant).is_none())
         {
             return true;
         }

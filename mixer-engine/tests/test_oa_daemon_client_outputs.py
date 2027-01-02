@@ -86,6 +86,7 @@ def round_trip(observer, tmp_path, console, *, direct=False):
     writes = []
     path = tmp_path / "out.sock"
     sampled = asyncio.Event()
+    hp_withdrawn = asyncio.Event()
     actions = [("hp", "-72.5", HP + "/CRMonitorLevel", -72.5, (5, 47))]
     if not console:
         actions += [
@@ -103,10 +104,15 @@ def round_trip(observer, tmp_path, console, *, direct=False):
 
     source.poll = poll
 
-    async def run_client(*cmd, env=None):
+    async def run_client(*cmd, env=None, observe_hp=False):
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
         try:
+            if observe_hp:
+                while line := await proc.stdout.readline():
+                    if line == b"hp-withdrawn\n":
+                        hp_withdrawn.set()
+                        break
             out, err = await proc.communicate()
         finally:
             if proc.returncode is None:
@@ -124,9 +130,9 @@ def round_trip(observer, tmp_path, console, *, direct=False):
             sampled.clear()
             await sampled.wait()
             if console == "headphones" and operation == 5 and target == 42:
-                # Leave the grant withdrawn long enough for the other
-                # window to observe the pending edit before readback.
-                await asyncio.sleep(.3)
+                # The held drag must end on withdrawal, while the level
+                # still has its previous value. Do not race a timer here.
+                await hp_withdrawn.wait()
             if operation in (3, 4):
                 mask = ROUTES.index(values["direct_monitor"])
                 bit = 1 << (operation - 3)
@@ -485,7 +491,8 @@ async def exercise_headphones(run_client, binary, path, env):
         script = path.with_name(f"hp-{layout}.drive")
         script.write_text(sequence)
         await run_client(binary, "--engine-socket", path, "--layout", layout,
-                         *flags, "--drive", script, env=env)
+                         *flags, "--drive", script, env=env,
+                         observe_hp=layout == "console" and "--writes" in flags)
 
     await drive("console", """await monitor false true -80.0 dB
 await text -72.5 dB
@@ -512,6 +519,8 @@ controls pending
 hits panel:Headphones(1) 1
 await hits panel:Headphones(1) 0
 text HP 1 -73.0 dB
+notext HP 1 -75.0 dB
+echo hp-withdrawn
 await text HP 1 -75.0 dB
 await controls ready
 move @1872,711

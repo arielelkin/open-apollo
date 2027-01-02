@@ -587,6 +587,45 @@ fn signed_zero_measurements_share_one_positive_wire_baseline() {
 }
 
 #[test]
+fn a_second_writer_ends_the_turn_before_its_readback_arrives() {
+    if !same_user() {
+        return;
+    }
+    let (mut store, mut peer) = full(outputs());
+    let offer = store.panel_offer(PanelRole::Hp).unwrap();
+    let target = PanelValue::Db(-21.0);
+    let request = store.request_panel(&offer, target, PanelGesture::begin()).unwrap();
+    assert!(command(&mut peer).ends_with("&func_id=2 -21.0"));
+
+    // The first withdrawal belongs to our own turn. Another client can
+    // use its successor before we get a second pulse.
+    store.apply([(CONTROLS.into(), "".into()), (HP.into(), (-21.0).into())]);
+    assert!(!request.interrupted(&store));
+    store.apply([(CONTROLS.into(), format!("{NEXT} {PROFILE}").into())]);
+    assert!(!request.interrupted(&store));
+    store.apply([(CONTROLS.into(), "".into())]);
+    assert!(request.interrupted(&store));
+    assert_eq!(store.value(HP), Some(&Value::Number(-21.0)));
+
+    // All four updates can also arrive together, before the next repaint.
+    let (mut store, mut peer) = full(outputs());
+    let offer = store.panel_offer(PanelRole::Hp).unwrap();
+    let request = store.request_panel(&offer, target, PanelGesture::begin()).unwrap();
+    assert!(command(&mut peer).ends_with("&func_id=2 -21.0"));
+    let changes = json!({"path":"multi","data":[
+        {"path":format!("{CONTROLS}/value"),"data":""},
+        {"path":format!("{HP}/value"),"data":-21.0},
+        {"path":format!("{CONTROLS}/value"),"data":format!("{NEXT} {PROFILE}")},
+        {"path":format!("{CONTROLS}/value"),"data":""}
+    ]});
+    write!(peer.get_mut(), "{changes}\0").unwrap();
+    tick(&mut peer, 4);
+    drain_until(&mut store, "joint withdrawal", WAIT, |s| s.panel_pulse() == Some(5));
+    assert_eq!(store.value(HP), Some(&Value::Number(-21.0)));
+    assert!(request.interrupted(&store));
+}
+
+#[test]
 fn a_reread_of_another_output_breaks_continuation() {
     if !same_user() {
         return;
