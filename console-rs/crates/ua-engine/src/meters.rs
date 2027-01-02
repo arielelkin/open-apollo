@@ -158,8 +158,40 @@ pub struct MeterStats {
 struct PulseTiming {
     last: Option<Instant>,
     intervals: VecDeque<f64>,
-    panel_tick: Option<i64>,
-    panel_advanced: Option<Instant>,
+    panel: PanelProgress<Instant>,
+}
+
+/// Shared display timing and private session admission use the same tick
+/// rules, but never share a source of ticks or a clock.
+pub(crate) struct PanelProgress<T> {
+    tick: Option<i64>,
+    pub(crate) advanced: Option<T>,
+}
+
+impl<T> Default for PanelProgress<T> {
+    fn default() -> Self {
+        Self { tick: None, advanced: None }
+    }
+}
+
+impl<T> PanelProgress<T> {
+    pub(crate) fn observe(&mut self, value: &Value, now: impl FnOnce() -> T) {
+        // The first subscribe response can be cached.
+        if let Value::Number(n) = value
+            && *n > 0.0 && *n < 9.0e15 && n.fract() == 0.0
+        {
+            let tick = *n as i64;
+            if let Some(previous) = self.tick.replace(tick) {
+                if tick > previous {
+                    self.advanced = Some(now());
+                } else if tick < previous {
+                    self.advanced = None;
+                }
+            }
+        } else {
+            *self = Self::default();
+        }
+    }
 }
 
 /// Thread-safe store of meter values (`Send + Sync`).
@@ -268,25 +300,7 @@ impl MeterStore {
                 }
             }
             t.last = Some(now);
-            // The first subscribe response can be cached. Only a strictly
-            // increasing integer after that proves the observer is running.
-            if let Value::Number(n) = value
-                && *n > 0.0
-                && *n < 9.0e15
-                && n.fract() == 0.0
-            {
-                let tick = *n as i64;
-                if let Some(previous) = t.panel_tick.replace(tick) {
-                    if tick > previous {
-                        t.panel_advanced = Some(now);
-                    } else if tick < previous {
-                        t.panel_advanced = None;
-                    }
-                }
-            } else {
-                t.panel_tick = None;
-                t.panel_advanced = None;
-            }
+            t.panel.observe(value, || now);
             return true;
         }
         let slot = self.slot(key);
@@ -307,8 +321,7 @@ impl MeterStore {
     pub(crate) fn reset_progress(&self) {
         let mut t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
         t.last = None;
-        t.panel_tick = None;
-        t.panel_advanced = None;
+        t.panel = PanelProgress::default();
     }
 
     pub(crate) fn seed_with_pushes(&self, tree: &Tree, pushes: &HashMap<String, Value>) {
@@ -385,7 +398,7 @@ impl MeterStore {
 
     /// Arrival time of the last advancing observer tick since the tree loaded.
     pub fn last_panel_progress(&self) -> Option<Instant> {
-        self.timing.lock().unwrap_or_else(|e| e.into_inner()).panel_advanced
+        self.timing.lock().unwrap_or_else(|e| e.into_inner()).panel.advanced
     }
 
     /// Latest `/MeterPulse` counter.

@@ -13,6 +13,34 @@ pub struct Message {
     pub detail: Option<String>,
 }
 
+// Json maps retain only the last occurrence of a key. On the rare panel
+// reply, let serde check the original keys at both levels before accepting
+// it. PendingPanelMute checks the values against the actual gesture.
+#[cfg(all(feature = "local-socket", target_os = "linux"))]
+fn unique_receipt_fields(frame: &[u8]) -> bool {
+    use serde::{Deserialize, de::IgnoredAny};
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct Parameters {
+        func_id: IgnoredAny,
+        if_panel: IgnoredAny,
+        expected: IgnoredAny,
+        until_ns: IgnoredAny,
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct Receipt {
+        path: IgnoredAny,
+        parameters: Parameters,
+        data: Option<IgnoredAny>,
+        error: Option<IgnoredAny>,
+    }
+
+    serde_json::from_slice::<Receipt>(frame).is_ok()
+}
+
 impl Message {
     pub fn new(path: impl Into<String>, data: Option<Json>) -> Message {
         Message {
@@ -29,6 +57,14 @@ impl Message {
         let Json::Object(mut o) = json else {
             return None;
         };
+        // The panel protocol has no aliases or optional error payloads. Do not
+        // normalize a malformed receipt into an apparent success.
+        if o.get("parameters").and_then(Json::as_object).is_some_and(|p| p.contains_key("if_panel"))
+            && (o.len() != 3 || !o.get("path").is_some_and(Json::is_string)
+                || !(o.contains_key("data") || o.get("error").is_some_and(Json::is_string)))
+        {
+            return None;
+        }
         let path = match o.remove("path") {
             Some(Json::String(p)) => p,
             _ => match o.remove("url") {
@@ -72,7 +108,16 @@ impl Message {
         if *first != b'{' {
             return None;
         }
-        Message::from_json(serde_json::from_slice(frame).ok()?)
+        let msg = Message::from_json(serde_json::from_slice(frame).ok()?)?;
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        if msg.is_panel_reply() && !unique_receipt_fields(frame) {
+            return None;
+        }
+        Some(msg)
+    }
+
+    pub(crate) fn has_func_id(&self) -> bool {
+        self.parameters.as_ref().is_some_and(|p| p.contains_key("func_id"))
     }
 
     /// Correlation id echoed by the engine in `parameters.func_id` (a number, or a string on the
@@ -105,11 +150,17 @@ impl Message {
         self.data.as_ref().map(Value::from_json)
     }
 
-    pub(crate) fn is_guarded_reply(&self) -> bool {
-        self.parameters.as_ref().is_some_and(|p| p.contains_key("if_plugin") || p.contains_key("if_chain"))
+    pub(crate) fn is_panel_reply(&self) -> bool {
+        self.parameters.as_ref().is_some_and(|p| p.contains_key("if_panel") || p.contains_key("until_ns"))
+            || matches!(self.error.as_deref(), Some("openapollo.panel_declined" | "openapollo.panel_unknown"))
     }
 
-    /// Guarded plug-in SET replies echo the request, which can differ from a
+    pub(crate) fn is_guarded_reply(&self) -> bool {
+        self.is_panel_reply()
+            || self.parameters.as_ref().is_some_and(|p| p.contains_key("if_plugin") || p.contains_key("if_chain"))
+    }
+
+    /// Guarded SET replies echo the request, which can differ from a
     /// push. An ordinary engine's value echo retains its legacy semantics.
     pub fn is_value_push(&self) -> bool {
         self.error.is_none()
@@ -122,6 +173,20 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    #[test]
+    fn rejects_duplicate_receipt_fields_including_escaped_keys() {
+        let wire = r#"{"path":"/Mute/value","parameters":{"func_id":1,"if_panel":"n","expected":"false","until_ns":"1"},"data":true}"#;
+        assert!(Message::decode(wire.as_bytes()).is_some());
+        for malformed in [
+            wire.replace(r#""data""#, r#""d\u0061ta":false,"data""#),
+            wire.replace(r#""func_id""#, r#""func_id":2,"func_id""#),
+            wire.replace(r#""parameters""#, r#""parameters":{},"parameters""#),
+        ] {
+            assert!(Message::decode(malformed.as_bytes()).is_none());
+        }
+    }
 
     #[test]
     fn error_text_prefers_the_daemon_detail_and_keeps_the_code() {

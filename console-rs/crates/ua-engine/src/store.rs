@@ -28,6 +28,8 @@ use crate::value::{Json, Value};
 use crate::writer::{LocalModel, Writer};
 
 mod insert_changes;
+#[cfg(all(feature = "local-socket", target_os = "linux"))]
+pub(crate) mod panel_mute;
 mod plugin_edits;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -312,6 +314,8 @@ pub struct Store {
     retained: HashMap<String, u32>,
     handle: Option<EngineHandle>,
     generation: u64,
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    panel_session: panel_mute::Session,
     plugin_edits: HashMap<String, plugin_edits::Edit>,
     insert_changes: HashMap<String, insert_changes::Change>,
     insert_errors: HashMap<String, String>,
@@ -401,6 +405,8 @@ impl Store {
             retained: HashMap::new(),
             handle: None,
             generation: 0,
+            #[cfg(all(feature = "local-socket", target_os = "linux"))]
+            panel_session: panel_mute::Session::default(),
             plugin_edits: HashMap::new(),
             insert_changes: HashMap::new(),
             insert_errors: HashMap::new(),
@@ -639,6 +645,14 @@ impl Store {
         self.disconnect();
         self.snapshot_loaded = false;
         options.load_tree = true;
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        {
+            self.panel_session.new_connection();
+            if options.local_transport() {
+                self.set_writes_enabled(false);
+                self.flush();
+            }
+        }
         self.status = Status::Connecting(endpoint.to_string());
         let handle = Engine::connect_with_meters(endpoint, options, self.meters.clone());
         if let Some(w) = &self.waker {
@@ -763,6 +777,10 @@ impl Store {
             Update::Values(values) => {
                 let now = Instant::now();
                 for (p, v) in values {
+                    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+                    if panel_mute::binding_path(&p) {
+                        self.panel_session.updates += 1;
+                    }
                     self.apply_push(&p, v, now);
                 }
             }
@@ -882,6 +900,10 @@ impl Store {
     }
 
     fn apply_push(&mut self, path: &str, value: Value, now: Instant) {
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        if path::property_path(path) == "/devices/0/PanelControls" && self.model.tree.value(path) != Some(&value) {
+            self.panel_session.retire(self.model.tree.value(path));
+        }
         let pp = path::property_path(path);
         if let Some(h) = self.model.holds.get_mut(pp)
             && h.until > now
@@ -940,6 +962,8 @@ impl Store {
         }
         self.info = info;
         let m = &mut self.model;
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        self.panel_session.retire(m.tree.value("/devices/0/PanelControls"));
         m.tree = tree;
         m.revision += 1;
         m.log.clear();
@@ -1282,7 +1306,12 @@ impl Store {
         &mut self.writer
     }
 
+    fn local_transport(&self) -> bool {
+        self.connection().is_some_and(|h| h.options().local_transport())
+    }
+
     pub fn set_writes_enabled(&mut self, enabled: bool) {
+        let enabled = enabled && !self.local_transport();
         if !enabled {
             self.cancel_queued_plugin_edits();
         }
@@ -1301,6 +1330,7 @@ impl Store {
     /// Sets a property (`/a/FaderLevelTapered` or `/a/FaderLevelTapered/value`): the local value
     /// moves now, the wire write is coalesced (latest per path, ~60 Hz).
     pub fn set(&mut self, path: &str, value: impl Into<Value>) {
+        if self.local_transport() { return; }
         if self.default_writes {
             self.writer.reset(&mut self.model, path, value.into());
         } else {
@@ -1320,6 +1350,7 @@ impl Store {
     /// Resets a property to the engine's default (Console's double-click): `local` shows now,
     /// the engine gets `set <path>/value "default"` in its own undo step.
     pub fn reset(&mut self, path: &str, local: impl Into<Value>) {
+        if self.local_transport() { return; }
         self.begin_gesture();
         self.writer.reset(&mut self.model, path, local.into());
         self.end_gesture();

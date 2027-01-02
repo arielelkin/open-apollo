@@ -64,6 +64,8 @@ pub use session::{ModifiedSession, SessionCommand, SessionEntry, SessionState, S
 pub use meters::{MeterHandle, MeterProperty, MeterReading, MeterStats, MeterStore};
 pub use mock::{MockEngine, MockHelper, MockOptions};
 pub use store::{Changes, Refusal, Status, Store, UNDO_REDO};
+#[cfg(all(feature = "local-socket", target_os = "linux"))]
+pub use store::panel_mute::{PanelMuteOffer, PanelMuteReceipt, PendingPanelMute};
 pub use subscription::{Batch, SubscriptionPlan};
 pub use topology::{
     AuxStrip, CueOutput, HeadphoneOutput, InputKind, InputStrip, InsertPaths, MeterPaths,

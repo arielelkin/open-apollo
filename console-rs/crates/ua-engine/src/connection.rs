@@ -26,6 +26,8 @@ use crate::framing::NulFramer;
 use crate::message::Message;
 use crate::meters::MeterStore;
 use crate::path;
+#[cfg(all(feature = "local-socket", target_os = "linux"))]
+use crate::store::panel_mute::{self, PanelMuteOffer};
 use crate::tree::{SnapshotInfo, Tree};
 use crate::value::Value;
 
@@ -98,6 +100,10 @@ pub struct Options {
     /// serves as a label only. Never inferred from an address or Bonjour record.
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
     pub local_socket: Option<std::path::PathBuf>,
+    /// Accept typed MON mute-on requests only over the verified Unix transport.
+    /// The local transport never permits ordinary writes.
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    pub allow_panel_mute: bool,
     /// Sent as `{"path":"client_id","data":…}` (Console sends `console`).
     pub client_id: String,
     /// 32 hex digits identifying this client machine, sent as `{"path":"networkID",…}`.
@@ -108,7 +114,7 @@ pub struct Options {
     /// Send `get /ping` this often (the helper's keep-alive; Console pings every 5 s). The
     /// `{"path":"/ping","data":true}` replies are consumed.
     pub ping_interval: Option<Duration>,
-    /// Permit `set`/`post`. Leave false against a real engine unless the user asked for writes.
+    /// Permit ordinary `set`/`post` on TCP only. Leave false unless the user asked for writes.
     pub allow_writes: bool,
     pub send_identity: bool,
     pub reconnect: bool,
@@ -132,6 +138,8 @@ impl Default for Options {
         Options {
             #[cfg(all(feature = "local-socket", target_os = "linux"))]
             local_socket: None,
+            #[cfg(all(feature = "local-socket", target_os = "linux"))]
+            allow_panel_mute: false,
             client_id: "uaconsole".into(),
             network_id: random_network_id(),
             network_id_key: "networkID".into(),
@@ -151,6 +159,37 @@ impl Default for Options {
 }
 
 impl Options {
+    pub(crate) fn local_transport(&self) -> bool {
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        return self.local_socket.is_some();
+        #[cfg(not(all(feature = "local-socket", target_os = "linux")))]
+        false
+    }
+
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    fn panel_ready(&self, shared: &Shared, updates: u64) -> bool {
+        self.local_transport() && self.allow_panel_mute && !shared.closed.load(Relaxed)
+            && shared.panel_updates.load(Relaxed) == updates
+            && shared.panel_progress.lock().unwrap_or_else(|e| e.into_inner()).advanced
+                .is_some_and(|at| (0..1_000_000_000).contains(&(panel_mute::boot_ns() - at)))
+    }
+
+    fn permits_command(&self, command: &Command, shared: &Shared) -> bool {
+        // An embedded terminator would start a second command. JSON identity
+        // and batch payloads escape it, but plain text fields do not.
+        let invalid = match command {
+            Command::Get { path, .. } | Command::Subscribe(path) | Command::Unsubscribe(path) => path.contains('\0'),
+            Command::Set { path, value } => path.contains("if_panel=") || path.contains('\0') || value.contains('\0'),
+            Command::Post { path, payload } => path.contains('\0') || payload.as_ref().is_some_and(|s| s.contains('\0')),
+            _ => false,
+        };
+        if invalid || (self.local_transport() && command.is_write()) {
+            shared.counters.refused_writes.fetch_add(1, Relaxed);
+            return false;
+        }
+        !command.is_write() || command.is_socket_hint() || shared.require_writes().is_ok()
+    }
+
     /// How long to wait before reconnect attempt `attempt` (1, 2, ...): doubling from
     /// `min_backoff` up to `max_backoff`, or [`LOCAL_MAX_BACKOFF`] for a local engine.
     pub fn retry_delay(&self, endpoint: &Endpoint, attempt: u32) -> Duration {
@@ -288,6 +327,10 @@ struct Shared {
     /// The write gate: [`Options::allow_writes`] at connect, then
     /// [`EngineHandle::set_allow_writes`].
     allow_writes: AtomicBool,
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    panel_updates: AtomicU64,
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    panel_progress: Mutex<crate::meters::PanelProgress<i64>>,
     next_func_id: AtomicU64,
     counters: AtomicCounters,
     waker: Mutex<Option<Waker>>,
@@ -314,9 +357,28 @@ impl Shared {
     }
 }
 
-enum PluginSet {
+enum GuardedSet {
     Parameter { load_id: String, value: f64 },
     Insert { chain: String, title: String },
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    PanelMute { nonce: String, until_ns: i64, updates: u64 },
+}
+
+impl GuardedSet {
+    fn check(&self, options: &Options, shared: &Shared) -> Result<Duration> {
+        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+        if let Self::PanelMute { updates, until_ns, .. } = self {
+            if !options.panel_ready(shared, *updates) {
+                return Err(Error::WriteRefused);
+            }
+            if !panel_mute::fresh_dispatch(*until_ns) {
+                return Err(Error::Timeout);
+            }
+            return Ok(Duration::from_secs(2));
+        }
+        shared.require_writes()?;
+        Ok(options.request_timeout)
+    }
 }
 
 enum Request {
@@ -324,10 +386,10 @@ enum Request {
         command: Command,
         generation: u64,
     },
-    PluginSet {
+    GuardedSet {
         generation: u64,
         property: String,
-        edit: PluginSet,
+        edit: GuardedSet,
         deadline: Instant,
         reply: mpsc::Sender<Result<Message>>,
     },
@@ -394,15 +456,23 @@ impl Engine {
     /// Like [`Engine::connect`], feeding an existing meter store.
     pub fn connect_with_meters(
         endpoint: Endpoint,
-        options: Options,
+        mut options: Options,
         meters: Arc<MeterStore>,
     ) -> EngineHandle {
+        if options.local_transport() {
+            options.allow_writes = false;
+            options.console_hello = false;
+        }
         let shared = Arc::new(Shared {
             state: Mutex::new(ConnectionState::Idle),
             generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             cancel_write: Notify::new(),
             allow_writes: AtomicBool::new(options.allow_writes),
+            #[cfg(all(feature = "local-socket", target_os = "linux"))]
+            panel_updates: AtomicU64::new(0),
+            #[cfg(all(feature = "local-socket", target_os = "linux"))]
+            panel_progress: Mutex::default(),
             next_func_id: AtomicU64::new(1),
             counters: AtomicCounters::default(),
             waker: Mutex::new(None),
@@ -483,7 +553,7 @@ impl EngineHandle {
     /// Opens or closes the connection's write gate (the user turned engine writes on or off).
     /// [`EngineHandle::options`] keeps the value the connection was made with.
     pub fn set_allow_writes(&self, on: bool) {
-        self.shared.allow_writes.store(on, Relaxed);
+        self.shared.allow_writes.store(on && !self.options.local_transport(), Relaxed);
     }
 
     pub fn options(&self) -> &Options {
@@ -529,7 +599,7 @@ impl EngineHandle {
     /// Queues a command. `set`/`post` are refused unless `allow_writes`; anything is refused while
     /// disconnected (commands are never replayed into a later connection).
     pub fn send(&self, command: Command) -> Result<()> {
-        if command.is_write() && !command.is_socket_hint() && self.shared.require_writes().is_err() {
+        if !self.options.permits_command(&command, &self.shared) {
             log::info!("refused write on read-only connection: {command}");
             return Err(Error::WriteRefused);
         }
@@ -564,7 +634,7 @@ impl EngineHandle {
         if !valid_plugin_load_id(load_id) || !input_parameter(property) || !(0.0..=1.0).contains(&value) {
             return Err(Error::Other("invalid plug-in parameter edit".into()));
         }
-        self.request_plugin_set(generation, property, PluginSet::Parameter { load_id: load_id.into(), value })
+        self.request_guarded_set(generation, property, GuardedSet::Parameter { load_id: load_id.into(), value })
     }
 
     pub(crate) fn request_insert_change(
@@ -574,11 +644,25 @@ impl EngineHandle {
         if !matches!(target, Some((0, _, _))) || !valid_plugin_load_id(chain) || title.contains(char::is_control) {
             return Err(Error::Other("invalid plug-in assignment".into()));
         }
-        self.request_plugin_set(generation, property, PluginSet::Insert { chain: chain.into(), title: title.into() })
+        self.request_guarded_set(generation, property, GuardedSet::Insert { chain: chain.into(), title: title.into() })
     }
 
-    fn request_plugin_set(&self, generation: u64, property: &str, edit: PluginSet) -> Result<PendingReply> {
-        self.shared.require_writes()?;
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    pub(crate) fn panel_ready(&self, updates: u64) -> bool {
+        self.options.panel_ready(&self.shared, updates)
+    }
+
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    pub(crate) fn request_panel_mute(
+        &self, offer: &PanelMuteOffer, until_ns: i64, updates: u64,
+    ) -> Result<PendingReply> {
+        self.request_guarded_set(offer.generation(), offer.property(), GuardedSet::PanelMute {
+            nonce: offer.nonce().to_owned(), until_ns, updates,
+        })
+    }
+
+    fn request_guarded_set(&self, generation: u64, property: &str, edit: GuardedSet) -> Result<PendingReply> {
+        let timeout = edit.check(&self.options, &self.shared)?;
         if self.shared.closed.load(Relaxed) {
             return Err(Error::Closed);
         }
@@ -587,11 +671,11 @@ impl EngineHandle {
         }
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(Request::PluginSet {
+            .send(Request::GuardedSet {
                 generation,
                 property: property.to_owned(),
                 edit,
-                deadline: Instant::now() + self.options.request_timeout,
+                deadline: Instant::now() + timeout,
                 reply,
             })
             .map_err(|_| Error::Closed)?;
@@ -622,7 +706,9 @@ impl EngineHandle {
     fn read_post(&self, path: &'static str, payload: String) -> PendingReply {
         let (reply, rx) = mpsc::channel();
         let id = self.shared.next_func_id.fetch_add(1, Relaxed);
-        if !self.shared.state().is_connected() {
+        if self.options.local_transport() {
+            let _ = reply.send(Err(Error::WriteRefused));
+        } else if !self.shared.state().is_connected() {
             let _ = reply.send(Err(Error::NotConnected));
         } else if self.tx.send(Request::ReadPost {
             id, generation: self.generation(), command: Command::Post { path: path.into(), payload: Some(payload) },
@@ -641,7 +727,9 @@ impl EngineHandle {
     ) -> PendingReply {
         let (reply, rx) = mpsc::channel();
         let id = self.shared.next_func_id.fetch_add(1, Relaxed);
-        if !self.shared.state().is_connected() {
+        if path.contains('\0') {
+            let _ = reply.send(Err(Error::WriteRefused));
+        } else if !self.shared.state().is_connected() {
             let _ = reply.send(Err(Error::NotConnected));
         } else if self
             .tx
@@ -791,6 +879,17 @@ impl Task {
             if uid.is_root() || uid != rustix::process::geteuid() {
                 return Err(ErrorKind::PermissionDenied.into());
             }
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+            let dir = parent.symlink_metadata()?;
+            let socket = path.symlink_metadata()?;
+            if !dir.is_dir() || dir.uid() != uid.as_raw() || dir.mode() & 0o7777 != 0o700
+                || parent.canonicalize()? != parent
+                || !socket.file_type().is_socket() || socket.uid() != uid.as_raw()
+                || socket.mode() & 0o7777 != 0o600
+            {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
             let stream = tokio::net::UnixStream::connect(path).await?;
             if stream.peer_cred()?.uid() != uid.as_raw() {
                 return Err(ErrorKind::PermissionDenied.into());
@@ -828,6 +927,10 @@ impl Task {
                         #[cfg(all(feature = "local-socket", target_os = "linux"))]
                         Stream::Local(s) => self.session(s.into_split(), &mut rx).await,
                     };
+                    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+                    if self.options.local_transport() {
+                        *self.shared.panel_progress.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+                    }
                     self.meters.reset_progress();
                     match end {
                         End::Closed => break,
@@ -883,7 +986,7 @@ impl Task {
             Request::Close => false,
             Request::Get { reply, .. }
             | Request::ReadPost { reply, .. }
-            | Request::PluginSet { reply, .. } => {
+            | Request::GuardedSet { reply, .. } => {
                 let _ = reply.send(Err(Error::NotConnected));
                 true
             }
@@ -1076,7 +1179,7 @@ impl Task {
             } => {
                 if g != generation {
                     self.shared.counters.dropped.fetch_add(1, Relaxed);
-                } else if command.is_write() && !command.is_socket_hint() && self.shared.require_writes().is_err() {
+                } else if !self.options.permits_command(&command, &self.shared) {
                     // Defence in depth: the handle already refuses these.
                     return true;
                 } else {
@@ -1089,7 +1192,7 @@ impl Task {
                     self.shared.counters.commands_out.fetch_add(1, Relaxed);
                 }
             }
-            Request::PluginSet {
+            Request::GuardedSet {
                 generation: requested_generation,
                 property,
                 edit,
@@ -1098,15 +1201,19 @@ impl Task {
             } => {
                 if requested_generation != generation {
                     let _ = reply.send(Err(Error::Disconnected));
-                } else if let Err(e) = self.shared.require_writes() {
+                } else if let Err(e) = edit.check(&self.options, &self.shared) {
                     let _ = reply.send(Err(e));
                 } else if Instant::now() >= deadline {
                     let _ = reply.send(Err(Error::Timeout));
                 } else {
                     let id = self.next_func_id();
                     let (guard, value) = match edit {
-                        PluginSet::Parameter { load_id, value } => (format!("if_plugin={load_id}"), Value::Number(value)),
-                        PluginSet::Insert { chain, title } => (format!("if_chain={chain}"), Value::String(title)),
+                        GuardedSet::Parameter { load_id, value } => (format!("if_plugin={load_id}"), Value::Number(value)),
+                        GuardedSet::Insert { chain, title } => (format!("if_chain={chain}"), Value::String(title)),
+                        #[cfg(all(feature = "local-socket", target_os = "linux"))]
+                        GuardedSet::PanelMute { nonce, until_ns, .. } => (
+                            format!("if_panel={nonce}&expected=false&until_ns={until_ns}"), Value::Bool(true),
+                        ),
                     };
                     let path = format!("{property}/value?{guard}&func_id={id}");
                     let cmd = Command::set_raw(path, value.wire_text(false));
@@ -1143,6 +1250,10 @@ impl Task {
                 );
             }
             Request::ReadPost { id, generation: requested_generation, command, timeout, reply } => {
+                if self.options.local_transport() {
+                    let _ = reply.send(Err(Error::WriteRefused));
+                    return true;
+                }
                 if requested_generation != generation {
                     let _ = reply.send(Err(Error::Disconnected));
                     return true;
@@ -1184,8 +1295,15 @@ impl Task {
                 continue;
             };
             let multi = msg.is_multi();
+            if multi && msg.is_panel_reply() {
+                continue;
+            }
             // Some engines address the entire envelope to a single GET.
-            let inner = if multi && msg.func_id().is_some_and(|id| pending.contains_key(&id)) {
+            // Keep private tags even after expiry so late replies are dropped
+            // intact instead of flattening them into untagged observations.
+            let inner = if multi && ((self.options.local_transport() && msg.has_func_id())
+                || msg.func_id().is_some_and(|id| pending.contains_key(&id)))
+            {
                 vec![msg]
             } else {
                 msg.flattened()
@@ -1198,9 +1316,17 @@ impl Task {
                 let guarded = m.is_guarded_reply();
                 let id = match m.func_id() {
                     Some(id) => Some(id),
+                    None if self.options.local_transport() && m.has_func_id() => continue,
                     None if !guarded && m.error.is_some() => pending_for_path(pending, &m.path),
                     None => None,
                 };
+                // Only a guarded edit on the private stream can consume a
+                // panel receipt. In particular it cannot satisfy a GET.
+                if m.is_panel_reply() && (multi || !self.options.local_transport()
+                    || !id.and_then(|id| pending.get(&id)).is_some_and(|p| p.fallback_path.is_none()))
+                {
+                    continue;
+                }
                 if let Some(id) = id
                     && let Some(p) = pending.remove(&id)
                 {
@@ -1215,19 +1341,32 @@ impl Task {
                     self.resolve(p, m, pending, load, out);
                     continue;
                 }
-                // A late guarded refusal must not undo a subsequent edit of this path.
-                if guarded {
+                // Late private replies cannot become observations. TCP engines
+                // can still send unsolicited tagged value echoes.
+                if guarded || (self.options.local_transport() && m.has_func_id()) {
                     continue;
                 }
                 if m.is_value_push() {
                     let v = m.value().unwrap_or(Value::Null);
+                    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+                    if self.options.local_transport() && self.options.load_tree && load.is_none()
+                        && m.path == "/MeterPulse/value"
+                    {
+                        self.shared.panel_progress.lock().unwrap_or_else(|e| e.into_inner())
+                            .observe(&v, panel_mute::boot_ns);
+                    }
                     if self.meters.ingest(&m.path, &v) {
                         if let Some(l) = load {
                             l.meter_pushes.insert(path::property_path(&m.path).to_owned(), v);
                         }
                         continue;
                     }
-                    values.push((path::property_path(&m.path).to_owned(), v));
+                    let property = path::property_path(&m.path);
+                    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+                    if self.options.local_transport() && panel_mute::binding_path(property) {
+                        self.shared.panel_updates.fetch_add(1, Relaxed);
+                    }
+                    values.push((property.to_owned(), v));
                 } else if m.path == "/ping" && m.error.is_none() {
                     // Keep-alive reply.
                 } else if let Some(err) = m.error_text() {
@@ -1264,6 +1403,12 @@ impl Task {
                 // Don't accept an expired edit between periodic timeout sweeps.
                 if request.fallback_path.is_none() && Instant::now() >= request.deadline {
                     let _ = tx.send(Err(Error::Timeout));
+                    return;
+                }
+                // Preserve the complete envelope for PendingPanelMute to
+                // validate before interpreting any claimed non-publication.
+                if request.fallback_path.is_none() && self.options.local_transport() {
+                    let _ = tx.send(Ok(msg));
                     return;
                 }
                 let r = match msg.error_text() {
@@ -1318,6 +1463,10 @@ impl Task {
             for path in stubs {
                 let id = self.next_func_id();
                 let cmd = Command::get_recursive(format!("{path}?func_id={id}"));
+                if !self.options.permits_command(&cmd, &self.shared) {
+                    l.failed = Some("invalid recursive GET path".into());
+                    return;
+                }
                 out.extend(NulFramer::encode(&cmd.text()));
                 self.shared.counters.commands_out.fetch_add(1, Relaxed);
                 pending.insert(
@@ -1361,16 +1510,21 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(5);
 
     fn ready_peer() -> (EngineHandle, BufReader<Peer>) {
+        tcp_peer(false)
+    }
+
+    fn tcp_peer(load_tree: bool) -> (EngineHandle, BufReader<Peer>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
         let handle = Engine::connect(endpoint, Options {
             send_identity: false,
             console_hello: false,
-            load_tree: false,
+            load_tree,
             reconnect: false,
             ..Options::default()
         });
-        while !matches!(handle.updates().recv_timeout(WAIT).unwrap(), Update::State(ConnectionState::Ready)) {}
+        let target = if load_tree { ConnectionState::Loading } else { ConnectionState::Ready };
+        while !matches!(handle.updates().recv_timeout(WAIT).unwrap(), Update::State(s) if s == target) {}
         let (peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(WAIT)).unwrap();
         (handle, BufReader::new(peer))
@@ -1383,48 +1537,87 @@ mod tests {
         String::from_utf8(frame).unwrap()
     }
 
+    #[test]
+    fn rejects_recursive_stub_with_embedded_terminator() {
+        let (handle, mut peer) = tcp_peer(true);
+        assert_eq!(command(&mut peer), "get /?func_id=1&recursive=1");
+        let root = serde_json::json!({"path":"/","parameters":{"func_id":1},
+            "data":{"children":{"bad\0path":{}}}});
+        write!(peer.get_mut(), "{root}\0").unwrap();
+        assert!(matches!(handle.updates().recv_timeout(WAIT).unwrap(),
+            Update::State(ConnectionState::Failed(_))));
+        assert!(peer.fill_buf().unwrap().is_empty());
+        assert_eq!(handle.counters().commands_out, 1);
+    }
+
+    #[test]
+    fn tcp_still_delivers_unsolicited_tagged_echoes() {
+        let (handle, mut peer) = ready_peer();
+        let echo = serde_json::json!({"path":"/probe/value","parameters":{"func_id":42},"data":true});
+        write!(peer.get_mut(), "{echo}\0").unwrap();
+        let Update::Values(values) = handle.updates().recv_timeout(WAIT).unwrap() else { panic!() };
+        assert_eq!(values, [("/probe".to_owned(), Value::Bool(true))]);
+    }
+
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
     #[test]
     fn local_socket_carries_one_gated_engine_session() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         use std::os::unix::net::UnixListener;
-
-        let path = std::env::temp_dir().join(format!("ua-{}.sock", random_network_id()));
+        let dir = std::env::temp_dir().join(format!("ua-{}", random_network_id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("engine.sock");
         let listener = UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let options = Options {
             local_socket: Some(path.clone()),
+            allow_panel_mute: true,
             send_identity: false,
             console_hello: false,
-            load_tree: false,
+            load_tree: true,
             reconnect: false,
             ..Options::default()
         };
-        let remote = Engine::connect(Endpoint::new("192.0.2.1", 0), options.clone());
-        let next = || remote.updates().recv_timeout(WAIT).unwrap();
-        assert!(matches!(next(), Update::State(ConnectionState::Connecting)));
-        assert!(matches!(next(), Update::State(ConnectionState::Failed(_))));
-        assert_eq!(remote.generation(), 0);
-        drop(remote);
+        let rejected = |host: &str| {
+            let remote = Engine::connect(Endpoint::new(host, 0), options.clone());
+            let next = || remote.updates().recv_timeout(WAIT).unwrap();
+            assert!(matches!(next(), Update::State(ConnectionState::Connecting)));
+            assert!(matches!(next(), Update::State(ConnectionState::Failed(_))));
+            assert_eq!(remote.generation(), 0);
+        };
+        rejected("192.0.2.1");
+        for (target, private) in [(&dir, 0o700), (&path, 0o600)] {
+            std::fs::set_permissions(target, std::fs::Permissions::from_mode(private | 0o040)).unwrap();
+            rejected("127.0.0.1");
+            std::fs::set_permissions(target, std::fs::Permissions::from_mode(private)).unwrap();
+        }
 
         let handle = Engine::connect(Endpoint::new("127.0.0.1", 0), options);
         let next = || handle.updates().recv_timeout(WAIT).unwrap();
         assert!(matches!(next(), Update::State(ConnectionState::Connecting)));
         let state = next();
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
         let uid = rustix::process::getuid();
         if uid.is_root() || uid != rustix::process::geteuid() {
             assert!(matches!(state, Update::State(ConnectionState::Failed(_))));
             assert_eq!(handle.generation(), 0);
             return;
         }
-        assert!(matches!(state, Update::State(ConnectionState::Ready)));
+        assert!(matches!(state, Update::State(ConnectionState::Loading)));
         assert_eq!(handle.generation(), 1);
         listener.set_nonblocking(true).unwrap();
         let (socket, _) = listener.accept().unwrap();
         socket.set_read_timeout(Some(WAIT)).unwrap();
         let mut peer = BufReader::new(socket);
+        assert_eq!(command(&mut peer), "get /?func_id=1&recursive=1");
+        let root = serde_json::json!({"path":"/","parameters":{"func_id":1},"data":{}});
+        write!(peer.get_mut(), "{root}\0").unwrap();
+        assert!(matches!(next(), Update::Tree { .. }));
+        assert!(matches!(next(), Update::State(ConnectionState::Ready)));
         let read = handle.request("/probe/value", false);
-        assert_eq!(command(&mut peer), "get /probe/value?func_id=1");
-        let reply = serde_json::json!({"path":"/probe/value","parameters":{"func_id":1},"data":false});
+        assert_eq!(command(&mut peer), "get /probe/value?func_id=2");
+        let reply = serde_json::json!({"path":"/probe/value","parameters":{"func_id":2},"data":false});
         write!(peer.get_mut(), "{reply}\0").unwrap();
         assert_eq!(read.wait(WAIT).unwrap().value(), Some(Value::Bool(false)));
 
@@ -1433,16 +1626,50 @@ mod tests {
         let edit = Command::set_raw("/probe/value", "true");
         assert!(matches!(handle.send(edit.clone()), Err(Error::WriteRefused)));
         handle.set_allow_writes(true);
-        handle.send(edit).unwrap();
-        assert_eq!(command(&mut peer), "set /probe/value?func_id=2 true");
+        assert!(!handle.allows_writes());
+        assert!(matches!(handle.send(edit), Err(Error::WriteRefused)));
+        let expired = handle.request_with_timeout("/probe/value", false, Duration::ZERO);
+        assert_eq!(command(&mut peer), "get /probe/value?func_id=3");
+        assert!(matches!(expired.wait(WAIT), Err(Error::Timeout)));
+        let late = serde_json::json!({"path":"/probe/value","parameters":{"func_id":3},"data":false});
+        let envelope = serde_json::json!({"path":"multi","parameters":{"func_id":3},
+            "data":[{"path":"/probe/value","data":false}]});
         let push = serde_json::json!({"path":"/probe/value","data":true});
-        write!(peer.get_mut(), "{push}\0").unwrap();
+        write!(peer.get_mut(), "{late}\0{envelope}\0{push}\0").unwrap();
         let Update::Values(values) = next() else { panic!() };
         assert_eq!(values, [("/probe".to_owned(), Value::Bool(true))]);
+        // Even a request already queued must not cross a reconnect,
+        // a notification waiting for drain, or a suspended dispatch.
+        for n in [1.0, 2.0] {
+            handle.meters.ingest("/MeterPulse", &Value::Number(n));
+        }
+        assert!(!handle.panel_ready(0));
+        for n in [1, 2] {
+            let tick = serde_json::json!({"path":"/MeterPulse/value","data":n});
+            write!(peer.get_mut(), "{tick}\0").unwrap();
+        }
+        write!(peer.get_mut(), "{push}\0").unwrap();
+        assert!(matches!(next(), Update::Values(_)));
+        assert!(handle.panel_ready(0));
+        let queued = |generation, updates, until_ns| {
+            let (reply, rx) = mpsc::channel();
+            handle.tx.send(Request::GuardedSet {
+                generation,
+                property: "/devices/0/outputs/4/Mute".into(),
+                edit: GuardedSet::PanelMute { nonce: LOAD.into(), updates, until_ns },
+                deadline: Instant::now() + WAIT,
+                reply,
+            }).unwrap();
+            rx.recv_timeout(WAIT).unwrap()
+        };
+        let now = panel_mute::boot_ns();
+        assert!(matches!(queued(0, 0, now + 2_000_000_000), Err(Error::Disconnected)));
+        assert!(matches!(queued(1, 1, now + 2_000_000_000), Err(Error::WriteRefused)));
+        assert!(matches!(queued(1, 0, now + 1_500_000_000), Err(Error::Timeout)));
         let counters = handle.counters();
         assert_eq!(counters.connects, 1);
-        assert_eq!(counters.commands_out, 3);
-        assert_eq!(counters.refused_writes, 1);
+        assert_eq!(counters.commands_out, 4);
+        assert_eq!(counters.refused_writes, 2);
     }
 
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
@@ -1511,6 +1738,8 @@ mod tests {
         let edit = |g, p: &str, id: &str, v| handle.request_plugin_parameter(g, p, id, v);
         assert!(matches!(edit(gen_id, PARAM, LOAD, 0.5), Err(Error::WriteRefused)));
         handle.set_allow_writes(true);
+        let raw = Command::set_raw(format!("/devices/0/outputs/4/Mute/value?if_panel={LOAD}"), "true");
+        assert!(matches!(handle.send(raw), Err(Error::WriteRefused)));
         assert!(matches!(edit(gen_id - 1, PARAM, LOAD, 0.5), Err(Error::NotConnected)));
         for id in ["", "0123456789abcdef0123456789abcdeA", &format!("{LOAD}&func_id=0")] {
             assert!(edit(gen_id, PARAM, id, 0.5).is_err());
@@ -1529,10 +1758,10 @@ mod tests {
         // Simulate requests admitted before the transport or gate changed.
         let queued = |generation, deadline| {
             let (reply, rx) = mpsc::channel();
-            handle.tx.send(Request::PluginSet {
+            handle.tx.send(Request::GuardedSet {
                 generation,
                 property: PARAM.into(),
-                edit: PluginSet::Parameter { load_id: LOAD.into(), value: 0.5 },
+                edit: GuardedSet::Parameter { load_id: LOAD.into(), value: 0.5 },
                 deadline,
                 reply,
             }).unwrap();
