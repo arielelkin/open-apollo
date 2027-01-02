@@ -226,14 +226,20 @@ REC_N=0; PLAY_N=0
 REC_ID=(); REC_SLOT=(); REC_NAME=()
 PLAY_ID=(); PLAY_SLOT=(); PLAY_NAME=()
 MAP_SOURCE=""
+MAP_MODEL=""
 APOLLO_CARD=""
 
 parse_io_map() {   # stdin: io_map text
     local dir ch slot hex name
+    MAP_MODEL=""
     REC_N=0; PLAY_N=0
     REC_ID=(); REC_SLOT=(); REC_NAME=()
     PLAY_ID=(); PLAY_SLOT=(); PLAY_NAME=()
     while read -r dir ch slot hex name; do
+        if [ "$dir" = model ]; then
+            MAP_MODEL=${name%%" (device type"*}
+            continue
+        fi
         case "$ch" in ''|*[!0-9]*) continue ;; esac
         case "$slot" in ''|*[!0-9]*) continue ;; esac
         case "$hex" in 0x[0-9a-fA-F]*) ;; *) continue ;; esac
@@ -245,6 +251,7 @@ parse_io_map() {   # stdin: io_map text
             [ $((ch + 1)) -gt $PLAY_N ] && PLAY_N=$((ch + 1))
         fi
     done < <(awk '
+        /^model[ \t]/ { sub(/^model[ \t]+/, ""); print "model - - -", $0; next }
         /^record:/   { d = "rec";  next }
         /^playback:/ { d = "play"; next }
         d != "" && $1 == "ch" && $3 == "slot" {
@@ -701,7 +708,7 @@ log "PipeWire is up"
 # 1+2 positions on an x4 would send audio to LINE 3+4.
 PW_QUERY_PY='
 import json, re, sys
-want, mode, rec, play, selected = sys.argv[1:]
+want, mode, rec, play, selected, model = sys.argv[1:]
 try:
     objs = json.load(sys.stdin)
 except Exception:
@@ -773,6 +780,38 @@ if mode == "profile":
         print("unlisted")
     sys.exit(0)
 
+# After a switch, stale Pro Audio nodes can coexist with another active
+# profile. Only compare numeric indices against an actual enumeration.
+info = device_info.get(selected, {})
+params = info.get("params") or {}
+for active in params.get("Profile") or []:
+    if active.get("name", "pro-audio") != "pro-audio":
+        sys.exit(0)
+    if "index" in active and (type(active["index"]) is not int or active["index"] < 0
+            or (params.get("EnumProfile") and active["index"] != pro_audio_index(info))):
+        sys.exit(0)
+
+def matches_pcm(p, direction, width):
+    media, stream = ("Audio/Source", "capture") if direction == "input" else ("Audio/Sink", "playback")
+    if p.get("media.class", media) != media or p.get("api.alsa.pcm.stream", stream) != stream:
+        return False
+    # ua_audio.c registers a single duplex PCM at device 0.
+    if str(p.get("api.alsa.pcm.device", 0)) != "0":
+        return False
+    if str(p.get("audio.channels", width)) != width:
+        return False
+    # The MkII map targets AUXn by ALSA index. Width alone cannot
+    # identify it (the Twin X also has a 16/10 layout).
+    if model == "Apollo Twin MkII" and "audio.position" in p:
+        positions = p["audio.position"]
+        if isinstance(positions, str):
+            positions = positions.strip()
+            if positions.startswith("[") and positions.endswith("]"):
+                positions = positions[1:-1]
+            positions = re.split(r"\s*,\s*|\s+", positions.strip())
+        return positions == [f"AUX{i}" for i in range(int(width))]
+    return True
+
 def node(direction, width):
     exact, unknown = [], []
     for p in nodes:
@@ -799,7 +838,7 @@ def node(direction, width):
         elif single:
             unknown.append(p)
     candidates = exact or unknown
-    if len(candidates) == 1 and str(candidates[0].get("audio.channels", width)) == width:
+    if len(candidates) == 1 and matches_pcm(candidates[0], direction, width):
         # WirePlumber resolves names across the graph, independently of card ID.
         name = candidates[0]["node.name"]
         if all_names.count(name) == 1:
@@ -811,7 +850,7 @@ if inp and out and inp != out:
 '
 pw_query() {
     pw-dump 2>/dev/null | python3 -c "$PW_QUERY_PY" "$APOLLO_CARD" "$1" \
-        "$REC_N" "$PLAY_N" "${2:-}" 2>/dev/null || true
+        "$REC_N" "$PLAY_N" "${2:-}" "$MAP_MODEL" 2>/dev/null || true
 }
 
 # Text fallback only when pw-dump has no Apollo device, never on a mismatch.

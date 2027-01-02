@@ -216,6 +216,75 @@ source "$@"
         props["node.name"] = "alsa_input.mkii.multichannel-input"
         self.setup_map(pair)
 
+    def test_declared_pcm_layout(self):
+        pair = apollo("duo", 12, 2)
+        source, sink = (obj["info"]["props"] for obj in pair[1:])
+        source.update({"media.class": "Audio/Source", "api.alsa.pcm.stream": "capture",
+                       "api.alsa.pcm.device": 0, "audio.position": [f"AUX{i}" for i in range(16)]})
+        sink.update({"media.class": "Audio/Sink", "api.alsa.pcm.stream": "playback",
+                     "api.alsa.pcm.device": "0",
+                     "audio.position": "[ " + ", ".join(f"AUX{i}" for i in range(10)) + " ]"})
+        del source["audio.channels"]
+        self.setup_map(pair, expected=(12, "duo"))
+
+    def test_conflicting_pcm_identity(self):
+        for index, key, value in (
+                (1, "media.class", "Audio/Sink"),
+                (2, "media.class", "Stream/Output/Audio"),
+                (1, "api.alsa.pcm.stream", "playback"),
+                (2, "api.alsa.pcm.stream", "capture"),
+                (1, "api.alsa.pcm.device", 1),
+                (2, "api.alsa.pcm.device", "1")):
+            with self.subTest(key=key, value=value):
+                pair = apollo("duo", 12, 2)
+                pair[index]["info"]["props"][key] = value
+                self.setup_map(pair, profile_calls=["12 1"])
+
+    def test_mkii_positions_must_match_channel_indices(self):
+        positions = [f"AUX{i}" for i in range(16)]
+        for order in (["AUX1", "AUX0"] + positions[2:], ["AUX1"] + positions[1:],
+                      positions[:-1], positions + ["AUX16"]):
+            with self.subTest(order=order):
+                pair = apollo("duo", 12, 2)
+                props = pair[1]["info"]["props"]
+                del props["audio.channels"]
+                props["audio.position"] = order
+                self.setup_map(pair, profile_calls=["12 1"])
+
+        restarted = apollo("duo", 52, 2)
+        restarted[2]["info"]["props"]["audio.position"] = " ".join(reversed(positions[:10]))
+        self.setup_map(apollo("duo", 12, 2), restart=restarted,
+                       restart_error="Cannot verify the selected Apollo",
+                       profile_calls=["12 1", "52 1"])
+
+    def test_mkii_positions_are_not_inferred_from_width(self):
+        pair = apollo("other", 12, 2)
+        pair[1]["info"]["props"]["audio.position"] = [f"AUX{i}" for i in reversed(range(16))]
+        self.setup_map(pair, model="twin-x", expected=(12, "other"))
+        self.setup_map(pair, omit_model=True, expected=(12, "other"))
+
+    def test_active_profile_index_cannot_be_a_boolean(self):
+        pair = apollo("duo", 12, 2, profiles=[(1, "pro-audio")])
+        pair[0]["info"]["params"]["Profile"] = [{"index": True}]
+        self.setup_map(pair, profile_calls=["12 1"])
+
+    def test_stale_active_profile(self):
+        pair = apollo("duo", 12, 2, profiles=[(1, "multichannel"), (4, "pro-audio")])
+        params = pair[0]["info"]["params"]
+        for active in ({"name": "multichannel"}, {"index": 1}):
+            with self.subTest(active=active):
+                params["Profile"] = [active]
+                self.setup_map(pair, profile_calls=["12 4"])
+        params["Profile"] = [{"name": "pro-audio", "index": 4}]
+        other = apollo("other", 11, 1)
+        other[0]["info"]["params"] = {"Profile": [{"name": "off"}]}
+        self.setup_map(other + pair, expected=(12, "duo"), profile_calls=["12 4"])
+
+        restarted = apollo("duo", 52, 2)
+        restarted[0]["info"]["params"] = {"Profile": [{"name": "off"}]}
+        self.setup_map(pair, restart=restarted, restart_error="Cannot verify the selected Apollo",
+                       profile_calls=["12 4", "52 1"])
+
     def test_x4_at_192k(self):
         # Both captured maps expose 22/24 ALSA channels. Only DMA slots shrink.
         self.setup_map(apollo("x4", 11, 2, (22, 24)), expected=(11, "x4"),
