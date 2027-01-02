@@ -26,7 +26,7 @@ pub struct TextStyle {
 }
 
 /// One drawing command, in window points. Console art is 2× (image px = 2 × pt).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Draw {
     /// `key` is an `images/`-relative path or `plugin:<EffectName>`. `slice` = 9-slice insets in
     /// image px (corners keep their size). `tint` multiplies colour and alpha.

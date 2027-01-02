@@ -6,12 +6,20 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Transport for the local session owner. Ordinary engines and read-only
+# observers require neither a Unix socket nor a desktop status stream.
+panel-compat = ["dep:rustix"]
+
 [dependencies]
 log = "0.4"
 serde_json = "1"
 rack = { version = "0.1.0", path = "../rack" }
 ua-engine = { version = "0.1.0", path = "../ua-engine" }
 base64 = "0.22.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { optional = true, version = "1.1.5", features = ["net", "process"] }
 
 [dev-dependencies]
 houston = { version = "0.1.0", path = "../houston" }

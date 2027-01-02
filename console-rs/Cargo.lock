@@ -1016,6 +1016,7 @@ dependencies = [
  "houston",
  "log",
  "rack",
+ "rustix 1.1.5",
  "serde_json",
  "ua-engine",
 ]

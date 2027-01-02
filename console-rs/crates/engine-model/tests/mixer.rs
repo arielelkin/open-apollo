@@ -137,6 +137,29 @@ fn inserts_unison_sends_and_flags() {
 }
 
 #[test]
+fn infinite_peak_hold_is_local_to_one_tree() {
+    let mut m = offline();
+    let mut quiet = m.store().snapshot(false);
+    quiet.tree.set_value("/PeakHold", "INFINITE".into());
+    m.store_mut().load(quiet.clone());
+    m.pump();
+    let lane = m.store().topology().monitor.as_ref().unwrap().meters[0].base.clone();
+    m.store().meters().set(&lane, MeterReading { level_db: -6.0, ..MeterReading::SILENT });
+    m.set_meter_time(1.0);
+    let loud = m.monitor_meters().peak_left;
+    assert!(loud > 0.0);
+
+    m.store().meters().set(&lane, MeterReading::SILENT);
+    m.set_meter_time(60.0);
+    assert_eq!(m.monitor_meters().peak_left, loud);
+
+    m.store_mut().load(quiet);
+    m.set_meter_time(120.0);
+    assert_eq!(m.store().meter(&lane).level_db, MeterReading::FLOOR);
+    assert_eq!(m.monitor_meters().peak_left, 0.0);
+}
+
+#[test]
 fn meters_use_the_console_scale() {
     let mut m = offline();
     let inputs = m.inputs();

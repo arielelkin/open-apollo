@@ -66,13 +66,38 @@ impl SlotInfo {
     }
 }
 
+pub(super) struct AutomaticHelper {
+    pub engine: Endpoint,
+    pub helper: Endpoint,
+    pub writes: bool,
+}
+
 impl EngineMixer {
-    /// Connects the read-only helper client (also done by [`EngineMixer::connect`] when the engine
-    /// is on the default port: the helper is then `host:4720`).
+    pub(super) fn pump_helper(&mut self, previous_tree: u64) -> bool {
+        if let Some(auto) = &self.automatic_helper {
+            if self.panel != crate::PanelMode::Normal
+                || self.store.status() != &ua_engine::Status::Live
+                || self.store.connection().map(|h| h.endpoint()) != Some(&auto.engine)
+            {
+                return self.helper.take().is_some();
+            }
+            // A disconnect and replacement tree can arrive in one drain.
+            if self.helper.is_none() || previous_tree != self.store.tree_revision() {
+                let mut helper = HelperStore::new();
+                helper.connect_writable(auto.helper.clone(), auto.writes);
+                self.helper = Some(helper);
+                return true;
+            }
+        }
+        self.helper.as_mut().is_some_and(|h| h.drain())
+    }
+
+    /// Connects a read-only helper, overriding automatic attachment to a live
+    /// ordinary engine on the default port.
     pub fn connect_helper(&mut self, endpoint: Endpoint) {
         let mut h = HelperStore::new();
         h.connect(endpoint);
-        self.helper = Some(h);
+        self.set_helper(h);
     }
 
     /// Like [`EngineMixer::connect_helper`]; with `writes` the helper also takes Console's
@@ -80,7 +105,7 @@ impl EngineMixer {
     pub fn connect_helper_writable(&mut self, endpoint: Endpoint, writes: bool) {
         let mut h = HelperStore::new();
         h.connect_writable(endpoint, writes);
-        self.helper = Some(h);
+        self.set_helper(h);
     }
 
     /// The helper endpoint that goes with an engine endpoint (`host:4720` for `host:4710`).
@@ -90,6 +115,7 @@ impl EngineMixer {
 
     /// Uses an existing helper store (e.g. offline, from a capture).
     pub fn set_helper(&mut self, helper: HelperStore) {
+        self.automatic_helper = None;
         self.helper = Some(helper);
     }
 
@@ -305,5 +331,51 @@ impl EngineMixer {
             .and_then(|s| s.preamp.as_ref())
             .and_then(|p| self.uad2_slot(&p.unison))
             .unwrap_or_else(SlotInfo::empty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use ua_engine::{MockEngine, MockHelper, MockOptions, Status, Tree};
+
+    #[test]
+    fn automatic_helper_follows_engine_role_and_connection() {
+        // Use ephemeral loopback ports for both ends of the automatic pairing.
+        for observer in [true, false] {
+            let mut tree = Tree::new();
+            tree.set_value("/devices/0/DeviceTypeID", "Apollo x4".into());
+            tree.set_value("/devices/0/PanelReadOnly", observer.into());
+            let engine = MockEngine::start(tree, MockOptions::default()).unwrap();
+            let helper = MockHelper::start(serde_json::json!({"path": "/"}), 0).unwrap();
+            let mut mixer = EngineMixer::connect(engine.endpoint(), false);
+            mixer.automatic_helper = Some(AutomaticHelper {
+                engine: engine.endpoint(),
+                helper: helper.endpoint(),
+                writes: false,
+            });
+            mixer.select_panel_device(0);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while mixer.store().status() != &Status::Live {
+                assert!(mixer.helper().is_none());
+                assert!(Instant::now() < deadline, "mock engine never became live");
+                std::thread::sleep(Duration::from_millis(5));
+                mixer.pump();
+            }
+            if observer {
+                assert!(mixer.helper().is_none());
+                assert!(helper.received_commands().is_empty());
+            } else {
+                assert_eq!(mixer.helper().unwrap().connection().unwrap().endpoint(), &helper.endpoint());
+                mixer.store_mut().disconnect();
+                mixer.pump();
+                assert!(mixer.helper().is_none());
+
+                mixer.set_helper(HelperStore::new());
+                mixer.pump();
+                assert!(mixer.helper().is_some(), "keep an explicit offline helper");
+            }
+        }
     }
 }
