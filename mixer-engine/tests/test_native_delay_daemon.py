@@ -4,13 +4,17 @@ from unittest.mock import Mock
 
 import pytest
 
+from hardware import HardwareRouter
 from model_features import MAX_DELAY_COMP_SAMPLES
 from plugin_delay import InputLatency, plan_compensation
 from plugin_native_chain import CompensationOutcome
 from plugin_transactions import Outcome
 from protocol import Command
 from test_plugin_native import model
-from ua_mixer_daemon import MixerDaemon
+from state_tree import StateTree
+from test_plugin_native_chain import model as chain_model, publish_record_pre
+from ua_mixer_daemon import DEVICES_DIR, MixerDaemon, device_map_path, generate_device_map
+from ubjson_codec import decode_frame
 
 
 @pytest.fixture
@@ -116,7 +120,9 @@ def test_unconfirmed_result_preserves_public_setting(delay_daemon, status):
     assert lab.state.get_value('/MaxDelayComp') == 'Medium'
     assert lab.helper.get_value('/MaxDelayComp') == 'Medium'
     assert lab.tx.quarantined is (status is Outcome.INDETERMINATE)
+    assert lab.state.get_value('/NativePluginHosting') is (status is Outcome.FAILED)
     if status is Outcome.INDETERMINATE:
+        assert 'restart the mixer daemon' in lab.state.get_value('/NativePluginHostingReason')
         assert lab.tx.quarantine_reason == 'synthetic unknown device result'
         lab.send('Short')
         lab.backend.set_compensation.assert_called_once_with('Long')
@@ -235,6 +241,8 @@ def test_exceptions_quarantine_and_release_publication_guard(delay_daemon, monke
     lab.send('Long')
     assert lab.tx.quarantined
     assert 'synthetic failure' in lab.tx.quarantine_reason
+    assert lab.state.get_value('/NativePluginHosting') is False
+    assert 'restart the mixer daemon' in lab.state.get_value('/NativePluginHostingReason')
     lab.backend.invalidate.assert_called_once()
     assert not lab.daemon._plugin_publication_active
     lab.daemon._send_response.assert_not_called()
@@ -327,12 +335,126 @@ def tap_path(channel):
     return f'/devices/0/inputs/{channel}/RecordPreEffects/value'
 
 
-def test_record_tap_publishes_only_after_the_backend_confirms(tap_daemon):
+@pytest.mark.parametrize('slug', sorted(p.stem for p in DEVICES_DIR.glob('*.json')))
+def test_shipped_record_taps_accept_boolean_policy(slug, tmp_path):
+    path = device_map_path(slug)
+    if not path.exists():
+        path = generate_device_map(slug, cache_dir=tmp_path)
+    state = StateTree()
+    state.load_device_map(path)
+    taps = [p for p in state.all_paths()
+            if p.startswith('/devices/0/inputs/') and p.endswith('/RecordPreEffects')]
+    assert taps
+    for tap in taps:
+        assert state.get_prop_dict(tap).get('type') in (None, 'bool'), tap
+        assert type(state.get_value(tap)) is bool, tap
+
+
+def test_chainless_record_tap_matches_router_without_device_writes():
+    state, helper, driver, backend, tx = chain_model()
+    publish_record_pre(state, 2, False)
+    hardware = Mock(connected=True)
+    router = HardwareRouter(hardware, state)
+    daemon = MixerDaemon(state, router, helper_tree=helper,
+                         plugin_transactions=tx, plugin_hosting=True)
+    state.on_set = Mock(wraps=router.on_set)
+    path = tap_path(2)
+    hardware.reset_mock()
+    # Previously the confirmed, chainless SET continued through the router.
+    assert state.set(path, True)
+    state.on_set.assert_called_once_with(path, True)
+    assert hardware.mock_calls == []
+    assert state.set(path, False, hardware=False)
+
+    client = SimpleNamespace(id='chainless', helper=False, ubjson=False)
+    backend.set_record_tap = Mock(wraps=backend.set_record_tap)
+    daemon._handle_set(client, Command('set', path, True, raw_params={}))
+    backend.set_record_tap.assert_called_once_with(2, True)
+    assert state.get_value(path) is True
+    assert hardware.mock_calls == driver.calls == []
+
+
+@pytest.mark.parametrize('target', ['missing', 'container', 'readonly'])
+def test_refused_record_tap_never_reaches_backend(tap_daemon, target):
     lab = tap_daemon
+    lab.daemon._send_engine_error = Mock()
+    path = tap_path(2 if target == 'readonly' else 9)
+    if target == 'readonly':
+        lab.state.update_property(path, {'readonly': True})
+    elif target == 'container':
+        lab.state.add_runtime_property(path.removesuffix('/value') + '/Other',
+                                       {'type': 'bool', 'value': False})
+        path = path.removesuffix('/value')
+    lab.send(True, path)
+    error = 'uasrv.read_only' if target == 'readonly' else 'Unable to resolve path for set.'
+    lab.daemon._send_engine_error.assert_called_once_with(lab.client, path, error, {'func_id': 'delay-1'})
+    lab.backend.set_record_tap.assert_not_called()
+    lab.state.on_set.assert_not_called()
+    assert not lab.tx.quarantined
+
+
+def test_record_tap_rejects_storage_that_would_coerce_the_policy(tap_daemon):
+    lab = tap_daemon
+    lab.state.update_property(tap_path(2), {'type': 'string'})
+    lab.send(True, tap_path(2))
+    lab.backend.set_record_tap.assert_not_called()
+    assert lab.state.get_value(tap_path(2)) is False
+    assert lab.daemon._send_local_plugin_error.call_args.args[2] == 'openapollo.invalid_plugin_value'
+
+
+@pytest.mark.parametrize('readonly', [True, False])
+def test_helper_tap_checks_access_and_serializes_publication(tap_daemon, readonly):
+    lab = tap_daemon
+    lab.client.helper = lab.client.ubjson = True
+    lab.client.send = Mock()
+    path = tap_path(2).removesuffix('/value')
+    node = lab.helper.root
+    for part in ('devices', '0', 'inputs', '2'):
+        child = {'path': part}
+        node.setdefault('children', []).append(child)
+        node = child
+    node['properties'] = {'RecordPreEffects': {'read_only': readonly, 'value': False}}
+    lab.helper.register_callback('nested', lambda _, value: value and lab.send(False, path))
+    lab.helper.subscribe('nested', path)
+    lab.send(True, path)
+    if readonly:
+        lab.backend.set_record_tap.assert_not_called()
+        lab.client.send.assert_called_once()
+        response, _ = decode_frame(lab.client.send.call_args.args[0])
+        assert response == {'path': path, 'error': 'uasrv.read_only', 'parameters': {'func_id': 'delay-1'}}
+    else:
+        lab.backend.set_record_tap.assert_called_once_with(2, True)
+        assert lab.seen == [False]
+    assert lab.state.get_value(path) is lab.helper.get_value(path) is (not readonly)
+    assert not lab.daemon._plugin_publication_active
+
+
+def test_confirmed_record_tap_with_failed_publication_stops_hosting(tap_daemon, monkeypatch):
+    lab = tap_daemon
+    monkeypatch.setattr(lab.state, 'set', Mock(return_value=False))
+    lab.send(True, tap_path(2))
+    lab.backend.set_record_tap.assert_called_once_with(2, True)
+    assert lab.tx.quarantined and lab.state.get_value('/NativePluginHosting') is False
+    lab.backend.invalidate.assert_called_once()
+    assert lab.daemon._send_local_plugin_error.call_args.args[2] == 'openapollo.plugin_transaction_indeterminate'
+    lab.daemon._send_response.assert_called_once_with(lab.client, tap_path(2), False)
+    assert not lab.daemon._plugin_publication_active
+
+
+@pytest.mark.parametrize('helper', [False, True])
+def test_record_tap_publishes_only_after_the_backend_confirms(tap_daemon, helper):
+    lab = tap_daemon
+    lab.client.helper = helper  # The standard helper falls back to the engine.
+    seen = Mock()
+    lab.state.register_callback('watch', seen)
+    lab.state.subscribe('watch', tap_path(2))
     lab.send(True, tap_path(2))
     lab.backend.set_record_tap.assert_called_once_with(2, True)
     assert lab.seen == [False]
     assert lab.state.get_value(tap_path(2)) is True
+    seen.assert_called_once_with(tap_path(2), True)
+    assert lab.daemon.console.history.entries == [{tap_path(2).removesuffix('/value'): (False, True)}]
+    lab.state.on_set.assert_not_called()
     lab.daemon._send_response.assert_called_once_with(lab.client, tap_path(2), True, {'func_id': 'delay-1'})
     assert not lab.tx.quarantined
 
@@ -358,8 +480,14 @@ def test_unconfirmed_record_tap_keeps_and_republishes_the_old_value(tap_daemon, 
     lab.daemon._send_response.assert_called_once_with(lab.client, tap_path(2), False)
     assert lab.tx.quarantined is (status is Outcome.INDETERMINATE)
     if status is Outcome.INDETERMINATE:
+        assert lab.state.get_value('/NativePluginHosting') is False
+        assert 'restart the mixer daemon' in lab.state.get_value('/NativePluginHostingReason')
+        lab.daemon._publish_native_capabilities()
+        assert lab.state.get_value('/NativePluginHosting') is False
         lab.send(True, tap_path(0))
         lab.backend.set_record_tap.assert_called_once()
+    else:
+        assert lab.state.get_value('/NativePluginHosting') is True
 
 
 def test_record_tap_backend_exception_quarantines_and_invalidates(tap_daemon):
@@ -367,10 +495,11 @@ def test_record_tap_backend_exception_quarantines_and_invalidates(tap_daemon):
     lab.backend.set_record_tap.side_effect = RuntimeError('synthetic')
     lab.send(True, tap_path(2))
     assert lab.tx.quarantined and lab.state.get_value(tap_path(2)) is False
+    assert lab.state.get_value('/NativePluginHosting') is False
     lab.backend.invalidate.assert_called()
 
 
-@pytest.mark.parametrize('value', ['true', 1, None])
+@pytest.mark.parametrize('value', ['true', 1, None, 'default'])
 def test_record_tap_value_must_be_bool(tap_daemon, value):
     lab = tap_daemon
     lab.send(value, tap_path(2))

@@ -942,6 +942,20 @@ class MixerDaemon:
                 self._publish_license('/NativePluginHosting', False, 'bool')
                 self._publish_license('/NativePluginHostingReason', self._native_unavailable_reason, 'string')
             return
+        # A map refresh cannot restore a quarantined session.
+        if self.plugin_lifecycle.transactions.quarantined:
+            reason = ('Plug-ins stopped after a device operation could not be confirmed: '
+                      'restart the mixer daemon (systemctl --user restart ua-mixer-daemon) '
+                      'to turn them on again')
+            # A failing helper mirror may have caused the quarantine. Still
+            # publish both engine properties and let the SET report its error.
+            for path, value, kind in (('/NativePluginHosting', False, 'bool'),
+                                      ('/NativePluginHostingReason', reason, 'string')):
+                try:
+                    self._publish_license(path, value, kind)
+                except Exception:
+                    log.exception('Could not publish quarantine status for %s', path)
+            return
         self._publish_license('/NativePluginHostingReason', '', 'string')
         capabilities = native.capabilities()
         by_name = {}
@@ -1303,24 +1317,50 @@ class MixerDaemon:
             return
         finally:
             self._plugin_publication_active = False
+            if transactions.quarantined:
+                self._publish_native_capabilities()
         if 'func_id' in params:
             self._send_response(client, path, value, params)
 
     def _native_record_tap(self, client, path, channel, value, params) -> bool:
-        """UAD REC / MON on a native insert chain, before the ordinary SET stores it.
-
-        True: the device holds `value` (or no chain uses it), so the SET goes on and publishes.
-        False: refused and answered here; the published value is unchanged."""
+        """Publish REC / MON only after native confirmation. Answer failures here."""
         from plugin_transactions import Outcome
         native = self._native_plugin_backend
         transactions = self.plugin_lifecycle.transactions
         if type(value) is not bool or self._plugin_publication_active or transactions.quarantined:
             self._send_local_plugin_error(client, path, 'openapollo.invalid_plugin_value', params)
             return False
+        # The chain reads its policy from the engine, even for a helper SET.
+        prop = self.state.get_prop_dict(path)
+        if prop is None:
+            self._send_unresolved_set(client, path, params)
+            return False
+        if prop.get('type') not in (None, 'bool'):
+            self._send_local_plugin_error(client, path, 'openapollo.invalid_plugin_value', params)
+            return False
+        mirror = False
+        if client.helper and self.helper_tree:
+            access = self.helper_tree.set_value(path, value, check_only=True)
+            if access == 'read_only':
+                if 'func_id' in params and client.ubjson:
+                    self._send_engine_error(client, path, 'uasrv.read_only', params)
+                return False
+            mirror = access == 'ok'
+
+        # Keep synchronous subscriber SETs out until both views agree.
         self._plugin_publication_active = True
         try:
             result = native.set_record_tap(channel, value)
             status, detail = result.status, result.detail
+            if status is Outcome.CONFIRMED:
+                engine_path = path.removesuffix('/value') + '/value' if mirror else path
+                stored = self.state.set(engine_path, value, source_client=client.id if mirror else None,
+                                        hardware=False)
+                if not stored or self.state.get_value(path) is not value:
+                    raise RuntimeError('State tree refused the confirmed record tap')
+                if mirror and self.helper_tree.set_value(path, value) != 'ok':
+                    raise RuntimeError('Helper tree refused the confirmed record tap')
+                return True
         except Exception as exc:
             log.exception('Record tap on input %d raised', channel)
             status, detail = Outcome.INDETERMINATE, f'Record tap transaction failed: {exc}'
@@ -1330,12 +1370,11 @@ class MixerDaemon:
                 log.exception('Could not invalidate native record tap backend')
         finally:
             self._plugin_publication_active = False
-        if status is Outcome.CONFIRMED:
-            return True
         code = 'openapollo.plugin_transaction_failed'
         if status is not Outcome.FAILED:
             transactions.quarantined = True
             transactions.quarantine_reason = detail
+            self._publish_native_capabilities()
             code = 'openapollo.plugin_transaction_indeterminate'
         self._send_local_plugin_error(client, path, code, params, detail)
         # The client shows its own value at once: put the published one back.
@@ -3817,12 +3856,7 @@ class MixerDaemon:
             self._publish_plugin_commit(plugin_result.events)
         transactions = getattr(self.plugin_lifecycle, 'transactions', None)
         if getattr(transactions, 'quarantined', False) and self._native_plugin_backend is not None:
-            # Tell clients why every load now fails, instead of failing silently.
-            self._publish_license('/NativePluginHosting', False, 'bool')
-            self._publish_license('/NativePluginHostingReason',
-                                  'Plug-ins stopped after a device operation could not be confirmed: '
-                                  'restart the mixer daemon (systemctl --user restart ua-mixer-daemon) '
-                                  'to turn them on again', 'string')
+            self._publish_native_capabilities()
         if plugin_result.error:
             # Local Open Apollo error namespace; not a claimed native UA code.
             self._send_local_plugin_error(client, path, plugin_result.error,
@@ -3910,10 +3944,6 @@ class MixerDaemon:
         if native and canonical == '/MaxDelayComp':
             self._handle_native_delay_set(client, path, cmd.value, resp_params)
             return
-        record_pre = _RE_RECORD_PRE.fullmatch(canonical)
-        if (record_pre and hasattr(native, 'set_record_tap')
-                and not self._native_record_tap(client, path, int(record_pre[1]), cmd.value, resp_params)):
-            return
         native_allows_idle_link = (native and hasattr(native, 'allows_idle_mixer_link_change')
                                    and native.allows_idle_mixer_link_change(canonical))
         if native and not native_allows_idle_link and not is_plugin_slot_path(path) \
@@ -3978,13 +4008,18 @@ class MixerDaemon:
 
         # Resolve Console's reset sentinel before helper routing, gain
         # companion conversion, hardware callbacks, and response echoes.
-        if cmd.value == "default":
+        record_pre = _RE_RECORD_PRE.fullmatch(canonical) if hasattr(native, 'set_record_tap') else None
+        if not record_pre and cmd.value == "default":
             if not self.state.set(path, cmd.value):
                 self._send_error(client, path, "set", resp_params)
                 return
             cmd.value = self.state.get_value(path)
 
-        if client.helper and self.helper_tree:
+        if record_pre:
+            if not self._native_record_tap(client, path, int(record_pre[1]), cmd.value, resp_params):
+                return
+            self._readback_suppress[path] = time.monotonic()
+        elif client.helper and self.helper_tree:
             # Try helper tree first, fall back to state tree
             result = self.helper_tree.set_value(path, cmd.value)
             if result == "read_only":

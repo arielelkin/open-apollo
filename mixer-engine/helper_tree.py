@@ -267,8 +267,8 @@ class HelperTree:
                 return meta.get("value") if isinstance(meta, dict) else meta
         return None
 
-    def set_value(self, path: str, value: Any) -> str:
-        """Set a property value.
+    def set_value(self, path: str, value: Any, *, check_only: bool = False) -> str:
+        """Set a property value, or check access without changing it or notifying subscribers.
 
         Returns:
             "ok" if the property was set successfully.
@@ -293,6 +293,8 @@ class HelperTree:
                     meta = props[prop_name]
                     if isinstance(meta, dict) and (meta.get("read_only") or meta.get("readonly")):
                         return "read_only"
+                    if check_only:
+                        return "ok"
                     if isinstance(meta, dict):
                         meta["value"] = value
                     else:
