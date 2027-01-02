@@ -131,6 +131,37 @@ def test_real_coordinator_load_control_unload_and_replacement_refusal():
     assert driver.calls[-1] == 'destroy'
 
 
+@pytest.mark.parametrize("flag", ["read_only", "readonly"])
+@pytest.mark.parametrize("locked", [True, False])
+def test_native_parameter_access_survives_publication(flag, locked):
+    class AccessProvider(Provider):
+        def initial(self, lease):
+            plugin = super().initial(lease)
+            properties = plugin.parameters[0]["properties"]
+            properties["NormalizedValue"][flag] = locked
+            properties["StringValue"]["read_only"] = True
+            return plugin
+
+    state, helper, driver, provider, _, tx = model(provider_class=AccessProvider)
+    assert tx.load(SLOT, provider.name).committed
+    path = SLOT + "/" + FIELD
+    mirror = helper.get(SLOT + "/parameters/0")["properties"]
+    assert state.get(path) == mirror["NormalizedValue"]
+    assert state.get(path)[flag] is locked
+    assert state.is_readonly(path + "/value") is locked
+    before = list(driver.calls)
+    result = tx.control(SLOT, FIELD, 0.75)
+    if locked:
+        assert result.error == "openapollo.plugin_read_only"
+        assert driver.calls == before
+        assert helper.set_value(path, 0.75) == "read_only"
+    else:
+        assert result.committed
+        assert state.get_value(path) == 0.75
+        assert helper.get_value(SLOT + "/parameters/0/StringValue") == "75"
+    assert state.get(path) == helper.get(SLOT + "/parameters/0")["properties"]["NormalizedValue"]
+
+
 def test_initial_readback_failure_destroys_before_publishing():
     state, helper, driver, provider, backend, tx = model()
     driver.mismatch = True

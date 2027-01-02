@@ -149,6 +149,16 @@ fn parses_property_metadata() {
         r#"{"type": "pointer", "readonly": true, "value": 500608159232}"#,
     ));
     assert!(ro.meta.readonly);
+    for flags in [
+        r#"{"read_only":true}"#,
+        r#"{"read_only":false,"readonly":true}"#,
+        r#"{"read_only":true,"readonly":false}"#,
+    ] {
+        let property = Property::from_json(&json(flags));
+        assert!(property.meta.readonly);
+        assert_eq!(property.to_json(), json(r#"{"readonly":true}"#));
+    }
+    assert!(!Property::from_json(&json(r#"{"read_only":false}"#)).meta.readonly);
     // Unknown keys survive a round trip.
     let preset = Property::from_json(&json(
         r#"{"plugin": "Channel Strip", "type": "string", "value": ""}"#,

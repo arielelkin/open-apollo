@@ -55,7 +55,9 @@ pub fn engine_node_from_helper(json: &Json) -> Json {
                     Json::Object(m) => {
                         let mut m = m.clone();
                         if let Some(ro) = m.remove("read_only") {
-                            m.insert("readonly".into(), ro);
+                            if m.get("readonly") != Some(&Json::Bool(true)) {
+                                m.insert("readonly".into(), ro);
+                            }
                         }
                         Json::Object(m)
                     }

@@ -114,11 +114,12 @@ fn bindings_require_both_write_gates_a_known_online_unit_and_a_current_capabilit
     let input = "/devices/0/inputs/1";
     t.set_value(&format!("{input}/preamps/0/HiZ"), Value::Null);
     t.set_property(&format!("{input}/Mute"), Property::from_json(&json!({"value":true,"readonly":true})));
+    t.set_property("/devices/0/inputs/0/Mute", Property::from_json(&json!({"value":false,"read_only":true})));
     t.set_property("/devices/0/outputs/9/DimOn", Property::from_json(&json!({"value":false,"enabled":false})));
     let server = MockEngine::start(t, MockOptions::default()).unwrap();
     let mut m = live(&server);
     assert_eq!(m.surface_encoder(Level, -13.5), (165.0 / 192.0, 192));
-    for kind in [Gain(1), MicPad(1), InputMute(1), Dim, Phantom(0), Link, Headphones(1), InputMonitoring(0), Direct(0)] {
+    for kind in [Gain(1), MicPad(1), InputMute(0), InputMute(1), Dim, Phantom(0), Link, Headphones(1), InputMonitoring(0), Direct(0)] {
         assert!(m.surface_control(kind).is_none(), "{kind:?}");
     }
     let stale = m.surface_control(Mute).unwrap();

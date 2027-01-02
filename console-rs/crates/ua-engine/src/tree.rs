@@ -61,8 +61,8 @@ pub struct Property {
     pub extra: serde_json::Map<String, Json>,
 }
 
-const KNOWN_KEYS: [&str; 8] = [
-    "type", "value", "min", "max", "values", "default", "enabled", "readonly",
+const KNOWN_KEYS: [&str; 9] = [
+    "type", "value", "min", "max", "values", "default", "enabled", "readonly", "read_only",
 ];
 
 impl Property {
@@ -84,7 +84,8 @@ impl Property {
                 max: o.get("max").and_then(Json::as_f64),
                 values: o.get("values").filter(|v| !v.is_null()).cloned(),
                 default: o.get("default").map(Value::from_json),
-                readonly: o.get("readonly").and_then(Json::as_bool).unwrap_or(false),
+                readonly: o.get("readonly") == Some(&Json::Bool(true))
+                    || o.get("read_only") == Some(&Json::Bool(true)),
                 enabled: o.get("enabled").and_then(Json::as_bool),
             },
             extra: o

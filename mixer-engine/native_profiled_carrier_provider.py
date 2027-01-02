@@ -217,7 +217,7 @@ class ProfiledCarrierProvider:
             if match:
                 # The metadata keeps transport-only path/range details. Publication
                 # accepts the canonical property schema in both state views.
-                canonical = {key: deepcopy(item[key]) for key in ('type', 'value', 'values', 'read_only') if key in item and item[key] is not None}
+                canonical = {key: deepcopy(item[key]) for key in ('type', 'value', 'values', 'read_only', 'readonly') if key in item and item[key] is not None}
                 self.params.setdefault(int(match[1]), {})[match[2]] = canonical
         for props in self.params.values():  # display text is the original formatter's, published live
             props.setdefault('StringValue', {'type': 'string', 'value': ''})

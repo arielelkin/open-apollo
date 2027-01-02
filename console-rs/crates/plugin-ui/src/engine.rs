@@ -212,8 +212,10 @@ impl ParamSource for StoreParamsMut<'_> {
         self.store.begin_gesture();
     }
     fn set(&mut self, k: u16, v: f64) {
-        if self.slot.param(k).is_some() {
-            self.store.set(&self.slot.slot.parameter(k as usize).normalized(), clamp01(v));
+        let Some(param) = self.slot.param(k) else { return };
+        let path = param.paths.normalized();
+        if self.store.meta(&path).is_some_and(|meta| !meta.readonly && meta.enabled != Some(false)) {
+            self.store.set(&path, clamp01(v));
         }
     }
     fn end_gesture(&mut self) {

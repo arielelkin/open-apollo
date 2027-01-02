@@ -70,7 +70,7 @@ fn synthetic_track(root: &Json, name: &str, plugin: &str) -> Json {
 #[test]
 fn converts_the_helper_tree_format() {
     let small: Json = serde_json::from_str(
-        r#"{"properties": {"latency": {"read_only": true, "value": 1024}, "peak_hold": {"values": ["NONE", "3 SEC"], "value": "3 SEC"}},
+        r#"{"properties": {"latency": {"read_only": true, "value": 1024}, "locked": {"read_only": false, "readonly": true, "value": 0}, "peak_hold": {"values": ["NONE", "3 SEC"], "value": "3 SEC"}},
             "commands": [{"path": "clear_clips"}],
             "children": [{"path": "status", "properties": {"version": {"read_only": true, "value": "1.3.1.1152"}}}, {"path": "dante"}]}"#,
     )
@@ -84,6 +84,7 @@ fn converts_the_helper_tree_format() {
     let tree = tree_from_helper(&small);
     assert_eq!(tree.value("/latency"), Some(&Value::Number(1024.0)));
     assert!(tree.meta("/latency").unwrap().readonly);
+    assert!(tree.meta("/locked").unwrap().readonly);
     assert_eq!(tree.meta("/peak_hold").unwrap().choices().len(), 2);
     assert_eq!(
         tree.value("/status/version/value"),

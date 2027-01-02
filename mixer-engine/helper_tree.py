@@ -291,7 +291,7 @@ class HelperTree:
                 props = parent.get("properties", {})
                 if prop_name in props:
                     meta = props[prop_name]
-                    if isinstance(meta, dict) and meta.get("read_only"):
+                    if isinstance(meta, dict) and (meta.get("read_only") or meta.get("readonly")):
                         return "read_only"
                     if isinstance(meta, dict):
                         meta["value"] = value

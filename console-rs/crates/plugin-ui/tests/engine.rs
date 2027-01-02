@@ -145,3 +145,31 @@ fn late_parameters_are_reread() {
     assert!(server.write_commands().is_empty(), "re-reads never write");
     engine.close(&mut store);
 }
+
+#[test]
+fn edits_respect_access_on_the_normalized_property() {
+    use serde_json::json;
+    use ua_engine::{Property, Tree};
+
+    let paths = InsertPaths::from_slot("/devices/0/inputs/0/effects/1");
+    let mut tree = Tree::new();
+    for (index, flags) in [
+        json!({"value": 0.5, "read_only": true}),
+        json!({"value": 0.5, "readonly": true}),
+        json!({"value": 0.5, "enabled": false}),
+        json!({"value": 0.5, "read_only": false}),
+        json!({"value": 0.5}),
+        json!({"value": 0.5, "read_only": false, "readonly": true}),
+        json!({"value": 0.5, "read_only": true, "readonly": false}),
+    ].into_iter().enumerate() {
+        let param = paths.parameter(index);
+        tree.set_property(&param.normalized(), Property::from_json(&flags));
+        tree.set_property(&param.string(), Property::from_json(&json!({"value": "50", "read_only": true})));
+    }
+    let mut store = Store::from_snapshot(Snapshot::new(tree, Default::default()));
+    let slot = EngineSlot::peek(&store, paths);
+    for k in 0..7 {
+        slot.view_mut(&mut store).set(k, 0.75);
+        assert_eq!(slot.view(&store).normalized(k), Some(if matches!(k, 3 | 4) { 0.75 } else { 0.5 }));
+    }
+}

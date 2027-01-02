@@ -138,7 +138,7 @@ class StateTree:
         """Whether a client SET of `path` is refused (`uasrv.read_only`).
         Daemon-internal writers call set() and are not subject to it."""
         prop = self.get_prop_dict(path)
-        return bool(prop and prop.get("readonly"))
+        return bool(prop and (prop.get("readonly") or prop.get("read_only")))
 
     def get_prop_dict(self, path: str) -> dict | None:
         """Get the raw property dict for a path (for direct mutation)."""
@@ -255,6 +255,12 @@ class StateTree:
             prop_data["default"] = ctrl["default"]
         if "value" in ctrl:
             prop_data["value"] = ctrl["value"]
+        # Parameter publication compares complete metadata with the helper
+        # mirror, including the original spelling and explicit false flags.
+        if "/parameters/" in ctrl_path:
+            for key in ("read_only", "readonly"):
+                if key in ctrl:
+                    prop_data[key] = ctrl[key]
         if ctrl.get("readonly") or (
                 _READONLY_RE and _READONLY_RE.match(ctrl_path)):
             prop_data["readonly"] = True

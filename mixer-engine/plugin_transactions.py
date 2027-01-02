@@ -688,7 +688,7 @@ class PluginTransactions:
         try:
             observed_prior = p.snapshot_control(slot, lease, field)
             meta = p.state.get(slot + "/" + field)
-            if isinstance(meta, dict) and meta.get("read_only") is True:
+            if p.state.is_readonly(slot + "/" + field):
                 return TransactionResult("openapollo.plugin_read_only")
             if field.endswith("/StepValue"):
                 if (
