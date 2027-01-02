@@ -573,7 +573,8 @@ def register_native(state, helper, hardware, provider, *, mapped_native_buses=No
                           UA_FEAT2_PLUGIN_STEREO, UA_FEAT2_PLUGIN_SWAP,
                           UA_FEAT2_PLUGIN_CHAIN, UA_FEAT2_PLUGIN_DELAY_COMP,
                           UA_FEAT2_PLUGIN_UNISON, UA_FEAT2_PLUGIN_ANALOG_LEASE,
-                          UA_FEAT2_PLUGIN_START_STAGED, UA_FEAT2_PLUGIN_VIRTUAL_INPUTS)
+                          UA_FEAT2_PLUGIN_START_STAGED, UA_FEAT2_PLUGIN_VIRTUAL_INPUTS,
+                          UA_FEAT2_PLUGIN_DESTROY_EPOCH)
 
     if helper is None or not hardware.connected or hardware.fd < 0:
         raise ValueError('native hosting needs live PCIe hardware and helper tree')
@@ -583,7 +584,8 @@ def register_native(state, helper, hardware, provider, *, mapped_native_buses=No
     if (not providers and not getattr(provider, 'growable', False)) or any(
             type(p.sample_rate) is not int or p.sample_rate != rate for p in providers):
         raise ValueError('native provider sample rate does not match hardware')
-    features = hardware.features2()
+    # A transient GET_VERSION failure must not select legacy retirement.
+    features = hardware.features2(strict=True)
     if type(features) is not int:
         raise ValueError("driver feature word required")
     publisher = Publisher(state, helper, owner=uuid.uuid4().hex)
@@ -600,7 +602,8 @@ def register_native(state, helper, hardware, provider, *, mapped_native_buses=No
         options['unison'] = bool(features & UA_FEAT2_PLUGIN_UNISON
                                  and features & UA_FEAT2_PLUGIN_ANALOG_LEASE
                                  and getattr(provider, 'unison_supported', False))
-    backend = backend_type(publisher, PluginDriver(fd), provider, **options,
+    driver = PluginDriver(fd, destroy_epoch=bool(features & UA_FEAT2_PLUGIN_DESTROY_EPOCH))
+    backend = backend_type(publisher, driver, provider, **options,
         mapped_native_buses=mapped_native_buses if mapped_native_buses is not None else dict,
         session_valid=lambda: hardware.connected and hardware.fd == fd
         and hardware.get_driver_param(DRIVER_PARAM_SAMPLE_RATE) == rate,

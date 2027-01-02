@@ -16,6 +16,7 @@ class Ioctl:
         self.calls = []
         self.fail = None
         self.handle = 7
+        self.epoch = 23
 
     def __call__(self, fd, number, buf, mutate):
         q = list(INSTANCE.unpack(buf))
@@ -25,7 +26,7 @@ class Ioctl:
             assert ctypes.string_at(q[8], 32) == bytes(range(32))
             assert tuple((ctypes.c_uint32 * 4).from_address(q[9])) == (
                 1, 16, 0xFFFFFFFF, 0)
-            q[3], q[5], q[10] = self.handle, 1, 23
+            q[3], q[5], q[10] = self.handle, 1, self.epoch
             buf[:] = INSTANCE.pack(*q)
         if q[14]:
             pointer = q[15] | q[16] << 32
@@ -70,9 +71,11 @@ def test_create_service_destroy_uses_one_fd_and_real_buffers():
     assert len(ioctl.calls) == before
 
 
-def test_forged_foreign_and_retired_tokens_never_reach_ioctl():
+@pytest.mark.parametrize('checked', [False, True])
+def test_forged_foreign_and_retired_tokens_never_reach_ioctl(checked):
     ioctl = Ioctl()
-    a, b = PluginDriver(19, ioctl=ioctl), PluginDriver(19, ioctl=ioctl)
+    a = PluginDriver(19, ioctl=ioctl, destroy_epoch=checked)
+    b = PluginDriver(19, ioctl=ioctl)
     first, foreign = create(a), create(b)
     for token in (foreign, NativeInstance(7, 1, 23), object()):
         with pytest.raises(ValueError):
@@ -82,6 +85,46 @@ def test_forged_foreign_and_retired_tokens_never_reach_ioctl():
     with pytest.raises(ValueError):
         a.destroy(first)
     a.destroy(replacement)
+
+
+@pytest.mark.parametrize('error', [errno.ESTALE, errno.EINVAL, errno.ETIMEDOUT])
+def test_checked_destroy_failure_never_retries_or_downgrades(error):
+    ioctl = Ioctl()
+    ioctl.epoch = (1 << 63) + 23
+    client = PluginDriver(19, ioctl=ioctl, destroy_epoch=True)
+    instance = create(client)
+    ioctl.fail = OSError(error, 'retirement unconfirmed')
+    with pytest.raises(OSError) as caught:
+        client.destroy(instance)
+    assert caught.value is ioctl.fail
+    with pytest.raises(OSError) as caught:
+        client.destroy(instance)
+    assert caught.value.errno == errno.ESTALE
+    assert ioctl.calls[1:] == [(19, [88, 2, 0, 7] + [0] * 6 + [ioctl.epoch] + [0] * 8)]
+
+
+@pytest.mark.parametrize('change', ['invalidate', 'recycle'])
+def test_destroy_rechecks_session_and_exact_token_after_ioctl(change):
+    ioctl = Ioctl()
+
+    def reenter(*args):
+        ioctl(*args)
+        if len(ioctl.calls) == 2:
+            if change == 'invalidate':
+                client.invalidate()
+            else:
+                client.destroy(instance)
+                replacement = create(client)
+                assert replacement == instance and replacement is not instance
+
+    client = PluginDriver(19, ioctl=reenter, destroy_epoch=True)
+    instance = create(client)
+    with pytest.raises(OSError) as caught:
+        client.destroy(instance)
+    assert caught.value.errno == errno.ESTALE
+    with pytest.raises(OSError) as caught:
+        create(client)
+    assert caught.value.errno == errno.ESTALE
 
 
 @pytest.mark.parametrize('operation', ['create', 'service', 'destroy'])

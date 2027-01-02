@@ -263,6 +263,7 @@ UA_FEAT2_PLUGIN_ANALOG_LEASE = 1 << 7
 # UA_PLUGIN_INST_START: route an initialized staged instance (no anchor to swap from)
 UA_FEAT2_PLUGIN_START_STAGED = 1 << 8
 UA_FEAT2_PLUGIN_VIRTUAL_INPUTS = 1 << 9
+UA_FEAT2_PLUGIN_DESTROY_EPOCH = 1 << 10  # ABI 1.9, checked DESTROY
 
 # UA_IOCTL_BOARD_QUERY (ABI 1.8, UA_FEAT2_PLUGIN_HOST): the device's own
 # per-plug-in authorization answer, read fresh by the driver every time.
@@ -2258,7 +2259,7 @@ class HardwareBackend:
         """Read a single register (for empirical probing)."""
         return self.reg_read(offset)
 
-    def get_version(self) -> dict | None:
+    def get_version(self, *, strict=False) -> dict | None:
         """Driver ABI version via UA_IOCTL_GET_VERSION.
 
         Returns {abi_major, abi_minor, driver_version, features,
@@ -2267,8 +2268,11 @@ class HardwareBackend:
         the driver sets UA_FEAT_FEATURES2 (ABI 1.8) the dict also has
         `features2`, the UA_FEAT2_* word (ua_version.reserved[0]); without
         that bit the reserved words mean nothing and the key is left out.
+        With strict=True, only ENOTTY produces None.
         """
         if self.fd < 0:
+            if strict:
+                raise OSError(errno.ENODEV, "no device for GET_VERSION")
             return None
         try:
             raw = fcntl.ioctl(self.fd, UA_IOCTL_GET_VERSION,
@@ -2276,6 +2280,8 @@ class HardwareBackend:
         except OSError as e:
             if e.errno != errno.ENOTTY:
                 log.debug("get_version: %s", e)
+                if strict:
+                    raise
             return None
         major, minor, drv, feats, name = struct.unpack_from('<IIII16s', raw)
         ver = {
@@ -2289,16 +2295,22 @@ class HardwareBackend:
             ver["features2"] = struct.unpack_from('<I', raw, 32)[0]
         return ver
 
-    def features(self) -> int:
-        """UA_FEAT_* bits of the open driver (0 for a driver without
-        GET_VERSION).  Read once per device session; 0 and uncached while
-        there is no device, so it is asked again after the open."""
+    def features(self, *, strict=False) -> int:
+        """Cache GET_VERSION or ENOTTY per session. Other failures return
+        zero without caching, or raise when strict negotiation is required."""
         if self.fd < 0:
+            if strict:
+                raise OSError(errno.ENODEV, "no device for GET_VERSION")
             return 0
         if self._features is None:
-            ver = self.get_version()
-            self._features = int(ver["features"]) if ver else 0
+            try:
+                ver = self.get_version(strict=True)
+            except OSError:
+                if strict:
+                    raise
+                return 0
             self._features2 = int(ver.get("features2", 0)) if ver else 0
+            self._features = int(ver["features"]) if ver else 0
             log.info("Driver features: 0x%x%s%s", self._features,
                      f" features2 0x{self._features2:x}"
                      if self._features & UA_FEAT_FEATURES2 else "",
@@ -2308,11 +2320,11 @@ class HardwareBackend:
     def has_feature(self, bit: int) -> bool:
         return bool(self.features() & bit)
 
-    def features2(self) -> int:
+    def features2(self, *, strict=False) -> int:
         """UA_FEAT2_* bits (ABI 1.8): the second feature word, 0 unless
         the driver sets UA_FEAT_FEATURES2.  Read and cached with
         features(), for the same device session."""
-        if not self.features() & UA_FEAT_FEATURES2:
+        if not self.features(strict=strict) & UA_FEAT_FEATURES2:
             return 0
         return self._features2
 

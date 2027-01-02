@@ -160,10 +160,10 @@ def test_registered_host_matches_named_bus(model, expected, monkeypatch):
 
     tree, _ = rig(model)
     driver = Driver()
-    monkeypatch.setattr("plugin_native.PluginDriver", lambda fd: driver)
+    monkeypatch.setattr("plugin_native.PluginDriver", Mock(return_value=driver))
     features = (hardware.UA_FEAT2_PLUGIN_CHAIN | hardware.UA_FEAT2_PLUGIN_SWAP |
                 hardware.UA_FEAT2_PLUGIN_VIRTUAL_INPUTS)
-    hw = SimpleNamespace(connected=True, fd=5, features2=lambda: features,
+    hw = SimpleNamespace(connected=True, fd=5, features2=lambda *, strict: features,
                          get_driver_param=lambda _: 48000)
     router = HardwareRouter(hw, tree, model=descriptor_model("apollo-" + model))
 
@@ -264,10 +264,10 @@ def test_single_insert_registration_and_prepare_enforce_the_map(monkeypatch, mod
     from synthetic_native import Driver as SingleDriver, Provider
 
     tree, _ = rig("x4")
-    hw = SimpleNamespace(connected=True, fd=5, features2=lambda: 0,
+    hw = SimpleNamespace(connected=True, fd=5, features2=lambda *, strict: 0,
                          get_driver_param=lambda _: 48000)
     driver = SingleDriver()
-    monkeypatch.setattr("plugin_native.PluginDriver", lambda fd: driver)
+    monkeypatch.setattr("plugin_native.PluginDriver", Mock(return_value=driver))
     provider = Provider()
     callback = None
     if model:
@@ -375,7 +375,7 @@ def test_daemon_map_selection(monkeypatch, tmp_path, kind, pinned, rate, expecte
     if pinned:
         args += ["--device-map", str(daemon.DEFAULT_DEVICE_MAP)]
     info = None if kind is None else dict(device_type=kind, subsystem_id=0, num_dsps=2, serial=0, fw_version=1)
-    hw = SimpleNamespace(connected=True, open=lambda: True, fd=5, features2=lambda: 0,
+    hw = SimpleNamespace(connected=True, open=lambda: True, fd=5, features2=lambda *, strict: 0,
                          device_path="ua_apollo0", get_device_info=lambda: info,
                          get_driver_param=lambda _: rate)
     driver = SingleDriver()
@@ -384,7 +384,7 @@ def test_daemon_map_selection(monkeypatch, tmp_path, kind, pinned, rate, expecte
     monkeypatch.setattr("sys.argv", args)
     monkeypatch.setattr(daemon, "make_backend", lambda args: hw)
     monkeypatch.setattr(daemon, "state_file_for", lambda *args: saved)
-    monkeypatch.setattr("plugin_native.PluginDriver", lambda fd: driver)
+    monkeypatch.setattr("plugin_native.PluginDriver", Mock(return_value=driver))
     monkeypatch.setattr("plugin_native.load_provider", lambda path: Provider())
     startup = Mock(side_effect=StopIteration)
     monkeypatch.setattr(daemon, "MixerDaemon", startup)

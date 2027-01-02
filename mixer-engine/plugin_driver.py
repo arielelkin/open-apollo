@@ -84,9 +84,12 @@ class PluginDriver:
     Invalidation does not close the fd or claim that allocations were retired.
     """
 
-    def __init__(self, fd, *, ioctl=None):
+    def __init__(self, fd, *, ioctl=None, destroy_epoch=False):
         if type(fd) is not int or fd < 0:
             raise ValueError('nonnegative borrowed fd required')
+        if type(destroy_epoch) is not bool:
+            raise ValueError('explicit DESTROY epoch capability required')
+        self._destroy_epoch = destroy_epoch
         self._fd = fd
         self._ioctl = ioctl if ioctl is not None else fcntl.ioctl
         self._lock = RLock()
@@ -319,10 +322,16 @@ class PluginDriver:
             return tuple(values)
 
     def destroy(self, instance):
-        """Retire an exact lease. Failure disables all further client I/O."""
+        """Request live retirement when negotiated. Legacy DESTROY also forgets lost handles."""
         with self._lock:
             self._check(instance)
             fields = _request(2)
             fields[3] = instance.handle
+            if self._destroy_epoch:
+                fields[10] = instance.epoch
             self._call(fields)
+            # The RLock permits reentrant invalidation or handle reuse during ioctl.
+            if not self._valid or self._instances.get(instance.handle) is not instance:
+                self._valid = False
+                raise OSError(errno.ESTALE, 'instance changed during DESTROY')
             del self._instances[instance.handle]

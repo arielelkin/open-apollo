@@ -58,3 +58,22 @@ def test_other_errors_return_none(node, monkeypatch):
         raise OSError(errno.ENODEV, "gone")
     monkeypatch.setattr(hardware.fcntl, "ioctl", boom)
     assert be.get_version() is None
+
+
+def test_feature_cache_retries_errors_but_remembers_pre_abi_driver(monkeypatch):
+    from unittest.mock import Mock
+
+    be = HardwareBackend()
+    probe = Mock(side_effect=[OSError(errno.EIO, "temporary"), OSError(errno.ENOTTY, "old")])
+    monkeypatch.setattr(hardware.fcntl, "ioctl", probe)
+    assert be.features2() == 0
+    with pytest.raises(OSError) as caught:
+        be.features2(strict=True)
+    assert caught.value.errno == errno.ENODEV
+    probe.assert_not_called()
+    be.fd = 19
+    assert be.features2() == 0
+    assert be.features2(strict=True) == 0
+    assert be.features() == 0
+    assert be.features2() == 0
+    assert probe.call_count == 2

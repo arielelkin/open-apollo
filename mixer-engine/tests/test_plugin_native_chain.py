@@ -1286,3 +1286,23 @@ def test_session_loss_during_destroy_of_previous_chain(setup):
     assert result.committed and result.quarantined and not result.events
     assert not driver.valid and not backend.publisher.connected
     assert [c for c in driver.calls if c[0] == 'destroy'] == [('destroy', old.handle)]
+
+
+def test_stale_destroy_during_compensated_removal_preserves_publication():
+    state, helper, driver, backend, tx = delay_model()
+    assert tx.load(slot(0), 'first').committed
+    before = copy.deepcopy((state.root, helper.root))
+    old = backend._leases[slot(0)].native
+    attempts = []
+
+    def stale(native):
+        attempts.append(native)
+        raise OSError(errno.ESTALE, 'lost instance')
+
+    driver.destroy = stale
+    result = tx.unload(slot(0))
+    assert result.quarantined and not result.committed and not result.events
+    assert (state.root, helper.root) == before
+    assert not driver.valid and not backend.publisher.connected
+    assert tx.unload(slot(0)).quarantined
+    assert attempts == [old]

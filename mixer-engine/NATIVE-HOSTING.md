@@ -95,8 +95,22 @@ stereo, replacement, multiple chains or compensation support.
   rows, so only IDs the descriptor's rows hold are read. Every metered panel
   spec's IDs fit its bundle's rows this way; Neve 33609's IDs land on the words
   the load gate saw the DSP change.
-- Unload and owning-fd close restore retained plain input strips. Allocation
-  ownership and scratch requirements include surviving and staged instances.
+- Removing the final live insert requests restoration of the retained input
+  strip. The mixer checks the current load in both views before publishing
+  an empty slot. Other channels can keep updating during the DSP wait.
+  Allocation ownership and scratch requirements include surviving and staged
+  instances.
+- With `UA_FEAT2_PLUGIN_DESTROY_EPOCH` the mixer passes the original CREATE
+  epoch on every DESTROY. The driver checks the live instance and the same
+  strip generation across the required DSP and analog work. A lost session
+  can leave the sample rate unchanged. An uncertain reply stops native
+  plug-in transactions until the mixer restarts. The mixer never retries
+  removal with a weaker request. A transient error reading the driver
+  version defers plug-in hosting and leaves the feature cache unset.
+- Older drivers keep their original protocol. They can forget a lost handle
+  successfully, so this response alone cannot establish that the strip was
+  restored. Closing the owner still requests cleanup on both versions.
+  Even a checked completion does not measure the returned audio.
 - Device/rate changes require a new native session. Saved slot properties never
   recreate DSP leases automatically.
 - Bulk scenes, presets, undo, clock changes and link changes remain guarded.

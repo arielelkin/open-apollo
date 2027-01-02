@@ -79,15 +79,18 @@ def test_swap_ioctl_uses_owned_identities_and_shared_epoch():
 
 
 @pytest.mark.parametrize('operation', ['rollback', 'finalize', 'unload'])
-def test_session_loss_during_destroy_quarantines(operation):
+@pytest.mark.parametrize('fault', ['session', 'stale'])
+def test_unconfirmed_destroy_quarantines(operation, fault):
     a, b, state, driver, backend, tx = fixture()
     destroy = driver.destroy
 
-    def lose_session(native):
+    def unconfirmed_destroy(native):
         destroy(native)
+        if fault == 'stale':
+            raise OSError(errno.ESTALE, 'lost instance')
         backend.session_valid = lambda: False
 
-    driver.destroy = lose_session
+    driver.destroy = unconfirmed_destroy
     if operation == 'rollback':
         tx.publication_fault = Mock(side_effect=RuntimeError('publication fault'))
     result = tx.unload(a.slot) if operation == 'unload' else tx.load(a.slot, b.name)

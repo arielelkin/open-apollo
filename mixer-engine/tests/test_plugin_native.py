@@ -164,6 +164,62 @@ def test_real_daemon_dispatch_and_bulk_paths_are_blocked():
     daemon.commands.execute.assert_not_called()
 
 
+def test_registration_negotiates_destroy_once(monkeypatch):
+    from test_plugin_driver import Ioctl, create
+
+    for features, expected in [(0, 0), (0x3ff, 0), (1 << 10, 23)]:
+        ioctl = Ioctl()
+        monkeypatch.setattr('plugin_driver.fcntl.ioctl', ioctl)
+        hw = Mock(connected=True, fd=19)
+        hw.get_driver_param.return_value = 48000
+        hw.features2.return_value = features
+        backend, _ = register_native(StateTree(), HelperTree(), hw, Provider())
+        instance = create(backend.driver)
+        backend._destroy(instance)
+        hw.features2.assert_called_once_with(strict=True)
+        assert ioctl.calls[1:] == [(19, [88, 2, 0, 7] + [0] * 6 + [expected] + [0] * 8)]
+
+
+@pytest.mark.parametrize("prior_probe", [False, True])
+def test_registration_waits_for_driver_features_after_transient_error(monkeypatch, prior_probe):
+    import errno
+    import struct
+    import hardware
+    from plugin_driver import PluginDriver
+    from test_plugin_driver import Ioctl, create
+
+    hw = hardware.HardwareBackend()
+    hw.connected, hw.fd = True, 19
+    instance_ioctl = Ioctl()
+    failure = OSError(errno.ENODEV, 'recovering')
+    version = struct.pack('<IIII16sI12x', 1, 9, 0, hardware.UA_FEAT_FEATURES2, b'ua_apollo',
+                          hardware.UA_FEAT2_PLUGIN_HOST | (1 << 10))
+    probe = Mock(side_effect=[failure] * (1 + prior_probe) + [version])
+
+    def ioctl(fd, request, buf, *args):
+        assert fd == 19
+        if request == hardware.UA_IOCTL_GET_VERSION:
+            return probe()
+        if request == hardware.UA_IOCTL_GET_DRIVER_PARAM:
+            return struct.pack('<IIQ', hardware.DRIVER_PARAM_SAMPLE_RATE, 0, 48000)
+        return instance_ioctl(fd, request, buf, *args)
+
+    monkeypatch.setattr(hardware.fcntl, 'ioctl', ioctl)
+    constructor = Mock(wraps=PluginDriver)
+    monkeypatch.setattr('plugin_native.PluginDriver', constructor)
+    if prior_probe:
+        assert hw.features() == 0
+    with pytest.raises(OSError) as caught:
+        register_native(StateTree(), HelperTree(), hw, Provider())
+    assert caught.value.errno == errno.ENODEV
+    constructor.assert_not_called()
+    backend, _ = register_native(StateTree(), HelperTree(), hw, Provider())
+    backend._destroy(create(backend.driver))
+    assert instance_ioctl.calls[1:] == [(19, [88, 2, 0, 7] + [0] * 6 + [23] + [0] * 8)]
+    assert hw.plugin_host_available()
+    assert probe.call_count == 2 + prior_probe
+
+
 def test_registration_rejects_wrong_rate_without_opening_device():
     hardware = Mock(connected=True, fd=19)
     hardware.get_driver_param.return_value = 44100
