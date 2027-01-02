@@ -343,8 +343,34 @@ impl Renderer {
         offset: (f32, f32),
         clear: Rgba,
     ) {
+        self.render_layer_at(device, queue, &list.items, target, size_px, scale, offset, Some(clear));
+    }
+
+    /// Draw a layer of a frame. With no clear colour, composite over an
+    /// already initialized target, preserving the pixels outside the layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_layer_at(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        items: &[Draw],
+        target: &wgpu::TextureView,
+        size_px: (u32, u32),
+        scale: f32,
+        offset: (f32, f32),
+        clear: Option<Rgba>,
+    ) {
         let scaled = |r: Rect, s: f32| Rect::new(r.x * s + offset.0, r.y * s + offset.1, r.w * s, r.h * s);
-        let mut verts: Vec<Vertex> = Vec::with_capacity(list.len() * 6);
+        // An opaque background that exactly replaces the clear can be
+        // the clear itself. Compare the same snapped edges used below,
+        // including offsets, so letterboxing and clipping stay intact.
+        let viewport = Rect::new(0.0, 0.0, size_px.0 as f32, size_px.1 as f32);
+        let (clear, items) = match items {
+            [Draw::Fill { rect, color }, rest @ ..]
+                if color.a == 1.0 && snap_edges(scaled(*rect, scale)) == viewport => (Some(*color), rest),
+            items => (clear, items),
+        };
+        let mut verts: Vec<Vertex> = Vec::with_capacity(items.len() * 6);
         let mut batches: Vec<Batch> = Vec::new();
         let mut scissor: Option<[u32; 4]> = None;
         let mut quads = 0usize;
@@ -372,7 +398,7 @@ impl Renderer {
             batches.push(Batch { tex, scissor, range: start..end });
         };
 
-        for item in &list.items {
+        for item in items {
             match item {
                 Draw::Clip(r) => {
                     scissor = r.map(|r| {
@@ -477,7 +503,9 @@ impl Renderer {
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: clear.r as f64, g: clear.g as f64, b: clear.b as f64, a: clear.a as f64 }),
+                        load: clear.map_or(wgpu::LoadOp::Load, |c| wgpu::LoadOp::Clear(wgpu::Color {
+                            r: c.r as f64, g: c.g as f64, b: c.b as f64, a: c.a as f64,
+                        })),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -631,6 +659,113 @@ pub struct Headless {
 #[cfg(test)]
 mod correction_gpu_tests {
     use super::*;
+
+    #[test]
+    fn opaque_background_matches_the_drawn_quad() {
+        let Some(gpu) = Headless::new() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let images = Arc::new(ImageCache::new(houston::Resources {
+            root: "/nonexistent".into(), console_version: None,
+        }));
+        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, TextureFormat::Rgba8Unorm, images);
+        let dir = std::env::temp_dir().join(format!("apollo-background-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("frame.png");
+        let mut render = |list: &DrawList| {
+            gpu.render_png(&mut renderer, list, (32.0, 40.0), 1.25, &path).unwrap();
+            (houston::ImageData::decode_png(&path).unwrap().rgba, renderer.stats.quads)
+        };
+        let full = Rect::new(0.0, 0.0, 32.0, 40.0);
+        let base = Rgba::rgb8(17, 22, 28);
+        let mut list = DrawList::default();
+        list.push(Draw::Fill { rect: full, color: base });
+        let (pixels, quads) = render(&list);
+        assert_eq!(quads, 0);
+        assert!(pixels.chunks_exact(4).all(|p| p == [17, 22, 28, 255]));
+        list.push(Draw::Fill { rect: Rect::new(2.0, 8.0, 12.0, 10.0), color: Rgba::WHITE.with_alpha(0.4) });
+        let (fast, quads) = render(&list);
+        assert_eq!(quads, 1);
+        // A clip before the fill forces the regular rendering path.
+        list.items.insert(0, Draw::Clip(Some(full)));
+        assert_eq!(render(&list), (fast, 2));
+        for (rect, color) in [
+            (full, base.with_alpha(0.5)),
+            (Rect::new(0.0, 0.0, 31.2, 40.0), base),
+            (Rect::new(1.0, 0.0, 32.0, 40.0), base),
+        ] {
+            list.items.clear();
+            list.push(Draw::Fill { rect, color });
+            assert_eq!(render(&list).1, 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_batch_keeps_fill_image_and_glyph_samples_separate() {
+        let Some(gpu) = Headless::new() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let images =
+            Arc::new(ImageCache::new(houston::Resources { root: "/nonexistent".into(), console_version: None }));
+        let key = images
+            .put_raster("green-blue", 1, || {
+                Some(houston::ImageData { width: 2, height: 1, rgba: vec![0, 255, 0, 128, 0, 0, 255, 128] })
+            })
+            .unwrap();
+        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, TextureFormat::Rgba8Unorm, images);
+        let dir = std::env::temp_dir().join(format!("apollo-mixed-batch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("frame.png");
+        let render = |renderer: &mut Renderer, list: &DrawList| {
+            gpu.render_png(renderer, list, (32.0, 40.0), 1.0, &path).unwrap();
+            houston::ImageData::decode_png(&path).unwrap().rgba
+        };
+
+        // The text should look identical whether binding 0 is white or has no red channel.
+        let mut list = DrawList::default();
+        let red = Rgba::rgb8(255, 0, 0);
+        // cosmic-text needs a font even to shape the reference frame.
+        if renderer.text.has_fonts() {
+            list.push(Draw::Text {
+                text: "O".into(),
+                style: rack::TextStyle { family: "Arial".into(), size: 20.0, bold: false, italic: false, color: red },
+                rect: Rect::new(0.0, 8.0, 32.0, 32.0),
+                align: rack::Align::Center,
+            });
+        }
+        let text = render(&mut renderer, &list);
+        let reference_glyphs = renderer.stats.glyphs;
+        list.push(Draw::Fill { rect: Rect::new(0.0, 0.0, 32.0, 8.0), color: red.with_alpha(0.5) });
+        list.push(Draw::Image {
+            key: key.into(),
+            frame: None,
+            dst: Rect::new(8.0, 0.0, 9.0, 8.0),
+            slice: None,
+            tint: Rgba::rgb8(255, 128, 255).with_alpha(0.5),
+        });
+        let mixed = render(&mut renderer, &list);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(renderer.stats.batches, 1);
+        let check_pixel = |x: usize, expected: [u8; 4]| {
+            let actual = &mixed[(4 * 32 + x) * 4..][..4];
+            assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1), "x={x}: {actual:?}");
+        };
+        check_pixel(4, [128, 0, 0, 255]);
+        // The centre blends both texels equally, then composites at quarter opacity over red.
+        check_pixel(12, [96, 16, 32, 255]);
+        assert_eq!(renderer.stats.glyphs, reference_glyphs);
+        if reference_glyphs == 0 {
+            eprintln!("skipped glyph comparison: no usable system font");
+            return;
+        }
+        let start = 8 * 32 * 4;
+        assert!(mixed[start..].chunks_exact(4).any(|p| p[0] > 0 && p[0] < 255));
+        assert!(mixed[start..] == text[start..], "bound image changed glyph coverage");
+    }
+
     #[test]
     #[ignore = "requires a headless GPU; run explicitly when changing runtime image handling"]
     fn correction_refresh_reuses_gpu_slot_and_invalidates_resampling() {
