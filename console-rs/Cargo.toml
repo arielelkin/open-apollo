@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "bindings/legacy-panel-ffi"]
+default-members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
