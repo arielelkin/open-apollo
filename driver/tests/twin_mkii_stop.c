@@ -15,7 +15,6 @@
 #define smp_load_acquire(p) (*(p))
 #define NSEC_PER_SEC 1000000000ULL
 typedef uint64_t u64;
-#define UA_DMA_BUF_SIZE 0x400000
 #define UA_MAX_CHANNELS 64
 #define UA_MAX_BUF_FRAMES 8192
 #define SNDRV_PCM_POS_XRUN ((snd_pcm_uframes_t)-1)
@@ -80,7 +79,7 @@ static unsigned long find_next_zero_bit(char *p, unsigned long size, unsigned lo
 static bool fail_alloc;
 #define vzalloc(n) (assert(!a->dma_sem && ua->lock), fail_alloc ? NULL : calloc(1,n))
 #define vfree(p) free(p)
-typedef uint32_t u32;
+struct hw { unsigned rates, rate_min, rate_max, channels_min, channels_max; };
 struct device { int id; };
 struct pci_dev { struct device dev; };
 struct ua_chan_map { unsigned int channels; unsigned char slot[64]; };
@@ -100,10 +99,21 @@ struct iov_iter { char *p; size_t left; };
 	int io_lock;
 	unsigned int io_map_rate, io_map_mode[2];
 	bool io_layout_stale;
-	int stream_rate[2];
+	unsigned int stream_rate[2];
 	unsigned int play_channels, rec_channels, buf_frame_size;
 	unsigned int frame_cfg_last;
-	struct { unsigned elapsed[2][2], stops; } pstats;
+	struct {
+		unsigned elapsed[2][2], stops;
+		int phase_sum, phase_n, phase_max, phase_win_sum, phase_win_n;
+	} pstats;
+	pthread_mutex_t lock;
+	struct snd_pcm_substream *play_sub, *rec_sub;
+	unsigned long churn_last_jiffies, churn_block_until;
+	u32 churn_count, churn_last_sample_pos, sample_rate, rate_index, play_pos, rec_pos;
+	u32 ax_fault_latch, ax_fault_count[2], ax_fault_status, ax_fault_last_ctrl;
+	u32 timer_frames, timer_cfg, timer_start_info;
+	u32 frame_ctr_first[3], frame_ctr_final[3], frame_ctr_ms[3], frame_ctr_seen[3];
+	bool timer_last_valid, irq_dead;
 	char *play_buf, *rec_buf;
 	struct ua_dma_ring play_ring, rec_ring;
 	struct ua_chan_map chan_map[2];
@@ -123,12 +133,22 @@ static void ua_audio_set_hw_layout(struct ua_audio *audio, unsigned int p, unsig
 {
 	assert(audio->dma_sem && p == audio->play_channels && r == audio->rec_channels);
 }
-enum { UA_REG_FPGA_REV, UA_REG_AX_SAMPLE_POS };
-static u32 revision = 1, cursor = 1064;
+static u32 regs[0xc400 / 4] = {
+	[UA_REG_FPGA_REV / 4] = 1,
+	[UA_REG_AX_SAMPLE_POS / 4] = 1064,
+	[UA_REG_AX_FRAME_CTR / 4] = 8,
+	[UA_REG_DMA_CTRL / 4] = 7,
+};
+#define revision regs[UA_REG_FPGA_REV / 4]
+#define cursor regs[UA_REG_AX_SAMPLE_POS / 4]
 static bool manual_clock, frozen;
 static u64 ticks;
 #define ktime_get_ns() ticks
-#define ua_read(u, reg) ((reg) == UA_REG_FPGA_REV ? revision : cursor)
+static u32 ua_read(struct ua_device *u, u32 reg)
+{
+	assert(!u->shutdown && reg / 4 < ARRAY_SIZE(regs));
+	return regs[reg / 4];
+}
 static void (*at_tail)(void);
 static void usleep_range(unsigned lo, unsigned hi)
 {
@@ -197,29 +217,100 @@ static void ua_dma_ring_sync(struct device *d, struct ua_dma_ring *r,
 #define dev_err(...) ((void)0)
 #define ua_pause_clear(u,r) ((void)0)
 #define ua_dsp_service_start(u) ((void)0)
-static int prepare_result;
 static bool panel_blocked;
 static bool ua_mkii_admission_ready(struct ua_device *u, bool parked)
 {
 	assert(u->lock && !parked);
 	return !panel_blocked;
 }
+#ifdef PREPARED_LIFETIME
+/* The map, panel and clock are already admitted at native 48 kHz. */
+#define SNDRV_PCM_RATE_48000 128
+#define SNDRV_PCM_FORMAT_S32_LE 10
+#define SNDRV_PCM_IOCTL1_RESET 1
+#define snd_pcm_hw_constraint_minmax(...) ((void)0)
+#define snd_pcm_hw_constraint_msbits(...) 0
+#define snd_pcm_hw_rule_add(...) ((void)0)
+#define snd_pcm_lib_ioctl(...) (assert(false), -EINVAL)
+#define snd_pcm_stream_lock_irqsave(s,f) ((f) = 0)
+#define snd_pcm_stream_unlock_irqrestore(s,f) ((void)(f))
+#define snd_pcm_running(s) (a->running_subs & BIT((s)->stream ? UA_DIR_REC : UA_DIR_PLAY))
+static struct hw ua_pcm_hw;
+struct snd_pcm_hw_params { unsigned rate, channels, format, frames; };
+#define params_rate(hw) ((hw)->rate)
+#define params_channels(hw) ((hw)->channels)
+#define params_format(hw) ((hw)->format)
+#define params_buffer_size(hw) ((hw)->frames)
+#define HZ 1000
+#define time_before(x,y) ((long)((x) - (y)) < 0)
+#define mkii_direct false
+#define ua_mkii_lease_available_locked(u) false
+#define NSEC_PER_MSEC 1000000ULL
+#define ktime_get_boottime_ns() (ticks + 1)
+#define dev_warn_ratelimited(...) ((void)0)
+#define udelay(...) ((void)0)
+#define msleep(...) assert(false)
+#define period_irq false
+#define roundup(x,y) (DIV_ROUND_UP(x,y) * (y))
+#define ua_disable_vector(u,v) assert((v) == UA_IRQ_VEC_END_BUFFER)
+#define ua_audio_stall_qos(u,on) ((void)0)
+#define ua_io_map_open_channels(u,d,f) (*(f) = a->buf_frame_size, a->chan_map[d].channels)
+#define ua_io_map_prepare(u) assert((u)->lock && a->io_map_active)
+#define ua_io_map_needs_restart(u) a->io_layout_stale
+#define ua_io_map_check_stream(u,s) assert((u)->lock)
+#define rate_change 0
+#define ua_audio_hi_from_hi(u,r) assert((r) == 48000)
+#define ua_pause_set(...) assert(false)
+#define ua_audio_rate_change_kext(...) (assert(false), -EINVAL)
+#define ua_rate_to_index(...) (assert(false), -EINVAL)
+#define ua_audio_hi_dwell(...) assert(false)
+#define ua_audio_disconnect_hw(...) assert(false)
+#define ua_audio_connect(...) (assert(false), -EINVAL)
+#define ua_dsp_irq_arm(...) assert(false)
+#define ua_io_map_settle(...) false
+#define ua_io_map_restart_transport(...) (assert(false), -EINVAL)
+#define ua_period_irq_settle(...) (assert(false), -EINVAL)
+#define report_delay false
+#define ua_known_delay(...) 0
+/* ax */
+static unsigned writes, starts, transport_stops, clocks;
+#define ua_audio_post_start_clock(u) assert(a->transport_running && ++clocks == starts)
+static void ua_write(struct ua_device *u, u32 reg, u32 value)
+{
+	assert(u->lock && !u->shutdown);
+	if (a->transport_running) {
+		assert(reg == UA_REG_AX_CONTROL && !value && !writes);
+		transport_stops++;
+	} else {
+		assert(reg == pcm[writes].reg && value == pcm[writes].value);
+		if (++writes == ARRAY_SIZE(pcm)) {
+			writes = 0;
+			starts++;
+		}
+	}
+	regs[reg / 4] = value;
+}
+/* transport */
+#else
+#define snd_pcm_running(s) true
+static int prepare_result;
 static int ua_pcm_prepare_locked(struct ua_device *u, struct snd_pcm_substream *s)
 {
 	assert(u->lock && !a->dma_sem);
 	return prepare_result;
 }
+#endif
 #define snd_pcm_stream_lock(s) ((void)0)
 #define snd_pcm_stream_unlock(s) ((void)0)
 #define snd_pcm_period_elapsed_under_stream_lock(s) ((void)0)
-#define snd_pcm_running(s) true
 #define snd_pcm_stop(s,state) ((void)0)
 /* callbacks */
 enum { N = 8192, P = 46, R = 34, OUT = 10, IN = 16 };
 static u32 cpu[N + 1][P], bus[N][P], input[N][R], adc[N][R];
 static u32 src[N][OUT], dst[N][IN];
 static struct snd_pcm_status pos = {1056}, capture_pos = {1064};
-static struct snd_pcm_runtime pr = { OUT, N, &pos, 512 }, cr = { IN, N, &capture_pos, 512 };
+static struct snd_pcm_runtime pr = { OUT, N, &pos, .period_size = 512, .rate = 48000, .min_align = 1 };
+static struct snd_pcm_runtime cr = { IN, N, &capture_pos, .period_size = 512, .rate = 48000, .min_align = 1 };
 static struct snd_pcm_substream play = { &ua, 0, &pr }, rec = { &ua, 1, &cr };
 static void drain(void)
 {
@@ -730,9 +821,9 @@ static void moving_ring(void)
 	capture_pos.hw_ptr = 1064;
 }
 
-int main(void)
+static void setup(void)
 {
-	struct pci_dev pci = {};
+	static struct pci_dev pci;
 	ua.pdev = &pci;
 	ua.device_type = UA_DEV_APOLLO_TWIN_MKII;
 	ua.num_dsps = 2;
@@ -754,6 +845,153 @@ int main(void)
 		a->chan_map[1].slot[c] = c;
 	a->chan_map[1].channels = OUT;
 	cpu[N][0] = 42;
+}
+
+#ifdef PREPARED_LIFETIME
+static void prepare(struct snd_pcm_substream *s, unsigned int gen)
+{
+	assert(!ua_pcm_prepare(s));
+	assert(ua.mkii_prepared && a->transport_running && a->transport_gen == gen);
+	assert(starts == gen && clocks == gen && transport_stops == gen - 1 && !writes);
+	assert(!a->running_subs && !a->period_timer_running);
+	cursor += 48;
+	assert(!ua_pcm_ioctl(s, SNDRV_PCM_IOCTL1_RESET, NULL));
+	assert(s->runtime->status->hw_ptr == cursor);
+}
+
+static void configure(struct snd_pcm_substream *s, unsigned int gen)
+{
+	struct snd_pcm_hw_params hw = {48000, s->runtime->channels, SNDRV_PCM_FORMAT_S32_LE, N};
+
+	assert(!ua_pcm_open(s));
+	assert(!ua_pcm_hw_params(s, &hw));
+	assert(a->transport_gen == (s == &play ? gen - 1 : gen));
+	prepare(s, gen); /* implicit prepare on parameter commit */
+}
+
+static bool duplex(void)
+{
+	unsigned long flags, timer;
+	bool live;
+
+	down_read(&a->dma_sem);
+	spin_lock_irqsave(&a->lock, flags);
+	spin_lock_irqsave(&a->timer_lock, timer);
+	live = ua_mkii_duplex_locked(&ua, ktime_get_boottime_ns() + NSEC_PER_SEC);
+	spin_unlock_irqrestore(&a->timer_lock, timer);
+	spin_unlock_irqrestore(&a->lock, flags);
+	up_read(&a->dma_sem);
+	return live;
+}
+
+static void prepared_lifetime(bool prior_close, bool kernel_stop)
+{
+	unsigned int gen = prior_close ? 2 : 1, first;
+
+	setup();
+	pthread_mutex_init(&a->lock, NULL);
+	starts = transport_stops = clocks = writes = 0;
+	manual_clock = true;
+	ua.fw_v2 = ua.aceface_done = a->connected = a->dsp_service_running = true;
+	ua.fpga_rev = revision;
+	a->sample_rate = 48000;
+	a->rate_index = UA_RATE_48000;
+
+	/* The adapter trace begins with three opens per direction, then
+	 * two more, all closed before committing parameters.
+	 */
+	for (int count = 3; count >= 2; count--) {
+		for (int i = 0; i < count; i++)
+			assert(!ua_pcm_open(&rec) && !ua_pcm_close(&rec));
+		for (int i = 0; i < count; i++)
+			assert(!ua_pcm_open(&play) && !ua_pcm_close(&play));
+	}
+	assert(!ua.mkii_pcm_open && !ua.mkii_prepared && !a->transport_gen && !starts);
+	if (prior_close) {
+		configure(&play, 1);
+		assert(!ua_pcm_hw_free(&play) && a->transport_running);
+		assert(!ua_pcm_close(&play) && !a->transport_running && transport_stops == 1);
+		assert(!a->mkii_mute_stopped && a->transport_gen == 1);
+	}
+
+	/* Explicit adapters prepare playback twice, then capture twice. */
+	configure(&play, gen);
+	prepare(&play, gen);
+	src[0][0] = 0x12340000;
+	assert(!copy(&play, pos.hw_ptr, 1, 0));
+	configure(&rec, gen);
+	prepare(&rec, gen);
+	assert(!a->mkii_mute_stopped && !a->mkii_play_work.pending);
+	assert(((u32 *)a->mkii_shadow)[pos.hw_ptr * P] == src[0][0]);
+	quiet();
+
+	/* An ioplug stop before START need not be a kernel trigger(STOP).
+	 * Either way the next prepare must discard the abandoned prefill.
+	 */
+	if (kernel_stop)
+		assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+	assert(a->mkii_mute_stopped == kernel_stop && a->mkii_play_work.pending == kernel_stop);
+	prepare(&play, gen);
+	assert(!a->mkii_play_work.pending && a->mkii_mute_stopped == kernel_stop);
+	/* One marker and zero padding cover the first period check. */
+	src[0][0] = 0x56780000;
+	assert(!copy(&play, pos.hw_ptr, 1024, 0));
+	assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_START));
+	assert(a->running_subs == BIT(UA_DIR_REC) && a->period_timer_running);
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_START));
+	assert(a->running_subs == 3 && a->mkii_play_work.pending);
+	ua.mkii_panel_sample_ns = ktime_get_boottime_ns();
+	assert(!duplex());
+	quiet();
+	first = cursor + 56; /* one 48-frame poll plus FRAME_CFG */
+	drain();
+	for (unsigned int f = 0; f < N; f++)
+		for (int c = 0; c < P; c++) {
+			u32 expected = f == first && !c ? src[0][0] : 0;
+			assert(cpu[f][c] == expected && bus[f][c] == expected);
+		}
+	cursor += 512;
+	ua_period_check(a, &rec, UA_DIR_REC, cursor, false);
+	ua_period_check(a, &play, UA_DIR_PLAY, cursor, false);
+	assert(a->pstats.elapsed[0][UA_DIR_REC] == 1 && a->pstats.elapsed[0][UA_DIR_PLAY] == 1);
+	assert(a->transport_gen == gen && a->transport_running && !a->pstats.stops);
+	assert(a->mkii_play_ready && a->mkii_mute_stopped == kernel_stop);
+	assert(duplex() == (!prior_close && !kernel_stop));
+
+	assert(!ua_pcm_trigger(&play, SNDRV_PCM_TRIGGER_STOP));
+	assert(a->mkii_mute_stopped && !a->pstats.stops);
+	assert(a->running_subs == BIT(UA_DIR_REC) && a->period_timer_running);
+	drain();
+	quiet();
+	assert(!ua_pcm_trigger(&rec, SNDRV_PCM_TRIGGER_STOP));
+	assert(!a->running_subs && !a->period_timer_running);
+	assert(!ua_pcm_hw_free(&rec) && !ua_pcm_close(&rec));
+	assert(a->transport_running && !a->rec_sub && a->play_sub == &play && transport_stops == gen - 1);
+	assert(!ua_pcm_hw_free(&play) && a->transport_running);
+	assert(!ua_pcm_close(&play) && !a->transport_running && !ua.mkii_pcm_open);
+	assert(!a->stream_rate[0] && !a->stream_rate[1] && !ua_read(&ua, UA_REG_AX_CONTROL));
+	assert(starts == gen && transport_stops == gen && a->transport_gen == gen && !writes);
+	assert(!a->pstats.stops && !xrun_stops && !ua.mkii_pcm_failed && a->mkii_mute_stopped);
+	quiet();
+	free(a->mkii_shadow);
+	pthread_mutex_destroy(&a->lock);
+	pthread_mutex_destroy(&a->timer_lock);
+	pthread_mutex_destroy(&a->mkii_silence_lock);
+	memset(&ua, 0, sizeof(ua));
+}
+
+int main(void)
+{
+	prepared_lifetime(false, false);
+	prepared_lifetime(false, true);
+	prepared_lifetime(true, false);
+	prepared_lifetime(true, true);
+	return 0;
+}
+#else
+int main(void)
+{
+	setup();
 
 	/* Leave capture running as the FPGA loops over the playback ring. */
 	assert(!ua_pcm_prepare(&rec));
@@ -884,3 +1122,4 @@ int main(void)
 	free(a->mkii_shadow);
 	return 0;
 }
+#endif

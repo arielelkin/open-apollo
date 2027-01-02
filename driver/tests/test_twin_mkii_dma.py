@@ -212,6 +212,38 @@ int main(void)
 ''', extra=('-Wno-unused-label',))
 
 
+def transport_callbacks(audio):
+    return [csrc.extract(audio, sig) for sig in (
+        'static unsigned int ua_rate_idx_band(', 'static u32 ua_frame_cfg_for_rate(',
+        'static bool ua_mkii_ax_matches(', 'static int ua_mkii_abort_arm(',
+        'static bool ua_mkii_check_transport(', 'bool ua_mkii_transport_ready(',
+        'static bool ua_mkii_pcm_ready(', 'static void ua_audio_check_ax_faults(',
+        'static int ua_audio_prepare_transport(', 'static int ua_audio_start_transport(')]
+
+
+AX_FIXTURE = r'''
+#define ua_mkii_present(u) true
+#define ua_strips_live(u) true
+#define ua_strips_mkii_monitor(u) 0
+#define ua_mkii_link_failure(u) NULL
+#define ua_dsp_dma_ctrl_clean(u,v) (v)
+#define ua_enable_vector(u,v,c) assert((v) == UA_IRQ_VEC_END_BUFFER && (c))
+#define ua_vector_to_hwbit(v) 62
+#define dev_err_ratelimited dev_dbg
+#define ua_irq64(u) true
+#define ua_pirq_trace_start(u) assert(false)
+static bool ax_control_ext, frame_cfg_win;
+static int frame_ctr_gate;
+
+static const struct { u32 reg, value; } pcm[] = {
+    {UA_REG_AX_BUF_SIZE, 8191}, {UA_REG_AX_DMA_BLKSZ, 367},
+    {UA_REG_AX_SAMPLE_POS, 0}, {UA_REG_AX_SAMPLE_POS, 0}, {UA_REG_AX_CONTROL, 0},
+    {UA_REG_AX_FRAME_CFG, 8}, {UA_REG_AX_PLAY_CH, 46}, {UA_REG_AX_REC_CH, 34},
+    {UA_REG_AX_CONTROL, 1}, {UA_REG_AX_CONTROL, 15},
+};
+'''
+
+
 def test_mkii_mapped_pcm_transport():
     """Commit the firmware map at connect, then open and prepare on that map."""
     from test_period_timer_lifetime import PREFIX as timer
@@ -236,13 +268,10 @@ def test_mkii_mapped_pcm_transport():
         'static void ua_io_map_commit(', 'static void ua_io_map_update_into(',
         'static void ua_io_map_update_locked(', 'static void ua_io_map_connected(',
         'static unsigned int ua_io_map_open_channels(', 'static void ua_io_map_prepare(',
-        'static unsigned int ua_rate_idx_band(', 'static u32 ua_frame_cfg_for_rate(',
-        'static bool ua_mkii_ax_matches(', 'static int ua_mkii_abort_arm(',
-        'static bool ua_mkii_map_matches(', 'bool ua_mkii_cached_ready(', 'bool ua_mkii_admission_ready(',
-        'static bool ua_mkii_check_transport(', 'bool ua_mkii_transport_ready(',
-        'bool ua_mkii_running_transport(', 'static bool ua_mkii_pcm_ready(',
-        'static void ua_audio_check_ax_faults(', 'static void ua_audio_poll_transport(',
-        'static int ua_audio_prepare_transport(', 'static int ua_audio_start_transport(',
+        'static bool ua_mkii_map_matches(', 'bool ua_mkii_cached_ready(', 'bool ua_mkii_admission_ready(')]
+    funcs += transport_callbacks(audio)
+    funcs += [csrc.extract(audio, sig) for sig in (
+        'bool ua_mkii_running_transport(', 'static void ua_audio_poll_transport(',
         'static void ua_mkii_stop_playback(', 'static int ua_pcm_trigger(')]
     fields = """
     const struct ua_model_desc *model;
@@ -305,31 +334,13 @@ typedef uint64_t u64;
 #define dev_info(...) ((void)0)
 #define NSEC_PER_MSEC 1000000ULL
 #define ktime_get_boottime_ns() 0
-#define ua_mkii_present(u) true
-#define ua_strips_live(u) true
-#define ua_strips_mkii_monitor(u) 0
-#define ua_mkii_link_failure(u) NULL
 static int io_map = -1, play_ch = -1, rec_ch = -1;
-#define ua_dsp_dma_ctrl_clean(u,v) (v)
 #define ua_audio_set_timer(u,f) assert(false)
-#define ua_enable_vector(u,v,c) assert((v) == UA_IRQ_VEC_END_BUFFER && (c))
 #define ua_disable_vector(u,v) assert(false)
-#define ua_vector_to_hwbit(v) 62
 #define ktime_get_ns() 1
 #define ua_err_count(...) ((void)0)
-#define dev_err_ratelimited dev_dbg
-#define ua_irq64(u) true
 #define ua_audio_stall_qos(u,on) assert(on)
-#define ua_pirq_trace_start(u) assert(false)
-static bool ax_control_ext, frame_cfg_win;
-static int frame_ctr_gate;
-
-static const struct { u32 reg, value; } pcm[] = {
-    {UA_REG_AX_BUF_SIZE, 8191}, {UA_REG_AX_DMA_BLKSZ, 367},
-    {UA_REG_AX_SAMPLE_POS, 0}, {UA_REG_AX_SAMPLE_POS, 0}, {UA_REG_AX_CONTROL, 0},
-    {UA_REG_AX_FRAME_CFG, 8}, {UA_REG_AX_PLAY_CH, 46}, {UA_REG_AX_REC_CH, 34},
-    {UA_REG_AX_CONTROL, 1}, {UA_REG_AX_CONTROL, 15},
-};
+''' + AX_FIXTURE + r'''
 static unsigned int writes, guards, disarms, flushes;
 /* Synthetic descriptor headers followed by two channel IDs per word.
  * Unused slots omitted. The generated model supplies the ALSA routes. */
