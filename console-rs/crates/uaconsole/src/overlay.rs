@@ -342,6 +342,7 @@ impl OverlayStack {
     pub fn route_panel(&mut self, model: &mut dyn MixerModel, view: &mut rack::ViewState, a: &rack::Action) -> bool {
         use crate::panel::inserts;
         if let rack::Action::Tap(id) = a {
+            if self.input_editor.pages.route_change(model, view, id) { return true; }
             inserts::refresh_catalog(model, view.input_menu.as_ref(), id);
         }
         if let rack::Action::Tap(id) = a && let Some((key, input, slot)) = inserts::inspect_hit(id) {

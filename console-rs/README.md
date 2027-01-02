@@ -111,9 +111,13 @@ settings. The panel only shows a level when the device reports one.
 
 Open **Audio FX** to inspect a strip. On a native mixer, click a slot
 to browse its catalogue and type part of a name to filter it. Eligibility
-describes adding an effect to an empty slot. An occupied slot stays in
-use, even when the owner supports replacement. A matching host map
-alone cannot guarantee DSP capacity or sound. Browsing sends no writes.
+describes adding an effect to an empty slot. Browsing sends no writes.
+With `--writes` and an eligible native chain, choose **Add** in the
+desired row. Check the recording policy on the button first. **MON**
+keeps the recording dry. The red **REC** choice prints the effect.
+The host sets this policy for the strip. To replace an effect, choose
+**Remove** and check the refreshed slot before adding another title.
+A matching host map alone cannot guarantee DSP capacity or sound.
 
 **Parameters** opens the built-in
 editor for a powered native insert when the mixer identifies its current
@@ -121,7 +125,7 @@ load. With writes enabled, drag a writable parameter up or down. Both
 layouts display values returned by the same mixer, including its rounding.
 Replacing an insert ends the old edit even if the name stays the same.
 An insert name alone cannot establish DSP processing. Use the artwork
-layout for assignment and preset management on ordinary engines.
+layout for presets and for assignment on engines without guarded changes.
 
 The CLI can read and edit that same load. For example, with a writable
 first parameter on the first input of device 0, inspect the active load.
@@ -142,6 +146,26 @@ python3 tools/oa-daemon-client.py --port 4710 set --if-plugin "$id" "$path" 0.5
 Run these commands from the repository root. Read the resulting value
 before making a further change. After a load change or lost confirmation,
 inspect the slot again before deciding whether to edit it.
+
+On the same native host the CLI can inspect a slot before adding or
+removing an effect.
+
+```sh
+slot=/devices/0/inputs/0/effects/0
+python3 tools/oa-daemon-client.py --port 4710 get --chain "$slot"
+```
+
+Check `RecordPreEffects` (true for MON, false for REC) and `EffectName`.
+Use the returned `NativeChainId` for one decision. Supply the exact title
+for an empty slot or the empty string to remove the current effect.
+
+```sh
+id='<NativeChainId from get>'
+python3 tools/oa-daemon-client.py --port 4710 set --if-chain "$id" "$slot" '<exact title>'
+```
+
+Read the slot again after a timeout or cleanup error. The requested
+change may already have taken effect.
 
 The [Twin MkII DUO observer](../docs/twin-panel-observer.md) is read-only
 over TCP in both layouts, even with `--writes`. The optional Linux

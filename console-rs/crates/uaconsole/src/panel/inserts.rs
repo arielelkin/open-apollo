@@ -39,7 +39,16 @@ pub(super) fn engine_chain(ui: &mut Ui, row: Rect, mixer: &EngineMixer, strip: &
         }
     };
     ui.fill(row, BASE);
-    fit_label(ui, row.inset(6., 0., 6., 0.), &caption, 13., TEXT, Align::Center);
+    let face = row.inset(6., 0., 6., 0.);
+    let face = if let Some(message) = input_change(mixer, first) {
+        let half = Rect { h: face.h / 2., ..face };
+        let short = if message.starts_with("Insert result unknown") { "Insert result unknown" }
+            else if message.chars().count() > 32 { "Check insert change  ▾" }
+            else { message };
+        fit_label(ui, half, short, 12., AMBER, Align::Center);
+        Rect { y: half.max_y(), ..half }
+    } else { face };
+    fit_label(ui, face, &caption, 13., TEXT, Align::Center);
     ui.hit(row, chain_anchor(mixer, strip.index, first), HitKind::Tap);
 }
 
@@ -50,6 +59,13 @@ fn chain_anchor(mixer: &EngineMixer, input: usize, first: &SurfaceInsert) -> Con
     let key = format!("engine-fx {} {:?} {}", first.slot.base,
         store.connection().map(|c| c.generation()), store.tree_revision());
     action(&key, &format!("input-menu {input} chain"))
+}
+
+// Store tracks one change per input. The current slot can be unrelated
+// and even a reported failure can coexist with a newly committed name.
+fn input_change<'a>(mixer: &'a EngineMixer, fx: &SurfaceInsert) -> Option<&'a str> {
+    if mixer.store().insert_change_pending(fx.slot) { Some("Changing insert…") }
+    else { mixer.store().insert_change_error(fx.slot) }
 }
 
 fn policy(fx: &SurfaceInsert) -> &'static str {
@@ -77,9 +93,16 @@ pub fn inspect_hit(id: &ControlId) -> Option<(&str, usize, u8)> {
     (parts.next()? == &*id.strip).then_some((key, input, slot))
 }
 
-pub fn inspect_at(hits: &[Hit], x: f32, y: f32) -> Option<&ControlId> {
+pub fn change_key(id: &ControlId) -> Option<&str> {
+    let Control::Desktop(key) = &id.control else { return None };
+    key.strip_prefix("input-change ")
+}
+
+// A dirty redraw can move another title or an entirely different operation
+// under the pointer. Require the exact hit that was visible before rebuild.
+pub fn guarded_at(hits: &[Hit], x: f32, y: f32) -> Option<&ControlId> {
     let h = hits.iter().rev().find(|h| h.rect.contains(x, y))?;
-    inspect_hit(&h.id).map(|_| &h.id)
+    (inspect_hit(&h.id).is_some() || change_key(&h.id).is_some()).then_some(&h.id)
 }
 
 // Rebuild the entire key on open, sync and pointer dispatch. Only a
@@ -96,9 +119,15 @@ fn inspect_engine_chain(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer
     let Some(first) = slots.first() else { return };
     let anchor = chain_anchor(mixer, input, first);
     let browse = first.hosting.is_some();
-    let row = menu_rows(ui, rect, area, &anchor.strip, slots.len() + 1, if browse { 446. } else { 352. }, false);
+    let change = input_change(mixer, first);
+    let start = 1 + usize::from(change.is_some());
+    let row = menu_rows(ui, rect, area, &anchor.strip, slots.len() + start, if browse { 446. } else { 352. }, false);
     let heading = format!("Input {}  ·  FX settings  ·  {}", first.leader.saturating_add(1), policy(first));
-    fit_label(ui, row(0), &heading, 13., DIM, Align::Center);
+    let tint = if first.record_pre_effects == Some(false) { RED } else { DIM };
+    fit_label(ui, row(0), &heading, 13., tint, Align::Center);
+    if let Some(message) = change {
+        fit_label(ui, row(1), &format!("Input change  ·  {message}"), 12., AMBER, Align::Center);
+    }
     for (pos, slot) in slots.iter().enumerate() {
         let name = match slot.name { Some("") => "Empty", None => "Unknown", Some(n) => n };
         let state = if slot.loading { "Loading…" }
@@ -107,7 +136,7 @@ fn inspect_engine_chain(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer
             else if slot.instance.is_none() { "Unverified" }
             else if slot.power == Some(false) { "Power off" }
             else { "Loaded" };
-        let r = row(pos + 1).inset(5., 0., 5., 0.);
+        let r = row(pos + start).inset(5., 0., 5., 0.);
         let title = format!("{}   {name}", slot.slot.index.saturating_add(1));
         let hint_w = (r.w * 0.32).min(96.);
         let face = Rect { w: r.w - hint_w, ..r };
@@ -147,7 +176,7 @@ pub fn refresh_catalog(model: &mut dyn MixerModel, anchor: Option<&ControlId>, i
 }
 
 fn catalog_menu(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input: usize, k: usize,
-                parent: ControlId, query: &str, page: usize) {
+                parent: ControlId, query: &str, page: usize, rejected: bool) {
     let Some(fx) = mixer.surface_inserts(input).into_iter().find(|f| f.slot.index == k && f.hosting.is_some())
         else { return };
     let mut titles = mixer.surface_insert_catalog(input, k);
@@ -162,7 +191,8 @@ fn catalog_menu(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input:
     fit_label(ui, back, "‹  Slots", 13., GREEN, Align::Center);
     ui.hit(back, parent.clone(), HitKind::Tap);
     let title = format!("Input {}  ·  Slot {}  ·  {}", fx.leader.saturating_add(1), k.saturating_add(1), policy(&fx));
-    fit_label(ui, row(0).inset(back.w, 0., 4., 0.), &title, 13., TEXT, Align::Center);
+    let rec = fx.record_pre_effects == Some(false);
+    fit_label(ui, row(0).inset(back.w, 0., 4., 0.), &title, 13., if rec { RED } else { TEXT }, Align::Center);
     let state = match fx.name {
         _ if fx.loading => "Loading…",
         Some("") => "Empty",
@@ -170,10 +200,18 @@ fn catalog_menu(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input:
         None => "Unknown slot",
     };
     let banner = mixer.plugin_hosting_banner();
-    let status = if !mixer.surface_live() { "Offline settings" }
-        else if fx.hosting != Some(true) { banner.first().map_or("Hosting off", String::as_str) }
-        else { mixer.plugin_notice().or_else(|| banner.first().map(String::as_str)).unwrap_or("Host decides on load") };
-    fit_label(ui, row(1), &format!("{state}  ·  {status}"), 12., DIM, Align::Center);
+    let change = input_change(mixer, &fx);
+    let (status, tint) = if let Some(message) = change {
+        (format!("Input change  ·  {message}"), AMBER)
+    } else if rejected && mixer.surface_live() {
+        ("State changed, try again".into(), AMBER)
+    } else {
+        let hint = if !mixer.surface_live() { "Offline settings" }
+            else if fx.hosting != Some(true) { banner.first().map_or("Hosting off", String::as_str) }
+            else { mixer.plugin_notice().or_else(|| banner.first().map(String::as_str)).unwrap_or("Host decides on load") };
+        (hint.to_owned(), DIM)
+    };
+    fit_label(ui, row(1), &format!("{state}  ·  {status}"), 12., tint, Align::Center);
     search(ui, row(2), query);
     if titles.is_empty() {
         let message = if empty { "No catalogue published" } else { "No matching plug-ins" };
@@ -186,14 +224,32 @@ fn catalog_menu(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input:
         let here = fx.name == Some(title.entry.name.as_str()) && !title.entry.name.is_empty();
         let name = if title.entry.name.trim().is_empty() { "Unnamed plug-in" } else { &title.entry.name };
         fit_label(ui, r.inset(6., 0., width + 4., 0.), name, 14., if here { GREEN } else { TEXT }, Align::Left);
-        let reason = title.refusal.as_deref().unwrap_or("Matches host map");
-        fit_label(ui, r.inset(r.w - width, 0., 6., 0.), reason, 12.,
-                  if title.refusal.is_some() { DIM } else { GREEN }, Align::Right);
+        let button = r.inset(r.w - width, 2., 4., 2.);
+        if let Some(key) = &title.add_key {
+            ui.fill(button, if rec { MUTE_FILL } else { GREEN });
+            let (label, color) = if rec { ("Add  ·  REC prints FX", Rgba::WHITE) } else { ("Add  ·  MON only", BASE) };
+            fit_label(ui, button.inset(4., 0., 4., 0.), label, 13., color, Align::Center);
+            ui.hit(button, action(&parent.strip, &format!("input-change {key}")), HitKind::Tap);
+        } else {
+            let reason = title.refusal.as_deref().unwrap_or("Matches host map");
+            fit_label(ui, button, reason, 12., if title.refusal.is_some() { DIM } else { GREEN }, Align::Right);
+        }
     }
     let footer = row(per_page + 3);
     ui.fill(Rect { h: 1., ..footer }, LINE);
     let nav = if pages > 1 { footer.w.min(300.) * 0.41 } else { 0. };
-    fit_label(ui, footer.inset(6., 0., nav, 0.), "Browse only", 12., DIM, Align::Left);
+    let info = footer.inset(6., 2., nav + 4., 2.);
+    if filter.is_empty() && let Some(key) = mixer.surface_remove_key(input, k) {
+        let remove = format!("Remove  ·  {}", fx.name.unwrap_or_default());
+        ui.fill(info, BASE);
+        fit_label(ui, info.inset(4., 0., 4., 0.), &remove, 13., RED, Align::Center);
+        ui.hit(info, action(&parent.strip, &format!("input-change {key}")), HitKind::Tap);
+    } else {
+        let help = if titles.iter().any(|p| p.add_key.is_some()) {
+            if rec { "REC prints enabled effects" } else { "MON records dry" }
+        } else { "Browse only" };
+        fit_label(ui, info, help, 12., if rec { RED } else { DIM }, Align::Left);
+    }
     pagination(ui, footer, &parent.strip, page, pages, nav);
 }
 
@@ -255,7 +311,9 @@ pub fn dismiss(hit: &Hit) -> bool {
 
 pub(super) fn explicit_choice(hit: &Hit) -> bool {
     let Control::Desktop(name) = &hit.id.control else { return false };
-    if name.starts_with("input-page ") || name.starts_with("input-menu ") { return true; }
+    if name.starts_with("input-page ") || name.starts_with("input-menu ") || change_key(&hit.id).is_some() {
+        return true;
+    }
     let Some((_, command)) = name.strip_prefix("input-fx ").and_then(|action| action.split_once(' '))
         else { return false };
     let command = command.split_once(' ').map_or(command, |(_, command)| command);
@@ -461,9 +519,23 @@ pub struct Pages {
     anchor: Option<ControlId>,
     query: String,
     page: usize,
+    rejected: bool,
 }
 
 impl Pages {
+    pub fn route_change(&mut self, model: &mut dyn MixerModel, view: &mut ViewState, id: &ControlId) -> bool {
+        let Some(key) = change_key(id) else { return false };
+        if let Some(anchor) = view.input_menu.as_ref().filter(|a| a.strip == id.strip)
+            && let Some((input, Picker::Slot(k))) = picker(anchor)
+            && let Some(mixer) = model.as_any_mut().and_then(|m| m.downcast_mut::<EngineMixer>())
+            && !mixer.panel_only()
+        {
+            self.rejected = !mixer.surface_change_insert(input, k, key);
+            if !self.rejected { view.input_filter.clear(); }
+        }
+        true
+    }
+
     // Navigation is local to the same visible picker. It must never reach
     // the owner as an insert operation or close the search field.
     fn route(&mut self, anchor: Option<&ControlId>, event: &rack::Action) -> bool {
@@ -471,6 +543,7 @@ impl Pages {
         let Some(index) = name.strip_prefix("input-page ") else { return false };
         if anchor.is_some() && self.anchor.as_ref() == anchor {
             self.page = index.parse().unwrap_or_default();
+            self.rejected = false;
         }
         true
     }
@@ -480,6 +553,7 @@ impl Pages {
             self.anchor.clone_from(&view.input_menu);
             self.query.clone_from(&view.input_filter);
             self.page = 0;
+            self.rejected = false;
         }
         let Some(anchor) = &self.anchor else { return };
         let Some((input, kind)) = picker(anchor) else { return };
@@ -488,7 +562,7 @@ impl Pages {
             let Some(rect) = ui.hit_rect(&parent) else { return };
             return match kind {
                 Picker::Chain => inspect_engine_chain(ui, rect, area, mixer, input),
-                Picker::Slot(k) => catalog_menu(ui, rect, area, mixer, input, k, parent, &self.query, self.page),
+                Picker::Slot(k) => catalog_menu(ui, rect, area, mixer, input, k, parent, &self.query, self.page, self.rejected),
                 Picker::Single => (),
             };
         }
@@ -810,6 +884,186 @@ mod tests {
         let stale = render(&mut pages, &m, &view);
         keyboard.sync_menu(&mut view, &stale.hits);
         assert!(view.input_menu.is_none() && view.input_filter.is_empty());
+    }
+
+    #[test]
+    fn ordinary_changes_require_a_current_explicit_choice_on_the_physical_card() {
+        use std::time::{Duration, Instant};
+        use ua_engine::{MockEngine, MockOptions, Property, Tree};
+        use winit::keyboard::NamedKey::*;
+
+        let assets = assets();
+        let strip = "/devices/0/inputs/2";
+        let slot = format!("{strip}/effects/0");
+        let chain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let load = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        for loaded in [false, true] {
+            let mut tree = Tree::new();
+            tree.set_value("/NativePluginHosting", true.into());
+            tree.set_value("/NativeMaxInstances", 2.into());
+            tree.set_value("/NativeMaxInserts", 4.into());
+            tree.set_value("/NativeChainSupported", true.into());
+            tree.set_value("/SampleRate", 48000.into());
+            tree.set_value("/devices/0/DeviceTypeID", "Apollo x4".into());
+            tree.set_value("/devices/0/DeviceOnline", true.into());
+            for i in [2, 3] {
+                let input = format!("/devices/0/inputs/{i}");
+                tree.set_value(&format!("{input}/IOType"), "Mic".into());
+                tree.set_value(&format!("{input}/preamps/0/Gain"), 12.0.into());
+                tree.set_value(&format!("{input}/Stereo"), (i == 2).into());
+                tree.set_value(&format!("{input}/Active"), true.into());
+            }
+            tree.set_value(&format!("{strip}/RecordPreEffects"), false.into());
+            tree.set_value("/plugins/7/Name", "Stereo EQ".into());
+            tree.set_value("/plugins/7/NativeSampleRate", 48000.into());
+            tree.set_value("/plugins/7/NativeLoadSupported", true.into());
+            tree.set_value("/plugins/7/NativeStereoSlots", slot.clone().into());
+            tree.set_value("/plugins/7/Authorized", true.into());
+            tree.set_value(&format!("{strip}/effects/1/EffectName"), "".into());
+            tree.set_value(&format!("{slot}/Status"), "".into());
+            tree.set_value(&format!("{slot}/Power"), false.into());
+            tree.set_value(&format!("{slot}/Latency"), 0.into());
+            tree.set_value(&format!("{slot}/EffectInstance"), (if loaded { 41 } else { 0 }).into());
+            let name = if loaded { "Stereo EQ" } else { "" };
+            for (path, value, readonly) in [
+                (format!("{strip}/NativeChainId"), chain, true),
+                (format!("{slot}/PluginLoadId"), if loaded { load } else { "" }, true),
+                (format!("{slot}/EffectName"), name, false),
+            ] {
+                let json = format!(r#"{{"type":"string","readonly":{readonly},"value":"{value}"}}"#);
+                tree.set_property(&path, Property::from_json(&json.parse().unwrap()));
+            }
+            let server = MockEngine::start(tree, MockOptions::default()).unwrap();
+            let mut m = EngineMixer::connect(server.endpoint(), true);
+            m.select_panel_device(0);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let render = |m: &EngineMixer, query| {
+                let mut ui = Ui::new(&assets);
+                if let Some(first) = m.surface_inserts(3).first() {
+                    catalog_menu(&mut ui, SLOT, AREA, m, 3, 0, chain_anchor(m, 3, first), query, 0, false);
+                }
+                ui
+            };
+            let query = if loaded { "" } else { "eq" };
+            let ui = loop {
+                m.pump();
+                let ui = render(&m, query);
+                if ui.hits.iter().any(|h| change_key(&h.id).is_some()) { break ui; }
+                assert!(Instant::now() < deadline, "no enabled action {:?}", labels(&ui));
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let changes: Vec<_> = ui.hits.iter().filter(|h| change_key(&h.id).is_some()).collect();
+            assert_eq!(changes.len(), 1);
+            let hit = changes[0];
+            assert!(labels(&ui).contains(&if loaded { "Remove  ·  Stereo EQ" } else { "Add  ·  REC prints FX" }));
+            let mut view = ViewState::default();
+            view.input_menu = Some(action(&hit.id.strip, "input-menu 3 0"));
+            let mut keyboard = Keyboard::default();
+            keyboard.filter(&mut view, Some(query));
+            keyboard.sync_menu(&mut view, &ui.hits);
+            assert!(keyboard.key(&ui.hits, Enter, false).is_empty());
+            let (x, y) = hit.rect.center();
+            assert_eq!(guarded_at(&ui.hits, x, y), Some(&hit.id));
+            keyboard.hover(&ui.hits, x, y);
+            assert!(keyboard.key(&ui.hits, Enter, false).is_empty());
+            keyboard.clear();
+            keyboard.key(&ui.hits, ArrowUp, false);
+            let press = keyboard.key(&ui.hits, Enter, false);
+            assert_eq!(press, Interaction::default().pointer_down(&ui.hits, x, y, false));
+            assert_eq!(press, [Action::Tap(hit.id.clone())]);
+            let key = change_key(&hit.id).unwrap();
+            assert!(!m.surface_change_insert(2, 0, key));
+            m.store_mut().set_writes_enabled(false);
+            assert!(!m.surface_change_insert(3, 0, key));
+            m.store_mut().set_writes_enabled(true);
+            let mut stack = overlays(&assets, &m);
+            let page = |pages: &mut Pages, m: &EngineMixer, view: &ViewState| {
+                let mut ui = Ui::new(&assets);
+                ui.hit(SLOT, chain_anchor(m, 3, &m.surface_inserts(3)[0]), HitKind::Tap);
+                pages.build(&mut ui, m, view, AREA);
+                ui
+            };
+            page(&mut stack.input_editor.pages, &m, &view);
+            m.store_mut().apply([(format!("{strip}/RecordPreEffects"), true.into())]);
+            assert!(stack.route_panel(&mut m, &mut view, &press[0]));
+            let mon = page(&mut stack.input_editor.pages, &m, &view);
+            assert!(labels(&mon).iter().any(|s| s.contains("State changed, try again")));
+            let current = guarded_at(&mon.hits, x, y).unwrap();
+            assert_ne!(current, &hit.id);
+            let (path, replacement) = if loaded {
+                (format!("{strip}/NativeChainId"), "cccccccccccccccccccccccccccccccc")
+            } else { ("/plugins/7/Name".into(), "Another EQ") };
+            if loaded {
+                let mut next = server.current_tree();
+                next.set_value(&path, replacement.into());
+                next.set_value(&format!("{strip}/RecordPreEffects"), true.into());
+                server.set_node(&strip, &next.node_json(&strip));
+            }
+            m.store_mut().apply([(path, replacement.into())]);
+            assert!(!m.surface_change_insert(3, 0, change_key(current).unwrap()));
+            assert!(server.raw_write_commands().is_empty());
+            if loaded {
+                // A token arriving ahead of its slot must never offer a
+                // removal until both have been read in a single snapshot.
+                assert!(guarded_at(&render(&m, query).hits, x, y).is_none());
+                while m.surface_remove_key(3, 0).is_none() {
+                    m.pump();
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            if !loaded { server.refuse(&format!("{slot}/EffectName"), replacement); }
+            let fresh = render(&m, query);
+            let command = Action::Tap(guarded_at(&fresh.hits, x, y).unwrap().clone());
+            assert!(stack.route_panel(&mut m, &mut view, &command));
+            let busy = render(&m, "");
+            assert!(labels(&busy).iter().any(|s| s.contains("Changing insert")));
+            assert!(busy.hits.iter().all(|h| change_key(&h.id).is_none()));
+            view.input_menu = None;
+            let closed = |m: &EngineMixer| {
+                let mut ui = Ui::new(&assets);
+                engine_chain(&mut ui, SLOT, m, &m.panel_surface().inputs[0]);
+                Pages::default().build(&mut ui, m, &view, AREA);
+                ui
+            };
+            assert!(labels(&closed(&m)).contains(&"Changing insert…"));
+            while server.raw_write_commands().is_empty() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let writes = server.raw_write_commands();
+            assert_eq!(writes.len(), 1);
+            let expected = if loaded { replacement } else { chain };
+            assert!(writes[0].starts_with(&format!("set {slot}/EffectName/value?if_chain={expected}&func_id=")));
+            assert!(writes[0].ends_with(if loaded { r#" """# } else { r#" "Another EQ""# }));
+            if !loaded {
+                // A retirement failure can follow a committed Add. The host
+                // publishes the new name and REC policy on readback.
+                let mut next = server.current_tree();
+                next.set_value(&format!("{strip}/NativeChainId"), "cccccccccccccccccccccccccccccccc".into());
+                next.set_value(&format!("{slot}/EffectName"), replacement.into());
+                next.set_value(&format!("{slot}/EffectInstance"), 41.into());
+                next.set_value(&format!("{slot}/PluginLoadId"), load.into());
+                server.set_node(strip, &next.node_json(strip));
+                while m.store().insert_change_pending(m.surface_inserts(3)[0].slot) {
+                    m.pump();
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let row = closed(&m);
+                assert!(labels(&row).contains(&"Unable to set value."));
+                assert!(labels(&row).contains(&"FX  ·  Another EQ"), "{:?}", labels(&row));
+                let mut slots = Ui::new(&assets);
+                inspect_engine_chain(&mut slots, SLOT, AREA, &m, 3);
+                assert!(labels(&slots).contains(&"Input 3  ·  FX settings  ·  REC selected"));
+                assert!(labels(&slots).contains(&"Input change  ·  Unable to set value."));
+                assert!(labels(&slots).contains(&"1   Another EQ"));
+                view.input_menu = Some(action(&hit.id.strip, "input-menu 3 1"));
+                let other = page(&mut stack.input_editor.pages, &m, &view);
+                assert!(labels(&other).contains(&"Empty  ·  Input change  ·  Unable to set value."));
+                assert_eq!(server.raw_write_commands().len(), 1);
+            }
+        }
     }
 
     #[test]

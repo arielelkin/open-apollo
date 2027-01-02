@@ -121,6 +121,27 @@ pub fn phantom_at(hits: &[rack::Hit], x: f32, y: f32) -> Option<&rack::ControlId
     matches!(PanelControl::from_surface_id(&hit.id), Some(PanelControl::Phantom(_))).then_some(&hit.id)
 }
 
+// A pump can rebuild hits before the window has presented their new labels.
+// In particular MON and REC can occupy exactly the same button.
+#[derive(Default)]
+pub(super) struct PendingTargets(bool);
+
+impl PendingTargets {
+    fn guarded(id: &rack::ControlId) -> bool {
+        inserts::change_key(id).is_some()
+            || matches!(PanelControl::from_surface_id(id), Some(PanelControl::Phantom(_)))
+    }
+
+    pub fn rebuilt(&mut self, before: &[rack::Hit], after: &[rack::Hit]) {
+        let guard = |h: &&rack::Hit| Self::guarded(&h.id);
+        self.0 |= before.iter().filter(guard).ne(after.iter().filter(guard));
+    }
+
+    pub fn needs_draw(&self) -> bool { self.0 }
+    pub fn blocks(&self, id: &rack::ControlId) -> bool { self.0 && Self::guarded(id) }
+    pub fn presented(&mut self) { self.0 = false; }
+}
+
 fn card_at(panel: &PanelSurface, x: f32, y: f32) -> Option<usize> {
     input_cards(panel, true).find_map(|(strip, rect)| rect.contains(x, y).then_some(strip.index))
 }
@@ -473,6 +494,26 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
 mod tests {
     use super::*;
     use rack::{Control, ControlId, Draw};
+
+    #[test]
+    fn a_rebuilt_rec_button_must_be_presented_before_accepting_a_press() {
+        let hit = |policy: &str| rack::Hit {
+            id: ControlId { strip: "input".into(), control: Control::Desktop(format!("input-change {policy}").into()) },
+            rect: Rect::new(0., 0., 100., 22.), kind: rack::HitKind::Tap,
+        };
+        let mon = [hit("MON")];
+        let rec = [hit("REC")];
+        let mut pending = PendingTargets::default();
+        pending.rebuilt(&mon, &rec);
+        assert!(pending.needs_draw() && pending.blocks(&rec[0].id));
+        pending.rebuilt(&rec, &rec); // another pump after a failed surface acquisition
+        assert!(pending.blocks(&rec[0].id));
+        pending.presented();
+        pending.rebuilt(&rec, &rec);
+        assert!(!pending.needs_draw() && !pending.blocks(&rec[0].id));
+        pending.rebuilt(&rec, &[hit("REC with another chain")]);
+        assert!(pending.needs_draw());
+    }
 
     #[test]
     fn unavailable_meter_is_unlit_and_distinct_from_measured_silence() {

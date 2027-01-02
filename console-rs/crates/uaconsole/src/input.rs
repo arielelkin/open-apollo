@@ -34,11 +34,15 @@ impl ClickTracker {
         self.last.is_some_and(|(t, _)| now.duration_since(t) < DOUBLE_CLICK)
     }
 
+    /// Also true on a third click where a new menu replaced the previous one.
+    pub fn repeated_at(&self, now: Instant, pos: (f64, f64), slop: f64) -> bool {
+        self.rapid(now) && self.last.is_some_and(|(_, p)| (p.0 - pos.0).hypot(p.1 - pos.1) <= slop)
+    }
+
     /// Records a press at `pos` (pixels); returns whether it completes a double click.
     /// `slop` is the allowed movement in pixels.
     pub fn press(&mut self, now: Instant, pos: (f64, f64), slop: f64) -> bool {
-        let double = !self.paired && self.rapid(now) && self.last.is_some_and(|(_, p)|
-            (p.0 - pos.0).hypot(p.1 - pos.1) <= slop);
+        let double = !self.paired && self.repeated_at(now, pos, slop);
         // A double click consumes both presses: a third press starts over.
         self.paired = double;
         self.last = Some((now, pos));
@@ -378,6 +382,19 @@ mod tests {
             c.press(time, (if n < 2 { 10.0 } else { 22.0 }, 10.0), 4.0);
         }
         assert!(!c.rapid(start + Duration::from_millis(1600)));
+    }
+
+    #[test]
+    fn picker_clicks_cannot_reach_an_insert_action_under_the_same_pointer() {
+        let mut c = ClickTracker::default();
+        let start = Instant::now();
+        let mut eligible = vec![];
+        for (ms, x) in [(0, 300.), (150, 300.), (300, 301.), (450, 302.), (500, 60.), (950, 60.)] {
+            let time = start + Duration::from_millis(ms);
+            if !c.repeated_at(time, (x, 145.5), 4.) { eligible.push(ms); }
+            c.press(time, (x, 145.5), 4.);
+        }
+        assert_eq!(eligible, [0, 500, 950]);
     }
 
     #[test]

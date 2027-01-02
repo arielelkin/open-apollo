@@ -169,6 +169,7 @@ fn catalogue_uses_the_physical_leaders_exact_map_and_live_constraints_without_wr
     assert_eq!(titles.iter().map(|p| p.index).collect::<Vec<_>>(), [7, 13, 19]);
     assert!(m.plugin_catalog().iter().all(|e| e.hidden));
     assert_eq!(titles[0].refusal, None);
+    assert!(titles.iter().all(|p| p.add_key.is_none()));
     assert_eq!(titles[1].refusal.as_deref(), Some("No stereo map here"));
     assert_eq!(titles[2].refusal.as_deref(), Some("Licence unknown"));
     assert!(m.surface_insert_catalog(3, 1).is_empty());

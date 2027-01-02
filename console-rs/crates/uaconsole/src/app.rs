@@ -120,6 +120,7 @@ pub struct App {
     mixer: ViewState,
     gpu: Option<Gpu>,
     frame: Frame,
+    pending_targets: crate::panel::PendingTargets,
     dirty: bool,
     interaction: Interaction,
     clicks: ClickTracker,
@@ -252,6 +253,7 @@ impl App {
             mixer,
             gpu: None,
             frame,
+            pending_targets: Default::default(),
             dirty: true,
             interaction: Interaction::default(),
             clicks: ClickTracker::default(),
@@ -378,7 +380,7 @@ impl App {
         let revision = self.overlays.input_editor.revision;
         self.rebuild();
         self.overlays.input_editor.poll(&*self.model, Instant::now());
-        if dirty || self.overlays.input_editor.revision != revision
+        if dirty || self.pending_targets.needs_draw() || self.overlays.input_editor.revision != revision
             || self.frame.list.items != previous || self.frame.panel_base != base
         {
             self.request_redraw();
@@ -428,7 +430,7 @@ impl App {
         }
         self.overlays.sync(&mut *self.model);
         self.overlays.input_editor.sync_power(&*self.model, &mut self.mixer.input_menu);
-        self.frame = build_frame(
+        let next = build_frame(
             &self.assets,
             &*self.model,
             &self.mixer,
@@ -438,6 +440,10 @@ impl App {
             &mut self.panel_meters,
             &mut self.panel_keyboard,
         );
+        if self.source.uses_panel() {
+            self.pending_targets.rebuilt(&self.frame.hits, &next.hits);
+        }
+        self.frame = next;
         if self.source.uses_panel() {
             let was_open = self.mixer.input_menu.is_some();
             let held = self.panel_keyboard.holding();
@@ -578,6 +584,7 @@ impl App {
         }
         g.window.pre_present_notify();
         g.surface.present(frame);
+        self.pending_targets.presented();
         // Each separate window: its part of the frame, its rect's origin at the window's corner.
         for w in &mut self.popups.wins {
             let Some(k) = self.frame.layers.iter().position(|l| l.id == w.id) else { continue };
@@ -602,6 +609,7 @@ impl App {
             self.panel_keyboard.follow_gesture(&actions);
         }
         for a in actions {
+            if self.pending_targets.blocks(a.id()) { continue; }
             if self.overlays.route_panel(&mut *self.model, &mut self.mixer, &a) { continue; }
             for effect in self.mixer.route(a, &*self.model) {
                 match effect {
@@ -702,17 +710,22 @@ impl App {
         if self.panel_keyboard.clear() { self.changed(); }
         let now = Instant::now();
         let rapid = self.clicks.rapid(now);
-        let double = self.clicks.press(now, self.cursor, 4.0 * self.scale_factor);
+        let slop = 4.0 * self.scale_factor;
+        let repeated = self.clicks.repeated_at(now, self.cursor, slop);
+        let double = self.clicks.press(now, self.cursor, slop);
         let (x, y) = self.cursor_pt();
         if self.route(PointerEvent::Down { x, y, double }) {
             return;
         }
         let menu_open = self.mixer.input_menu.is_some();
         let phantom = crate::panel::phantom_at(active_hits!(self), x, y).cloned();
+        let guarded = crate::panel::inserts::guarded_at(active_hits!(self), x, y);
+        // A new page can put Add or Remove under the entire click burst.
+        if repeated && guarded.and_then(crate::panel::inserts::change_key).is_some() { return; }
         if self.dirty {
-            let inspection = crate::panel::inserts::inspect_at(active_hits!(self), x, y).cloned();
+            let guarded = guarded.cloned();
             self.rebuild(); // hit values must match what the model holds now
-            if inspection.as_ref() != crate::panel::inserts::inspect_at(active_hits!(self), x, y) { return; }
+            if guarded.as_ref() != crate::panel::inserts::guarded_at(active_hits!(self), x, y) { return; }
         }
         // Never reinterpret a displayed OFF request as ON, including
         // later presses in a burst after a fast readback.
