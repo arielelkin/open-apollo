@@ -144,7 +144,7 @@ source "$@"
             self.assertEqual(len(rows(captured, direction)), width)
             self.assertEqual(rows(generated, direction), rows(captured, direction))
 
-    def render(self, objects, *options, success=False, card="2", use_map=True, files=None):
+    def render(self, objects, *options, success=False, card="2", use_map=True, files=None, graph_arg=True):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
             for name in ("awk", "python3", "tr"):
@@ -167,8 +167,9 @@ awk() {
 }
 source "$@"
 """
-            args = ["bash", "-c", stubs, "mock", str(HERE.parent / "setup-apollo-io.sh"),
-                    "--render-from", graph.name]
+            args = ["bash", "-c", stubs, "mock", str(HERE.parent / "setup-apollo-io.sh")]
+            if graph_arg:
+                args += ["--render-from", graph.name]
             if card:
                 args += ["--card", card]
             if use_map:
@@ -191,6 +192,103 @@ source "$@"
         graph = apollo("duo", 12, 2, profiles=[(1, "off"), (4, "pro-audio")])
         graph[0]["info"]["params"]["Profile"] = [{"index": 4}]
         return graph
+
+    @staticmethod
+    def adapters(widths=(16, 10)):
+        # A private graph can create standard ALSA adapters without ACP
+        # or a Device object. Identity must be checked outside that graph.
+        graph = []
+        for i, (name, role, stream, width) in enumerate(zip(
+                ("raw.in", "raw.out"), ("Source", "Sink"), ("capture", "playback"), widths), 1):
+            props = {"node.name": name, "media.class": "Audio/" + role,
+                     "factory.name": "api.alsa.pcm." + role.lower(), "api.alsa.path": "hw:2,0",
+                     "api.alsa.pcm.card": 2, "api.alsa.pcm.device": 0, "api.alsa.pcm.subdevice": 0,
+                     "api.alsa.pcm.stream": stream, "audio.rate": 48000, "audio.format": "S32LE",
+                     "audio.channels": width, "audio.position": [f"AUX{n}" for n in range(width)]}
+            count = "n-output-ports" if i == 1 else "n-input-ports"
+            graph.append({"type": "PipeWire:Interface:Node", "id": i, "info": {count: width, "props": props}})
+        for i, width in enumerate(widths, 1):
+            for n in range(width):
+                props = {"node.id": i, "port.direction": "out" if i == 1 else "in",
+                         "port.id": n, "audio.channel": f"AUX{n}", "port.physical": True}
+                graph.append({"type": "PipeWire:Interface:Port", "info": {
+                    "direction": "output" if i == 1 else "input", "props": props}})
+        return graph
+
+    def test_explicit_pcm_pair_renders_only_input_12_and_mon(self):
+        opts = ("--pcm-pair", "raw.in", "raw.out")
+        for width, card in [((16, 10), "twin-mkii"), ((22, 24), "x4")]:
+            with self.subTest(model=card):
+                graph = self.adapters(width)
+                graph[2]["info"]["props"]["node.id"] = "1"
+                graph.append({"type": "PipeWire:Interface:Port", "info": {"props": {
+                    "node.id": 2, "port.direction": "out", "port.monitor": True,
+                    "port.id": 0, "audio.channel": "AUX0"}}})
+                config = self.render(graph, *opts, "--io-map", str(HERE / f"{card}-io_map-48k.txt"),
+                                     use_map=False, success=True)
+                self.assertEqual(re.findall(r'node\.name\s*=\s*"([^"]+)"', config),
+                                 ["apollo_mic_stereo", "apollo_monitor"])
+                self.assertEqual(re.findall(r'node\.target\s*=\s*"([^"]+)"', config), list(opts[1:]))
+                self.assertEqual(config.count("AUX0 AUX1"), 2)
+                self.assertEqual(config.count("FL FR"), 2)
+                for flag in ("node.dont-fallback", "node.dont-reconnect"):
+                    self.assertEqual(len(re.findall(rf"{re.escape(flag)}\s*=\s*true", config)), 2)
+        self.render(self.adapters())  # never claim a Pro Audio match
+        self.render(self.adapters(), *opts, graph_arg=False)
+        self.render(self.adapters(), *opts, use_map=False)
+        self.render(self.adapters(), *opts, card="")
+        self.render(self.saved_duo(), *opts)
+        self.render(self.adapters(), "--pcm-pair", "raw.out", "raw.in")
+        self.render(self.adapters(), "--pcm-pair", "raw.out", "raw.out")
+        self.render(self.adapters(), *opts, "--virtual")
+        self.render(self.adapters(), *opts, "--extra")
+        self.render(self.adapters(), *opts, "--output-delay-file", "/dev/null")
+
+    def test_explicit_pcm_pair_rejects_stale_or_inconsistent_saved_maps(self):
+        raw = (HERE / "twin-mkii-io_map-48k.txt").read_text()
+        for old, new in [("layout)", "layout), stale: streams re-prepare"),
+                         ("playback descriptor:", "playback descriptor: last read not usable (00000000), "
+                                                  "last valid one below\nplayback descriptor:"),
+                         ("record: 16", "record: 8"), ("playback: 10", "playback: 12"),
+                         ("48000 Hz", "44100 Hz"), ("0x0902  MON R", "0x0903  MON R")]:
+            with self.subTest(case=new):
+                self.assertIn(old, raw)
+                self.render(self.adapters(), "--pcm-pair", "raw.in", "raw.out", "--io-map", "changed",
+                            use_map=False, files={"changed": raw.replace(old, new)})
+
+    def test_explicit_pcm_pair_rejects_conflicting_port_evidence(self):
+        for index, key, value in [(0, "n-output-ports", 20), (1, "n-input-ports", 6),
+                                  (2, "direction", "input"), (-1, "direction", "output")]:
+            with self.subTest(field=key):
+                graph = self.adapters()
+                graph[index]["info"][key] = value
+                self.render(graph, "--pcm-pair", "raw.in", "raw.out")
+        self.render(self.adapters() + [{"type": "PipeWire:Interface:Link",
+                    "info": {"output-node-id": "30", "input-node-id": "2"}}], "--pcm-pair", "raw.in", "raw.out")
+
+    def test_explicit_pcm_pair_requires_the_named_pcm_layout(self):
+        opts = ("--pcm-pair", "raw.in", "raw.out")
+        for key, value in [("api.alsa.pcm.card", "1"), ("api.alsa.path", "hw:2,1"),
+                           ("api.alsa.pcm.device", 1), ("api.alsa.pcm.subdevice", 1),
+                           ("api.alsa.pcm.stream", "capture"), ("alsa.card", 8),
+                           ("audio.channels", 16), ("audio.format", "S16LE"), ("audio.rate", 44100),
+                           ("audio.position", None), ("audio.position", ["AUX1", "AUX0"]),
+                           ("factory.name", "support.null-audio-sink"), ("device.id", 8),
+                           ("alsa.driver_name", "other")]:
+            with self.subTest(key=key):
+                graph = self.adapters()
+                graph[1]["info"]["props"][key] = value
+                self.render(graph, *opts)
+        self.render(self.adapters() + self.adapters()[:1], *opts)
+        self.render(self.adapters()[:1], *opts)
+        self.render(self.adapters()[:-1], *opts)
+        swapped = self.adapters()
+        swapped[2]["info"]["props"]["audio.channel"] = "AUX1"
+        swapped[3]["info"]["props"]["audio.channel"] = "AUX0"
+        self.render(swapped, *opts)
+        self.render(self.adapters() + [{"type": "PipeWire:Interface:Link",
+                    "info": {"output-node-id": 1, "input-node-id": 2}}], *opts)
+        self.render("bad JSON", *opts)
 
     def test_render_requires_offline_inputs(self):
         graph = self.saved_duo()

@@ -279,6 +279,32 @@ Treat the route as unresolved and physically disconnect.
 This checkpoint has no hardware validation. Do not use it as the daily
 driver. Keep the existing profiles for the procedure below.
 
+## Inspect a standalone PipeWire route offline
+
+The normal setup script discovers a Pro Audio profile. The standalone
+DUO procedure requires local policy to keep desktop audio services from
+claiming the card at startup. For a graph that supplies its own two
+standard ALSA adapters, the same script can
+render the two stereo loopbacks using saved files only. Run from the
+repository root. Substitute the card index and node names from the capture.
+
+```sh
+bash configs/pipewire/setup-apollo-io.sh --render-from graph.json \
+    --io-map io_map.txt --card "$N" --pcm-pair "$source" "$sink"
+```
+
+Use an idle snapshot taken before linking clients, with 48 kHz S32LE
+capture and playback on device 0, independent AUX ports and no card
+profile. The map and graph must agree on both channel counts. Input 1+2
+and MON L/R must each occupy the first two channels and slots. The output
+is a configuration fragment on stdout. It leaves the running graph alone.
+
+Adapter properties describe a requested PCM. Verify the actual card,
+driver, clock, access mode and exclusive ownership separately. These
+checks cannot establish how a session manager will handle a disappearing
+target or how often it will prepare and stop the PCMs. Keep this offline
+preview separate from the ALSA procedure below.
+
 ## Build and test
 
 From the repository root with kernel headers installed, run as an ordinary user.
