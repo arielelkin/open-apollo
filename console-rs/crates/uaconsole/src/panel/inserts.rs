@@ -53,7 +53,9 @@ fn chain_status(first: &SurfaceInsert, slots: &[SurfaceInsert]) -> (String, Rgba
 pub(super) fn engine_chain(ui: &mut Ui, row: Rect, mixer: &EngineMixer, strip: &InputStrip) {
     let slots = mixer.surface_inserts(strip.index);
     let Some(first) = slots.first() else { return };
-    let face = row.inset(6., 0., 6., 0.);
+    let edit = direct_edit(mixer, strip.index, &slots);
+    let menu = row.inset(0., 0., if edit.is_some() { 40. } else { 0. }, 0.);
+    let face = menu.inset(6., 0., 6., 0.);
     let (caption, more) = if slots.iter().any(|s| s.loading) {
         ("Loading FX…".into(), 0)
     } else {
@@ -85,7 +87,13 @@ pub(super) fn engine_chain(ui: &mut Ui, row: Rect, mixer: &EngineMixer, strip: &
         label(ui, title.inset(0., 0., w, 0.), &caption, 12., TEXT, Align::Left);
         fit_label(ui, title.inset(title.w - w, 0., 0., 0.), &format!("+{more}"), 12., TEXT, Align::Right);
     }
-    ui.hit(row, chain_anchor(mixer, strip.index, first), HitKind::Tap);
+    ui.hit(menu, chain_anchor(mixer, strip.index, first), HitKind::Tap);
+    if let Some(id) = edit {
+        let button = row.inset(menu.w, 0., 0., 0.);
+        ui.fill(button.inset(1., 2., 2., 2.), CARD);
+        label(ui, button, "Edit", 12., GREEN, Align::Center);
+        ui.hit(button, id, HitKind::Tap);
+    }
 }
 
 // A subtree catalogue refresh leaves the physical anchor intact. A new
@@ -121,12 +129,28 @@ fn inspect_key(mixer: &EngineMixer, input: usize, fx: SurfaceInsert<'_>) -> Opti
         fx.slot.index, fx.slot.base, store.connection()?.generation(), store.tree_revision(), fx.instance?, fx.name?))
 }
 
-pub fn inspect_hit(id: &ControlId) -> Option<(&str, usize, u8)> {
+// The shortcut belongs to the physical card. Rebuild it on dispatch too,
+// since another slot can change without invalidating the inspected load.
+pub fn direct_edit(mixer: &EngineMixer, input: usize, slots: &[SurfaceInsert]) -> Option<ControlId> {
+    if mixer.panel_only() || !mixer.panel_surface().inputs.iter().any(|s| s.index == input)
+        || input_change(mixer, slots.first()?).is_some()
+        || slots.iter().any(|s| s.loading || s.name.is_none())
+    { return None; }
+    let mut named = slots.iter().filter(|s| s.name != Some(""));
+    let fx = named.next()?;
+    if named.next().is_some() { return None; }
+    let key = inspect_key(mixer, input, *fx)?;
+    Some(action(&fx.slot.base, &format!("input-direct {key}")))
+}
+
+pub fn inspect_hit(id: &ControlId) -> Option<(&str, usize, u8, bool)> {
     let Control::Desktop(key) = &id.control else { return None };
+    let direct = key.strip_prefix("input-direct ");
+    let key = direct.unwrap_or(key);
     let mut parts = key.strip_prefix("input-inspect ")?.split_whitespace();
     let input = parts.next()?.parse().ok()?;
     let slot = parts.next()?.parse().ok()?;
-    (parts.next()? == &*id.strip).then_some((key, input, slot))
+    (parts.next()? == &*id.strip).then_some((key, input, slot, direct.is_some()))
 }
 
 pub fn change_key(id: &ControlId) -> Option<&str> {
@@ -1084,6 +1108,7 @@ mod tests {
                 next.set_value(&format!("{slot}/EffectName"), replacement.into());
                 next.set_value(&format!("{slot}/EffectInstance"), 41.into());
                 next.set_value(&format!("{slot}/PluginLoadId"), load.into());
+                next.set_value(&format!("{slot}/Power"), true.into());
                 server.set_node(strip, &next.node_json(strip));
                 while m.store().insert_change_pending(m.surface_inserts(3)[0].slot) {
                     m.pump();
@@ -1099,6 +1124,8 @@ mod tests {
                 assert!(labels(&slots).contains(&"Input 3  ·  FX settings  ·  REC selected"));
                 assert!(labels(&slots).contains(&"Input change  ·  Unable to set value."));
                 assert!(labels(&slots).contains(&"1   Another EQ"));
+                // The change error takes priority over Edit on the card.
+                assert!(labels(&slots).contains(&"Parameters  ›"));
                 view.input_menu = Some(action(&hit.id.strip, "input-menu 3 1"));
                 let other = page(&mut stack.input_editor.pages, &m, &view);
                 assert!(labels(&other).contains(&"Empty  ·  Input change  ·  Unable to set value."));
@@ -1176,6 +1203,12 @@ mod tests {
         assert_eq!(render(&m, 3), "REC selected · Off 1 · ? 3");
         m.store_mut().apply([(format!("{strip}/RecordPreEffects"), ua_engine::Value::Null)]);
         assert_eq!(render(&m, 3), "Policy unknown · Off 1 · ? 3");
+        // A single named but unverified load leaves the entire row for the picker.
+        m.store_mut().apply([(format!("{strip}/effects/0/EffectName"), "".into())]);
+        let mut ui = Ui::new(&assets);
+        engine_chain(&mut ui, row, &m, m.panel_surface().inputs.iter().find(|s| s.index == 3).unwrap());
+        assert_eq!(labels(&ui), ["Policy unknown · FX unknown", "FX  ·  EQ"]);
+        assert_eq!(ui.hit_rect(&chain_anchor(&m, 3, &m.surface_inserts(3)[0])), Some(row));
         assert!(server.raw_write_commands().is_empty());
     }
 
@@ -1197,6 +1230,8 @@ mod tests {
             tree.set_value(&format!("{input}/Active"), true.into());
         }
         let base = "/devices/3/inputs/2/effects/0";
+        let other = "/devices/3/inputs/2/effects/1/EffectName";
+        tree.set_value(other, "".into());
         tree.set_value(&format!("{base}/EffectName"), "Compressor".into());
         tree.set_value(&format!("{base}/Power"), true.into());
         tree.set_value(&format!("{base}/Latency"), 24.0.into());
@@ -1229,15 +1264,79 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(&*hit.strip, base);
+        let card = |m: &EngineMixer| {
+            let mut ui = Ui::new(&assets);
+            let strip = m.panel_surface().inputs.iter().find(|s| s.index == 3).unwrap();
+            engine_chain(&mut ui, SLOT, m, strip);
+            ui
+        };
+        let row = card(&m);
+        assert_eq!(labels(&row), ["Policy unknown", "FX  ·  Compressor", "Edit"]);
+        assert_eq!(row.hits.len(), 2);
+        let (chain, edit) = (&row.hits[0], &row.hits[1]);
+        assert_eq!(picker(&chain.id), Some((3, Picker::Chain)));
+        assert!(crate::panel::PendingTargets::guarded(&chain.id));
+        assert!(!crate::panel::PendingTargets::guarded(&action("desktop", "input-menu 3 chain")));
+        assert!(chain.rect.max_x() <= edit.rect.x && edit.rect.max_x() <= SLOT.max_x());
+        let (ex, ey) = edit.rect.center();
+        assert_eq!(guarded_at(&row.hits, ex, ey), Some(&edit.id));
+        let direct = Action::Tap(edit.id.clone());
+        let open = Action::Tap(hit);
+        assert_ne!(direct, open);
+        let mut kb = Keyboard::default();
+        kb.key(&row.hits, NamedKey::Tab, true);
+        assert_eq!(kb.key(&row.hits, NamedKey::Enter, false), [direct.clone()]);
+        // Opening an editor must not leave the focus ring on an expired
+        // target when the modal closes or a different load takes its place.
+        kb.sync_menu(&mut view, &[]);
+        let mut focus = rack::DrawList::default();
+        kb.draw(&row.hits, &mut focus);
+        assert!(focus.items.is_empty());
+        assert!(kb.key(&row.hits, NamedKey::Enter, false).is_empty());
+        assert_eq!(Interaction::default().pointer_down(&row.hits, ex, ey, false), [direct.clone()]);
+        assert!(stack.route_panel(&mut m, &mut view, &open));
+        assert!(!stack.modal(), "Parameters still requires the chain picker");
+        view.input_menu = Some(menu.clone());
+        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(!stack.modal() && view.input_menu.is_some());
+        view.input_menu = None;
+
+        // Publish the change at the peer. Opening pumps incoming responses
+        // and must see the same power/slot state as a real subscription.
+        let publish = |m: &mut EngineMixer, path: &str, value: ua_engine::Value| {
+            server.push(path, value.clone());
+            while m.store().value(path) != Some(&value) {
+                m.pump();
+                assert!(Instant::now() < deadline, "no update for {path}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // The original load remains inspectable when another name arrives,
+        // but the single-load shortcut is no longer on the card.
+        publish(&mut m, other, "EQ".into());
+        let two = card(&m);
+        assert_eq!(two.hit_rect(&chain.id), Some(SLOT));
+        assert!(guarded_at(&two.hits, ex, ey).is_none());
+        let mut pending = crate::panel::PendingTargets::default();
+        pending.rebuilt(&row.hits, &two.hits);
+        assert!(pending.blocks_action(&Action::Tap(chain.id.clone())));
+        pending.presented();
+        assert!(!pending.blocks_action(&Action::Tap(chain.id.clone())));
+        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(!stack.modal());
+        publish(&mut m, other, "".into());
+
         // A bypassed native instance retains its identity but has no
         // parameter editor until the engine reports it as powered.
-        m.store_mut().apply([(format!("{base}/Power"), false.into())]);
+        publish(&mut m, &format!("{base}/Power"), false.into());
         let mut off = Ui::new(&assets);
         inspect_engine_chain(&mut off, SLOT, AREA, &m, 3);
         assert!(labels(&off).contains(&"Power off"));
         assert!(off.hits.iter().all(|h| inspect_hit(&h.id).is_none()));
-        m.store_mut().apply([(format!("{base}/Power"), true.into())]);
-        let open = Action::Tap(hit);
+        assert_eq!(card(&m).hit_rect(&chain.id), Some(SLOT));
+        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(!stack.modal());
+        publish(&mut m, &format!("{base}/Power"), true.into());
         view.input_menu = Some(menu.clone());
         assert!(stack.route_panel(&mut m, &mut view, &open));
         assert!(view.input_menu.is_none() && stack.modal());
@@ -1270,8 +1369,34 @@ mod tests {
         assert_eq!(stack.pointer(PointerEvent::Down { x: cx, y: cy, double: false }, &mut m), Routed::Changed);
         assert!(!stack.modal());
         assert_eq!(m.store().retained_subscriptions().count(), 0);
-        view.input_menu = Some(menu.clone());
-        assert!(stack.route_panel(&mut m, &mut view, &open));
+
+        // Reusing the name and instance must not transfer a Tab or click.
+        kb.key(&row.hits, NamedKey::Tab, false);
+        kb.key(&row.hits, NamedKey::Tab, false);
+        let replacement = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut next = server.current_tree();
+        next.set_value(&format!("{base}/PluginLoadId"), replacement.into());
+        server.set_node(base, &next.node_json(base));
+        assert!(m.store_mut().refresh(base));
+        while m.store().native_plugin_load(&ua_engine::InsertPaths::from_slot(base)) != Some(replacement) {
+            m.pump();
+            assert!(Instant::now() < deadline, "no replacement load");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let changed = card(&m);
+        let current = guarded_at(&changed.hits, ex, ey).unwrap();
+        assert_ne!(current, &edit.id);
+        pending.rebuilt(&row.hits, &changed.hits);
+        assert!(pending.blocks_action(&Action::Tap(current.clone())));
+        pending.presented();
+        assert!(!pending.blocks_action(&Action::Tap(current.clone())));
+        assert!(kb.key(&changed.hits, NamedKey::Enter, false).is_empty());
+        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(!stack.modal());
+        let direct = Action::Tap(current.clone());
+        let open = Action::Tap(action(base, inspect_hit(current).unwrap().0));
+        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(stack.modal() && server.raw_write_commands().is_empty());
         stack.sync(&mut m);
         stack.build(&mut Ui::new(&assets), AREA);
         // A double-click opening the editor must not start a new gesture.
@@ -1279,13 +1404,15 @@ mod tests {
         stack.pointer(PointerEvent::Move { x, y: y - 10., fine: false }, &mut m);
         stack.pointer(PointerEvent::Up { x, y: y - 10. }, &mut m);
         assert_eq!(m.store().pending_plugin_value(&ua_engine::InsertPaths::from_slot(base),
-            "0123456789abcdef0123456789abcdef", 4), None);
+            replacement, 4), None);
         assert_eq!(stack.pointer(PointerEvent::Down { x, y, double: false }, &mut m), Routed::Changed);
         // Unlink between down and motion, before the next frame.
         m.store_mut().apply([("/devices/3/inputs/2/Stereo".into(), false.into())]);
         assert_eq!(stack.pointer(PointerEvent::Move { x, y: y - 25., fine: false }, &mut m), Routed::Changed);
         assert!(!stack.modal());
         assert_eq!(m.store().retained_subscriptions().count(), 0);
+        assert!(stack.route_panel(&mut m, &mut view, &direct));
+        assert!(!stack.modal());
         view.input_menu = Some(menu);
         assert!(stack.route_panel(&mut m, &mut view, &open));
         assert!(!stack.modal());

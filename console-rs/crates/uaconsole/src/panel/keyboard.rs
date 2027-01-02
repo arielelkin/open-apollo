@@ -16,6 +16,7 @@ enum Focus {
     Control(PanelControl),
     Insert(usize, inserts::Picker),
     Editor(usize, u32),
+    DirectEdit(usize),
     Mode(usize, bool),
     Power(usize, usize),
     Remove(usize),
@@ -24,7 +25,7 @@ enum Focus {
 impl Focus {
     fn pins_grant(self, id: &ControlId) -> bool {
         use PanelControl::{InputMonitoring, InputMute, Link, MicLine, MicPad, Phantom};
-        matches!(self, Self::Control(Link(_) | MicLine(_) | MicPad(_) | Phantom(_)))
+        matches!(self, Self::DirectEdit(_) | Self::Control(Link(_) | MicLine(_) | MicPad(_) | Phantom(_)))
             || (PanelControl::is_peer_hit(id) && matches!(self, Self::Control(InputMonitoring(_) | InputMute(_))))
     }
 }
@@ -32,6 +33,7 @@ impl Focus {
 fn target(id: &ControlId) -> Option<Focus> {
     if let Some(control) = PanelControl::from_surface_id(id) { return Some(Focus::Control(control)); }
     if let Some((index, kind)) = inserts::picker(id) { return Some(Focus::Insert(index, kind)); }
+    if let Some((_, input, _, true)) = inserts::inspect_hit(id) { return Some(Focus::DirectEdit(input)); }
     let rack::Control::Desktop(name) = &id.control else { return None };
     let mut parts = name.split_whitespace();
     let command = parts.next()?;
@@ -50,7 +52,7 @@ fn target(id: &ControlId) -> Option<Focus> {
 #[derive(Default)]
 pub struct Keyboard {
     focus: Option<Focus>,
-    // Pin relay and peer input mix actions to the exact grant captured by Tab.
+    // Pin relay, peer input mix and insert editor actions to the exact grant captured by Tab.
     relay_tab: Option<ControlId>,
     selected_input: Option<usize>,
     // Informational regions stay outside the action and Tab lists.
@@ -91,6 +93,18 @@ pub(super) fn outline(rect: Rect) -> [Rect; 4] {
 }
 
 impl Keyboard {
+    pub fn hint_deadline(&self) -> Option<std::time::Instant> {
+        self.hint.map(|(at, _)| at + std::time::Duration::from_secs(6))
+    }
+
+    pub fn expire_hint(&mut self, now: std::time::Instant) -> bool {
+        if self.hint_deadline().is_some_and(|end| now >= end) {
+            self.hint = None;
+            return true;
+        }
+        false
+    }
+
     pub fn click_input(&mut self, index: usize, x: f32, y: f32) -> bool {
         self.hint = self.disabled.iter().find(|(rect, _)| rect.contains(x, y))
             .map(|&(_, hint)| (std::time::Instant::now(), hint));
@@ -203,11 +217,11 @@ impl Keyboard {
 
     pub fn clear(&mut self) -> bool {
         self.relay_tab = None;
-        self.hint = None;
+        let hinted = self.hint.take().is_some();
         self.held = None;
         self.tabbed = false;
         self.menu_focus = None;
-        self.focus.take().is_some()
+        self.focus.take().is_some() || hinted
     }
 
     /// Clicks, drags and wheel bursts all start with a fresh encoder ID.
@@ -395,11 +409,12 @@ impl Keyboard {
             (HitKind::Tap, Enter | Space) => {
                 if focus.pins_grant(&hit.id) {
                     // Consume this exact grant once. Keep the visual Tab
-                    // position so the next Tab moves to the next control.
+                    // position for a switch, never a new editor at this input.
                     if self.relay_tab.take().as_ref() != Some(&hit.id) {
                         if super::managed_switch(&hit.id).is_none() { self.clear(); }
                         return vec![];
                     }
+                    if matches!(focus, Focus::DirectEdit(_)) { self.clear(); }
                 }
                 vec![Action::Tap(hit.id.clone())]
             }

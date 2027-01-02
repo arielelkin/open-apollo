@@ -136,6 +136,8 @@ pub(super) struct PendingTargets(bool);
 impl PendingTargets {
     pub(super) fn guarded(id: &rack::ControlId) -> bool {
         inserts::change_key(id).is_some()
+            || inserts::inspect_hit(id).is_some()
+            || (id.strip.starts_with("engine-fx ") && matches!(inserts::picker(id), Some((_, inserts::Picker::Chain))))
             || PanelControl::is_peer_hit(id)
             || managed_switch(id).is_some()
             || matches!(PanelControl::from_surface_id(id), Some(PanelControl::Phantom(_) | PanelControl::Link(_)))
@@ -250,16 +252,43 @@ fn input_mix(ui: &mut Ui, monitor_row: Rect, mute_row: Rect, mix: rack::model::I
     mute_button(ui, mute_row, 0.0, Some(mix.muted), mix.mute, muted);
 }
 
-#[derive(Clone, Copy)]
-enum Hint {
-    Phantom(usize),
-    Blocked(PanelControl),
+#[derive(Clone, Copy, PartialEq)]
+struct Hint {
+    control: PanelControl,
+    // Both physical cards can refer to the same Link control.
+    device: usize,
+    input: usize,
+    tree: u64,
+    preamp: u64,
+}
+
+fn shared_hint(mixer: &EngineMixer, keyboard: &mut Keyboard) -> Option<&'static str> {
+    let (_, hint) = keyboard.hint?;
+    // The disabled regions were just rebuilt. An available or missing switch
+    // has no region, and a source change, new offer or tree advances revision.
+    if !keyboard.disabled.iter().any(|&(_, current)| current == hint) {
+        keyboard.hint = None;
+        return None;
+    }
+    let strip = mixer.panel_surface().inputs.iter().find(|s| s.device == hint.device && s.index == hint.input)?;
+    Some(match hint.control {
+        PanelControl::Phantom(_) if strip.preamp.as_ref().and_then(|p| mixer.surface_flag(&p.phantom())).is_some() =>
+            "48V shows the stored MIC setting. Voltage is unmeasured.",
+        PanelControl::MicPad(_) if mixer.surface_source(strip).as_deref() == Some("LINE") => "Pad applies only to MIC.",
+        _ => "This control is currently unavailable.",
+    })
 }
 
 fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
              strip: &InputStrip, card: Rect, focus: bool, selected: bool, meters: &mut Meters,
              disabled: &mut Vec<(Rect, Hint)>) {
     let index = strip.index;
+    // Keep an explanation visible through unrelated meter and control updates.
+    let store = mixer.store();
+    let preamp = store.path_revision(&strip.io_type_path())
+        .max(store.path_revision(&format!("/devices/{}/PanelControls", strip.device)))
+        .max(strip.preamp.as_ref().filter(|p| p.has_hi_z).map_or(0, |p| store.path_revision(&p.hi_z())));
+    let hint = |control| Hint { control, device: strip.device, input: index, tree: store.tree_revision(), preamp };
     let x = card.x + 14.0;
     let w = card.w - 28.0;
     if selected {
@@ -295,7 +324,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
                 let active = source == name;
                 let id = if active { Button::default() } else { target.clone() };
                 if !active && id.id.is_none() {
-                    disabled.push((r, Hint::Blocked(PanelControl::MicLine(index))));
+                    disabled.push((r, hint(PanelControl::MicLine(index))));
                 }
                 switch(ui, r, name, Some(active), GREEN, id);
             }
@@ -326,7 +355,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     // Stored phantom state remains visible when the source is LINE or HI-Z.
     if let Some(p) = strip.preamp.as_ref().filter(|p| mixer.surface_has(&p.phantom())) {
         let button = mixer.surface_switch(PanelControl::Phantom(index));
-        if button.id.is_none() { disabled.push((phantom, Hint::Phantom(index))); }
+        if button.id.is_none() { disabled.push((phantom, hint(PanelControl::Phantom(index)))); }
         let title = if !mixer.panel_only() && matches!(source.as_str(), "LINE" | "HI-Z") { "Mic 48V" } else { "48V" };
         switch(ui, phantom, title, flag(&p.phantom()), AMBER, button);
     }
@@ -342,7 +371,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         let state = if linked { Some(true) } else { flag(&stereo).map(|value| stock.is_none() && value) };
         let pair = PanelControl::Link(index & !1);
         let button = strip.preamp.as_ref().map(|_| mixer.surface_switch(pair)).unwrap_or_default();
-        if button.id.is_none() { disabled.push((link, Hint::Blocked(pair))); }
+        if button.id.is_none() { disabled.push((link, hint(pair))); }
         switch(ui, link, "Stereo link", state, GREEN, button);
     }
     if let Some(p) = &strip.preamp {
@@ -355,7 +384,7 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         if mixer.surface_has(&p.pad()) {
             let mic = source == "MIC";
             let pad = mic.then(|| mixer.surface_switch(PanelControl::MicPad(index))).unwrap_or_default();
-            if pad.id.is_none() { disabled.push((cell(1), Hint::Blocked(PanelControl::MicPad(index)))); }
+            if pad.id.is_none() { disabled.push((cell(1), hint(PanelControl::MicPad(index)))); }
             switch(ui, cell(1), if mic { "Pad" } else { "Mic pad" }, flag(&p.pad()), GREEN, pad);
         }
     }
@@ -406,6 +435,9 @@ fn strips<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMixe
     } else {
         None
     };
+    if mixer.desktop().is_none() && keyboard.hint.is_some_and(|(_, hint)| selected != Some(hint.input)) {
+        keyboard.hint = None;
+    }
     meters.begin(mixer.store().tree_revision(), std::time::Instant::now());
     let width = layout(panel, desktop).width;
     let output_x = (width - body_width(panel)) * 0.5 + panel.inputs.len() as f32 * INPUT_WIDTH;
@@ -427,6 +459,7 @@ fn mark(ui: &mut Ui, x: f32, y: f32, scale: f32, color: Rgba) {
 
 pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
                 panel: &PanelSurface, meters: &mut Meters, keyboard: &mut Keyboard) {
+    keyboard.expire_hint(std::time::Instant::now());
     let session = mixer.desktop();
     let window = layout(panel, interactive(mixer));
     let width = window.width;
@@ -435,6 +468,7 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     let warning = (mixer.panel_phantom_warning() || session.is_some_and(|s| s.phantom_warning()))
         .then_some("48V may be on. Check the Apollo front panel before changing XLR cables.");
     if !live(mixer) {
+        if session.is_none() { keyboard.hint = None; }
         meters.reset();
         let center = window.height * 0.5;
         let state = session.map(|s| desktop::status(s, false))
@@ -497,20 +531,20 @@ pub fn draw<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
     if let Some(s) = session {
         if let Some(message) = warning {
             label(ui, Rect::new(28., 484., width - 56., 24.), message, 14., AMBER, Align::Left);
-        } else if let Some((when, hint)) = keyboard.hint
-            && when.elapsed().as_secs() < 6 && s.phase() == "ready"
+        } else if let Some((_, hint)) = keyboard.hint
+            && s.phase() == "ready"
         {
-            let (message, color) = match hint {
-                Hint::Phantom(index) => (mixer.panel_preamp_hint(PanelControl::Phantom(index)), TEXT),
-                Hint::Blocked(kind) => (mixer.panel_preamp_hint(kind), AMBER),
-            };
-            if let Some(message) = message {
+            let color = if matches!(hint.control, PanelControl::Phantom(_)) { TEXT } else { AMBER };
+            if let Some(message) = mixer.panel_preamp_hint(hint.control) {
                 label(ui, Rect::new(28., 484., width - 56., 24.), &message, 14., color, Align::Left);
             }
         }
         desktop::confirmation(ui, s, width);
     } else if !mixer.panel_only() {
-        return;
+        if let Some(message) = warning.or(control).or_else(|| shared_hint(mixer, keyboard)) {
+            let color = if warning.is_some() { AMBER } else { TEXT };
+            label(ui, Rect::new(28., 484., width - 56., 24.), message, 14., color, Align::Left);
+        }
     } else if let Some(status) = warning.or(control) {
         label(ui, Rect::new(28.0, 508.0, 548.0, 32.0), status, 15.0, TEXT, Align::Left);
         if let Some((id, action)) = mixer.panel_monitor_action() {
@@ -676,7 +710,7 @@ mod tests {
         let phantom = caption("48V  —");
         let (x, y) = phantom.center();
         assert!(keyboard.click_input(strip.index, x, y));
-        assert!(matches!(keyboard.hint, Some((_, Hint::Phantom(0)))));
+        assert!(matches!(keyboard.hint, Some((_, Hint { control: PanelControl::Phantom(0), .. }))));
         let (link, phase) = (caption("Stereo link"), caption("Ø Inv"));
         let (cut, pad) = (caption("Low cut"), caption("Mic pad"));
         assert!(source.max_y() < phantom.y && phantom.max_y() < link.y);
@@ -837,6 +871,126 @@ mod tests {
             assert!(button.x >= header.x && button.max_x() <= header.max_x());
             assert!(speakers.max_y() <= button.y && button.max_y() <= 476.0);
         }
+    }
+
+    #[test]
+    fn shared_hint_snapshot_uses_the_physical_input_and_expires_without_actions() {
+        use ua_engine::{Property, Snapshot, Store, Tree};
+        use winit::keyboard::NamedKey;
+        let assets = assets();
+        let mut tree = Tree::new();
+        tree.set_value("/devices/7/DeviceTypeID", "Apollo x4".into());
+        for index in [4, 5] {
+            let base = format!("/devices/7/inputs/{index}");
+            let mut io = Property::with_value(if index == 4 { "Mic" } else { "Line" }.into());
+            io.meta.values = Some(vec!["Mic", "Line"].into());
+            tree.set_property(&format!("{base}/IOType"), io);
+            tree.set_value(&format!("{base}/Stereo"), false.into());
+            tree.set_value(&format!("{base}/preamps/0/Gain"), 24.0.into());
+            tree.set_value(&format!("{base}/preamps/0/48V"), true.into());
+            tree.set_value(&format!("{base}/preamps/0/Pad"), false.into());
+            tree.set_value(&format!("{base}/preamps/0/HiZ"), false.into());
+        }
+        let mut mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree.clone(), Default::default())));
+        mixer.select_panel_device(7);
+        let mut keyboard = Keyboard::default();
+        let render = |mixer: &EngineMixer, keyboard: &mut Keyboard| {
+            let mut ui = Ui::new(&assets);
+            draw(&mut ui, None, mixer, mixer.panel_surface(), &mut Meters::default(), keyboard);
+            assert!(ui.hits.is_empty());
+            ui.list.text_in(Rect::new(0., 484., WIDTH, HEIGHT - 484.))
+        };
+        let click = |keyboard: &mut Keyboard, control| {
+            let (r, _) = keyboard.disabled.iter().find(|(_, h)| h.input == 5 && h.control == control).unwrap();
+            let (x, y) = r.center();
+            assert!(keyboard.click_input(5, x, y));
+        };
+        assert_eq!(render(&mixer, &mut keyboard), None);
+        let revision = mixer.store().revision();
+        for (control, text) in [
+            (PanelControl::Phantom(5), "48V shows the stored MIC setting. Voltage is unmeasured."),
+            (PanelControl::MicPad(5), "Pad applies only to MIC."),
+            (PanelControl::MicLine(5), "This control is currently unavailable."),
+            (PanelControl::Link(4), "This control is currently unavailable."),
+        ] {
+            click(&mut keyboard, control);
+            assert_eq!(render(&mixer, &mut keyboard).as_deref(), Some(text));
+            let deadline = keyboard.hint_deadline().unwrap();
+            assert!(!keyboard.expire_hint(deadline - std::time::Duration::from_millis(1)));
+            assert!(keyboard.expire_hint(deadline));
+            assert!(keyboard.hint_deadline().is_none());
+            assert_eq!(render(&mixer, &mut keyboard), None);
+        }
+        assert!(keyboard.key(&[], NamedKey::Tab, false).is_empty());
+        assert!(keyboard.key(&[], NamedKey::Enter, false).is_empty());
+        assert_eq!(mixer.store().revision(), revision);
+
+        click(&mut keyboard, PanelControl::MicPad(5));
+        keyboard.select_input(4);
+        assert_eq!(render(&mixer, &mut keyboard), None);
+        click(&mut keyboard, PanelControl::MicPad(5));
+        let jack = "/devices/7/inputs/5/preamps/0/HiZ";
+        mixer.store_mut().apply([(jack.into(), true.into())]);
+        mixer.pump();
+        assert_eq!(render(&mixer, &mut keyboard), None);
+        mixer.store_mut().apply([(jack.into(), false.into())]);
+        mixer.pump();
+        assert_eq!(render(&mixer, &mut keyboard), None);
+        click(&mut keyboard, PanelControl::MicPad(5));
+        mixer.store_mut().apply([("/devices/7/inputs/5/IOType".into(), "Mic".into())]);
+        mixer.pump();
+        assert_eq!(render(&mixer, &mut keyboard), None);
+        click(&mut keyboard, PanelControl::Phantom(5));
+        mixer.store_mut().load(Snapshot::new(tree, Default::default()));
+        mixer.pump();
+        assert_eq!(render(&mixer, &mut keyboard), None);
+    }
+
+    #[test]
+    fn shared_hint_drops_on_withdrawn_offer_or_when_the_clicked_control_becomes_available() {
+        use ua_engine::{Property, Snapshot, Store, Tree};
+        let assets = assets();
+        let mut tree = Tree::new();
+        tree.set_value("/devices/0/DeviceTypeID", "Apollo Twin MkII".into());
+        tree.set_value("/devices/0/PanelReadOnly", true.into());
+        tree.set_value("/devices/0/PanelControls", "offered".into());
+        for index in 0..2 {
+            let mut report = Property::with_value(false.into());
+            report.extra.insert("panel_readback".into(), true.into());
+            tree.set_property(&format!("/devices/0/inputs/{index}/Stereo"), report);
+        }
+        let mut mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+        let mut keyboard = Keyboard::default();
+        // An offline observer has descriptors but no live readbacks. Exercise
+        // the card renderer directly, without connecting to a peer.
+        let rebuild = |mixer: &EngineMixer, keyboard: &mut Keyboard| {
+            let mut ui = Ui::new(&assets);
+            strips(&mut ui, None, mixer, mixer.panel_surface(), &mut Meters::default(), keyboard);
+            assert!(ui.hits.is_empty());
+        };
+        let click = |keyboard: &mut Keyboard| {
+            let (r, _) = keyboard.disabled.iter().find(|(_, h)| h.input == 1).unwrap();
+            let (x, y) = r.center();
+            assert!(keyboard.click_input(1, x, y));
+        };
+        rebuild(&mixer, &mut keyboard);
+        click(&mut keyboard);
+        assert_eq!(shared_hint(&mixer, &mut keyboard), Some("This control is currently unavailable."));
+        // A live observer continues to publish unrelated changes while
+        // the user reads the explanation for a disabled control.
+        mixer.store_mut().apply([("/devices/0/outputs/4/DimOn".into(), true.into())]);
+        rebuild(&mixer, &mut keyboard);
+        assert_eq!(shared_hint(&mixer, &mut keyboard), Some("This control is currently unavailable."));
+        mixer.store_mut().apply([("/devices/0/PanelControls".into(), Value::Null)]);
+        rebuild(&mixer, &mut keyboard);
+        assert_eq!(shared_hint(&mixer, &mut keyboard), None);
+        click(&mut keyboard);
+        // Model the next region list with a newly enabled right-hand switch.
+        // The left card still has the same pair ID.
+        keyboard.disabled.retain(|(_, h)| h.input == 0);
+        assert_eq!(keyboard.disabled.len(), 1);
+        assert_eq!(shared_hint(&mixer, &mut keyboard), None);
+        assert!(keyboard.hint.is_none());
     }
 
     #[test]

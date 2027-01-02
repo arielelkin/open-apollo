@@ -345,12 +345,18 @@ impl OverlayStack {
             if self.input_editor.pages.route_change(model, view, id) { return true; }
             inserts::refresh_catalog(model, view.input_menu.as_ref(), id);
         }
-        if let rack::Action::Tap(id) = a && let Some((key, input, slot)) = inserts::inspect_hit(id) {
-            if view.input_menu.as_ref().and_then(inserts::picker) == Some((input, inserts::Picker::Chain)) {
-                view.input_menu = None;
-                model.pump();
-                self.opening_parameters = self.on_open_plugin(key, slot, model);
+        if let rack::Action::Tap(id) = a && let Some((key, input, slot, direct)) = inserts::inspect_hit(id) {
+            if direct {
+                if view.input_menu.is_some() { return true; }
+            } else if view.input_menu.as_ref().and_then(inserts::picker) != Some((input, inserts::Picker::Chain)) {
+                return true;
             }
+            view.input_menu = None;
+            model.pump();
+            if direct && crate::panel::observer(model).and_then(|m| {
+                inserts::direct_edit(m, input, &m.surface_inserts(input))
+            }).as_ref() != Some(id) { return true; }
+            self.opening_parameters = self.on_open_plugin(key, slot, model);
             return true;
         }
         self.input_editor.route(model, view.input_menu.as_ref(), a)

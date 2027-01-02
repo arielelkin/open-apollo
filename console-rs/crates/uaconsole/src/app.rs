@@ -1510,13 +1510,17 @@ impl ApplicationHandler for App {
         if self.mixer.expire_modifier(self.model.as_ref(), Instant::now()) {
             self.changed();
         }
+        if self.panel_keyboard.expire_hint(now) {
+            self.changed();
+        }
         // A wheel has no button release. Close the gesture after a pause.
         // The desktop owner can already be confirming a live movement.
         if let Some(end) = self.encoder_wheel.finish_if_due(now) {
             self.apply(vec![end]);
         }
         let wheel_deadline = self.encoder_wheel.deadline();
-        let modifier_deadline = [self.mixer.modifier_deadline(self.model.as_ref()), self.save_at, wheel_deadline]
+        let modifier_deadline = [self.mixer.modifier_deadline(self.model.as_ref()), self.save_at,
+                                 wheel_deadline, self.panel_keyboard.hint_deadline()]
             .into_iter()
             .flatten()
             .min();
