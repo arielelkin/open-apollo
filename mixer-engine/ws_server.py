@@ -70,7 +70,7 @@ class WsServer:
                  host: str = "0.0.0.0", port: int = 4720,
                  trace: bool = False,
                  network_id: str = "", process_id: str = "",
-                 commands=None):
+                 commands=None, allow_change=None):
         self.state = state
         self.hw_router = hw_router
         self.host = host
@@ -79,6 +79,7 @@ class WsServer:
         self.network_id = network_id
         self.process_id = process_id
         self.commands = commands    # commands.CommandEngine, or None
+        self.allow_change = allow_change
         self.clients: dict[str, WsClient] = {}
 
     async def start(self):
@@ -208,6 +209,8 @@ class WsServer:
             return [encode_ws_error(path, "openapollo.stale_chain", cmd.message_id)]
         if "if_plugin" in cmd.raw_params:
             return [encode_ws_error(path, "openapollo.stale_plugin", cmd.message_id)]
+        if self.allow_change and not self.allow_change("set", path):
+            return [encode_ws_error(path, "openapollo.native_operation_unsupported", cmd.message_id)]
         if path.lower() == "/sleep":
             path = "/Sleep"
         if refused_set(path, cmd.value):
@@ -283,6 +286,9 @@ class WsServer:
 
         if cmd.path == "/response":
             return []       # the challenge handshake stays as it was
+        if self.allow_change and not self.allow_change("post", cmd.path):
+            return [encode_ws_error(cmd.path, "openapollo.native_operation_unsupported",
+                                    cmd.message_id)]
         if self.commands is None:
             return [encode_ws_error(cmd.path, ERR_UNRESOLVED, cmd.message_id)]
         params = {k: v for k, v in cmd.raw_params.items()

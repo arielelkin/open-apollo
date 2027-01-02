@@ -52,6 +52,63 @@ def edit(daemon, client, token, name='first', path=PATH):
     return msg.get('error')
 
 
+@pytest.mark.parametrize('path', [
+    '/Snapshot', '/Snapshot/value', '//Snapshot//values',
+    INPUT + '/RecordPreEffects/values', INPUT + '//RecordPreEffects/value',
+    INPUT.lstrip('/') + '/RecordPreEffects', INPUT + '/RecordPreEffects/',
+])
+def test_native_recall_and_aliases_cannot_move_a_tap_without_its_transaction(path):
+    s, _, driver, _, _, daemon, client = fixture()
+    s.add_runtime_property('/Snapshot', {'type': 'string', 'value': ''})
+    assert edit(daemon, client, s.get_value(ID)) is None
+    tap = INPUT + '/RecordPreEffects/value'
+    assert daemon.commands._snapshot_values()[tap] is True
+    daemon.commands._snapshots = lambda: {'snapshots': {'wet': {'values': {tap: False}}}}
+    token, before = s.get_value(ID), list(driver.calls)
+    value = '"wet"' if 'Snapshot' in path else 'false'
+    daemon._dispatch(client, f'set {path}?func_id=17 {value}')
+    assert answer(client)['error'] == 'openapollo.native_operation_unsupported'
+    assert s.get_value(tap) is True and s.get_value('/Snapshot') == ''
+    assert s.get_value(ID) == token and driver.calls == before
+
+
+@pytest.mark.parametrize('path', [
+    '//NativePluginHosting', '/NativeChainSupported/value',
+    '/plugins/0/NativeLoadSupported/values', '/InputDelayCompWarning/values',
+    '/devices/0/DeviceOnline/value',
+])
+def test_native_capabilities_remain_owner_published_on_both_transports(path):
+    s, _, driver, _, _, daemon, client = fixture()
+    ws = WsServer(s, None, commands=daemon.commands, allow_change=daemon.ws_allows_change)
+    assert edit(daemon, client, s.get_value(ID)) is None
+    before = s.get_value(ID), s.get_value(path), list(driver.calls), dict(s._dirty)
+    daemon._dispatch(client, f'set {path}?func_id=17 false')
+    assert answer(client)['error'] == 'openapollo.read_only'
+    reply = ws._dispatch(client, parse_ws_command(f'set {path} false'))
+    assert json.loads(reply[0])['error'] == 'openapollo.native_operation_unsupported'
+    assert before == (s.get_value(ID), s.get_value(path), driver.calls, s._dirty)
+
+
+def test_state_only_transport_respects_current_native_ownership():
+    s, _, driver, _, _, daemon, client = fixture()
+    s.add_runtime_property(INPUT + '/Mute', {'type': 'bool', 'value': False})
+    tap = INPUT + '/RecordPreEffects'
+    ws = WsServer(s, None, commands=daemon.commands, allow_change=daemon.ws_allows_change)
+    assert edit(daemon, client, s.get_value(ID)) is None
+    token, before = s.get_value(ID), list(driver.calls)
+    for msg in (f'set {tap} false', f'set {tap}/values false', 'set /Snapshot "wet"',
+                f'set {PATH} ""', 'post /NewSession {}'):
+        reply = ws._dispatch(client, parse_ws_command(msg))
+        assert json.loads(reply[0])['error'] == 'openapollo.native_operation_unsupported'
+    assert s.get_value(tap) is True and s.get_value(ID) == token and driver.calls == before
+    ws._dispatch(client, parse_ws_command(f'set {INPUT}/Mute/value true'))
+    assert s.get_value(INPUT + '/Mute') is True
+    assert edit(daemon, client, token, '') is None
+    daemon._native_plugin_backend = None
+    ws._dispatch(client, parse_ws_command(f'set {tap} false'))
+    assert s.get_value(tap) is False
+
+
 def test_ambiguous_chain_titles_are_unavailable_until_catalogue_is_unique():
     s, _, driver, _, _, daemon, client = fixture()
     s.add_runtime_property('/plugins/2/Name', {'type': 'string', 'value': 'first'})

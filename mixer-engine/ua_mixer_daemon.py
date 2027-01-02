@@ -219,11 +219,12 @@ _LEVEL_COMPANION = {"FaderLevelTapered": "FaderLevel",
 # rate (plugin_native.register_native).  While it runs, the daemon refuses only
 # what it has no transactional adapter for: the rate and clock, links (unless
 # the backend allows an idle one), and host state that reloads inserts
-# (channel presets, undo/redo, sessions).  Ordinary mixer controls still work.
+# (channel presets, undo/redo, sessions) or changes record taps in bulk
+# (snapshots). Ordinary mixer controls still work.
 _NATIVE_REFUSED_PROPS = frozenset({
     'SampleRate', 'ClockSource', 'BufferSize', 'MaxDelayComp', 'DelayCompGroup',
     'Stereo', 'StereoLink', 'Link', 'Preset'})
-_NATIVE_REFUSED_PATHS = frozenset({'/UndoRedo', '/Session', '/ModifiedSessions'})
+_NATIVE_REFUSED_PATHS = frozenset({'/UndoRedo', '/Session', '/ModifiedSessions', '/Snapshot'})
 # The rate and clock change while nothing is loaded: hosting pauses and comes back
 # by itself at 48 kHz (MixerDaemon._native_pause).
 _NATIVE_RATE_PROPS = frozenset({'SampleRate', 'ClockSource'})
@@ -273,8 +274,28 @@ def native_refuses_set(canonical: str) -> bool:
             or canonical.rsplit('/', 1)[-1] in _NATIVE_REFUSED_PROPS)
 
 
+def _native_property(path: str) -> str:
+    """Resolve the same property aliases as StateTree, including enum lists."""
+    flat = '/' + '/'.join(filter(None, path.split('/')))
+    return flat.rsplit('/', 1)[0] if flat.endswith(('/value', '/values')) else flat
+
+
+def _native_read_only(prop: str) -> bool:
+    return (prop.startswith('/Native') or prop in (
+            '/devices/0/DeviceOnline', '/InputDelayCompOverloaded', '/InputDelayCompWarning')
+            or re_mod.fullmatch(r'/plugins/\d+/Native\w+', prop) is not None)
+
+
+def _native_needs_owner(prop: str) -> bool:
+    """These SETs must go through the daemon, never directly to the tree."""
+    return (native_refuses_set(prop) or is_plugin_slot_path(prop)
+            or _RE_RECORD_PRE.fullmatch(prop) is not None)
+
+
 def native_refusal_detail(canonical: str) -> str | None:
     """The reason shown with a refused set (the console shows `detail`)."""
+    if canonical == '/Snapshot':
+        return 'Snapshot recall can change the recording tap outside the active insert chain'
     prop = canonical.rsplit('/', 1)[-1]
     if prop in _NATIVE_RATE_PROPS:
         return ('Remove the plug-ins first: the sample rate and clock cannot change '
@@ -1134,6 +1155,17 @@ class MixerDaemon:
         client = MixerClient(None, _RestoreWriter())
         for command in commands:
             self._handle_set(client, command)
+
+    def ws_allows_change(self, verb: str, path: str) -> bool:
+        """The optional WebSocket server edits mixer state without native transactions."""
+        if self._native_plugin_backend is None:
+            return True
+        if self._native_busy or self._plugin_publication_active:
+            return False
+        if verb == 'post':
+            return native_allows_post(path)
+        target = _native_property(path)
+        return not (_native_read_only(target) or _native_needs_owner(target))
 
     def _native_idle(self) -> bool:
         """Nothing loaded or loading: hosting can pause without losing a plug-in."""
@@ -4061,14 +4093,18 @@ class MixerDaemon:
             return
         native = self._native_plugin_backend
         canonical = path.removesuffix('/value')
+        if native:
+            target = _native_property(path)
+            if _native_read_only(target):
+                self._send_local_plugin_error(client, path, 'openapollo.read_only', resp_params)
+                return
+            if target != canonical and _native_needs_owner(target):
+                self._send_local_plugin_error(client, path, 'openapollo.native_operation_unsupported',
+                                              resp_params, detail=native_refusal_detail(target))
+                return
         if native and canonical.rsplit('/', 1)[-1] in _NATIVE_RATE_PROPS and self._native_idle():
             self._native_pause(f"{canonical} set")
             native = None
-        if native and (canonical.startswith('/Native') or canonical in (
-                '/InputDelayCompOverloaded', '/InputDelayCompWarning')
-                or re_mod.fullmatch(r'/plugins/\d+/Native\w+', canonical)):
-            self._send_local_plugin_error(client, path, 'openapollo.read_only', resp_params)
-            return
         if native and canonical == '/MaxDelayComp':
             self._handle_native_delay_set(client, path, cmd.value, resp_params)
             return
@@ -5726,6 +5762,7 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
             network_id=daemon.network_id,
             process_id=daemon.process_id,
             commands=daemon.commands,
+            allow_change=daemon.ws_allows_change,
         )
     elif ws_enabled and not HAS_WEBSOCKETS:
         log.warning("websockets package not installed — WS server disabled "
