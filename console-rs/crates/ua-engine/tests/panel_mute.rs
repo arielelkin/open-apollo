@@ -49,10 +49,10 @@ fn attach(tree: Json, enabled: bool) -> (Store, Peer) {
 }
 
 fn begin(store: Store, tree: Json, enabled: bool) -> (Store, Peer) {
-    connect(store, tree, enabled, false)
+    connect(store, tree, enabled, false, false)
 }
 
-fn connect(mut store: Store, tree: Json, enabled: bool, outputs: bool) -> (Store, Peer) {
+fn connect(mut store: Store, tree: Json, enabled: bool, outputs: bool, gains: bool) -> (Store, Peer) {
     let dir = std::env::temp_dir().join(format!("ua-{}", ua_engine::random_network_id()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let path = dir.join("engine.sock");
@@ -64,6 +64,7 @@ fn connect(mut store: Store, tree: Json, enabled: bool, outputs: bool) -> (Store
             local_socket: Some(path.clone()),
             allow_panel_mute: enabled,
             allow_panel_outputs: outputs,
+            allow_panel_gains: gains,
             allow_writes: true,
             send_identity: false,
             reconnect: false,
@@ -343,7 +344,7 @@ fn outputs() -> Json {
 }
 
 fn full(tree: Json) -> (Store, Peer) {
-    let (mut store, mut peer) = connect(Store::new(), tree, false, true);
+    let (mut store, mut peer) = connect(Store::new(), tree, false, true, false);
     tick(&mut peer, 2);
     drain_until(&mut store, "private pulse", WAIT, |s| s.panel_pulse() == Some(3));
     (store, peer)
@@ -715,4 +716,186 @@ fn queued_success_does_not_authorize_an_expired_drag_after_resume() {
     assert!(store.request_panel(&after, PanelValue::Db(-17.0), last).is_err());
     let _fresh = store.request_panel(&after, PanelValue::Db(-28.0), PanelGesture::begin()).unwrap();
     assert!(command(&mut peer).ends_with("&func_id=3 -28.0"));
+}
+
+const MIXER: &str = "mixer level mute hp dim mono";
+const GAIN1: &str = "/devices/0/inputs/0/preamps/0/Gain";
+const GAIN4: &str = "/devices/0/inputs/3/preamps/0/Gain";
+
+fn mixer(gains: &str) -> Json {
+    let mut root = outputs();
+    let device = &mut root["children"]["devices"]["children"]["0"];
+    device["properties"]["PanelControls"]["value"] = json!(format!("{NONCE} {MIXER}{gains}"));
+    // Sparse physical input indices. A gain control is never selected by
+    // order of discovery, strip name or hardware encoder focus.
+    for (index, source, tag, db) in [("0", "Line", "gain1", 0), ("3", "Mic", "gain4", 38)] {
+        device["children"]["inputs"]["children"][index] = json!({
+            "properties":{"IOType":{"type":"string","readonly":true,"panel_readback":true,"value":source}},
+            "children":{"preamps":{"children":{"0":{"properties":{
+                "Gain":{"type":"float","readonly":true,"panel_readback":true,"panel_action":tag,"value":db},
+                "GainTapered":{"type":"float","readonly":true,"panel_readback":true,"value":0.0}
+            }}}}}
+        });
+    }
+    root
+}
+
+fn gains(tree: Json, outputs: bool) -> (Store, Peer) {
+    let (mut store, mut peer) = connect(Store::new(), tree, false, outputs, true);
+    tick(&mut peer, 2);
+    drain_until(&mut store, "private pulse", WAIT, |s| s.panel_pulse() == Some(3));
+    (store, peer)
+}
+
+#[test]
+fn gain_permissions_and_channels_come_from_the_active_profile() {
+    if !same_user() {
+        return;
+    }
+    let tree = mixer(" gain1 gain4");
+    let (outputs_only, _peer) = full(tree.clone());
+    assert!(outputs_only.panel_offer(PanelRole::Mute).is_some());
+    assert!(outputs_only.panel_offer(PanelRole::Gain(0)).is_none());
+    let (gain_only, _peer) = gains(tree, false);
+    assert!(gain_only.panel_offer(PanelRole::Mute).is_none());
+    assert!(gain_only.panel_offer(PanelRole::Gain(3)).is_some());
+    for (allowed, first, fourth) in [("", false, false), (" gain1", true, false), (" gain4", false, true)] {
+        let (store, _peer) = gains(mixer(allowed), true);
+        assert!(store.panel_offer(PanelRole::Dim).is_some());
+        assert_eq!(store.panel_offer(PanelRole::Gain(0)).is_some(), first);
+        assert_eq!(store.panel_offer(PanelRole::Gain(3)).is_some(), fourth);
+        assert!(store.panel_offer(PanelRole::Gain(1)).is_none());
+    }
+
+    for suffix in [" gain01", " gain2", " gain4 gain1", " gain4 gain4", " gain1 ", " gain1 gain40", "gain1"] {
+        let (store, _peer) = gains(mixer(suffix), true);
+        assert!(store.panel_offer(PanelRole::Mute).is_none(), "{suffix:?}");
+    }
+    for (input, field, bad) in [
+        ("0", "panel_action", json!("gain4")),
+        ("3", "panel_readback", json!(false)),
+        ("3", "type", json!("bool")),
+        ("3", "value", json!(0.0)),
+        ("3", "value", json!(37.5)),
+    ] {
+        let mut tree = mixer(" gain1 gain4");
+        let p = format!(
+            "/children/devices/children/0/children/inputs/children/{input}/children/preamps/children/0/properties/Gain"
+        );
+        tree.pointer_mut(&p).unwrap()[field] = bad;
+        assert!(gains(tree, true).0.panel_offer(PanelRole::Gain(0)).is_none());
+    }
+}
+
+#[test]
+fn mixer_requires_each_physical_input_exactly_once_even_when_unavailable() {
+    if !same_user() {
+        return;
+    }
+    for mutation in ["alias", "missing", "unmarked", "absent", "marked-override", "unknown-override"] {
+        let mut tree = mixer(" gain1");
+        let rows = &mut tree["children"]["devices"]["children"]["0"]["children"]["inputs"]["children"];
+        match mutation {
+            "alias" => rows["00"] = rows["0"].clone(),
+            "missing" => rows["3"]["children"] = json!({}),
+            "unmarked" => {
+                let gain = &mut rows["3"]["children"]["preamps"]["children"]["0"]["properties"]["Gain"];
+                gain.as_object_mut().unwrap().remove("panel_action");
+                gain.as_object_mut().unwrap().remove("panel_readback");
+            }
+            "absent" => {
+                rows["3"]["children"]["preamps"]["children"]["0"]["properties"]["Gain"] = Json::Null;
+            }
+            _ => {
+                let active = if mutation == "marked-override" { json!(true) } else { Json::Null };
+                rows["0"]["children"]["preamps"]["children"]["0"]["properties"]["HiZ"] = json!({
+                    "type":"bool","readonly":true,"panel_readback":true,"value":active
+                });
+            }
+        }
+        let (store, _peer) = gains(tree, true);
+        assert!(store.panel_offer(PanelRole::Gain(0)).is_none(), "{mutation}");
+    }
+}
+
+#[test]
+fn peer_gain_requires_stable_eligibility_and_no_intervening_focus_change() {
+    if !same_user() {
+        return;
+    }
+    for (old, new, focus) in [
+        (" gain1 gain4", " gain1", ""),
+        (" gain1", " gain1 gain4", ""),
+        (" gain1", " gain1", "/devices/0/FrontPanelFocus"),
+        (" gain1", " gain1", "/devices/0/inputs/0/SelectedOnFront"),
+        (" gain1", " gain1", "/devices/0/outputs/9/SelectedOnFront"),
+    ] {
+        let (mut store, _peer) = gains(mixer(old), true);
+        let role = PanelRole::Gain(0);
+        let before = store.panel_offer(role).unwrap();
+        if !focus.is_empty() {
+            store.apply([(focus.into(), true.into()), (focus.into(), false.into())]);
+            assert_ne!(before, store.panel_offer(role).unwrap(), "{focus}");
+        }
+        store.apply([(GAIN1.into(), 10.0.into()), (CONTROLS.into(), format!("{NEXT} {MIXER}{new}").into())]);
+        let after = store.panel_offer(role).unwrap();
+        assert!(!after.continues(&before, PanelValue::Db(10.0), NEXT), "{old} -> {new} {focus}");
+    }
+}
+
+#[test]
+fn gain_uses_exact_integral_db_and_never_targets_the_observed_zero() {
+    if !same_user() {
+        return;
+    }
+    for (index, path, baseline, target) in [(0, GAIN1, 0.0, 10.0), (3, GAIN4, 38.0, 65.0)] {
+        let (mut store, mut peer) = gains(mixer(" gain1 gain4"), true);
+        let role = PanelRole::Gain(index);
+        let before = store.panel_offer(role).unwrap();
+        assert_eq!(before.property(), path);
+        assert_eq!(before.current(), PanelValue::Db(baseline));
+        for db in [-96.0, -0.0, 0.0, 9.0, 11.5, 66.0, f64::NAN] {
+            assert!(store.request_panel(&before, PanelValue::Db(db), PanelGesture::begin()).is_err());
+        }
+        let gesture = PanelGesture::begin();
+        let until = gesture.until_ns();
+        let pending = store.request_panel(&before, PanelValue::Db(target), gesture).unwrap();
+        assert_eq!(
+            command(&mut peer),
+            format!("set {path}/value?if_panel={NONCE}&expected={baseline:.1}&until_ns={until}&func_id=2 {target:.1}")
+        );
+        let ack = json!({"path":format!("{path}/value"),"parameters":{
+            "if_panel":NONCE,"expected":format!("{baseline:.1}"),"until_ns":until.to_string(),
+            "func_id":2,"next_panel":NEXT},"data":target});
+        write!(peer.get_mut(), "{ack}\0").unwrap();
+        receipt(pending, PanelReceipt::Applied(NEXT.into()));
+        assert_eq!(store.value(path), Some(&Value::Number(baseline)));
+        store.apply([
+            (path.into(), target.into()),
+            (format!("{path}Tapered"), 0.7.into()),
+            (CONTROLS.into(), format!("{NEXT} {MIXER} gain1 gain4").into()),
+        ]);
+        let next = store.panel_offer(role).unwrap();
+        assert!(next.continues(&before, PanelValue::Db(target), NEXT));
+    }
+}
+
+#[test]
+fn source_switch_away_and_back_retires_a_gain_turn() {
+    if !same_user() {
+        return;
+    }
+    let (mut store, _peer) = gains(mixer(" gain1 gain4"), true);
+    let role = PanelRole::Gain(3);
+    let before = store.panel_offer(role).unwrap();
+    let source = "/devices/0/inputs/3/IOType";
+    store.apply([
+        (source.into(), "Line".into()),
+        (source.into(), "Mic".into()),
+        (GAIN4.into(), 39.0.into()),
+        (CONTROLS.into(), format!("{NEXT} {MIXER} gain1 gain4").into()),
+    ]);
+    let next = store.panel_offer(role).unwrap();
+    assert!(!next.continues(&before, PanelValue::Db(39.0), NEXT));
+    assert!(store.request_panel(&before, PanelValue::Db(25.0), PanelGesture::begin()).is_err());
 }

@@ -1,4 +1,4 @@
-//! Guarded output edits on the authenticated engine stream. A receipt belongs
+//! Guarded panel edits on the authenticated engine stream. A receipt belongs
 //! to a gesture. The displayed value belongs exclusively to the observer.
 use super::{ConnectionState, Json, PendingReply, Result, Status, Store, Value};
 use crate::{Error, Message};
@@ -8,6 +8,7 @@ const MARKER: &str = "/devices/0/PanelReadOnly";
 const ONLINE: &str = "/devices/0/DeviceOnline";
 const CONTROLS: &str = "/devices/0/PanelControls";
 const OUTPUTS: &str = "/devices/0/outputs";
+const INPUTS: &str = "/devices/0/inputs";
 const RECEIPT_NS: i64 = 2_000_000_000;
 
 pub(crate) fn boot_ns() -> i64 {
@@ -46,25 +47,46 @@ pub enum PanelRole {
     Hp,
     Dim,
     Mono,
+    /// Physical input index, including the hidden side of a linked strip.
+    Gain(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Permission {
+    MuteOn,
+    Output,
+    Preamp,
 }
 
 impl PanelRole {
-    fn key(self) -> &'static str {
+    fn key(self) -> String {
         match self {
             Self::Level => "level",
             Self::Mute => "mute",
             Self::Hp => "hp",
             Self::Dim => "dim",
             Self::Mono => "mono",
+            Self::Gain(index) => return format!("gain{}", index + 1),
         }
+        .to_owned()
     }
 
     fn level(self) -> bool {
-        matches!(self, Self::Level | Self::Hp)
+        matches!(self, Self::Level | Self::Hp | Self::Gain(_))
+    }
+
+    fn permission(self, mute_only: bool) -> Permission {
+        if mute_only {
+            Permission::MuteOn
+        } else if matches!(self, Self::Gain(_)) {
+            Permission::Preamp
+        } else {
+            Permission::Output
+        }
     }
 }
 
-/// Absolute values on the peer stream. Levels are in dB, in 0.5 dB steps.
+/// Absolute values on the peer stream. Output levels take 0.5 dB steps, preamps 1 dB.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PanelValue {
     Bool(bool),
@@ -75,6 +97,10 @@ impl PanelValue {
     fn valid(self, role: PanelRole) -> bool {
         match self {
             Self::Bool(_) => !role.level(),
+            Self::Db(db) if matches!(role, PanelRole::Gain(_)) => {
+                use crate::tapers::preamp::{MAX_DB, MIN_DB};
+                (MIN_DB..=MAX_DB).contains(&db) && db.fract() == 0.0
+            }
             Self::Db(db) => {
                 role.level()
                     && (-96.0..=0.0).contains(&db)
@@ -113,7 +139,14 @@ impl PanelValue {
 // Count these on both sides of the network -> Store queue. A withdrawal
 // already read by the connection must fence a click even before the next drain.
 pub(crate) fn binding_path(path: &str) -> bool {
-    matches!(path, MARKER | ONLINE | CONTROLS)
+    matches!(path, MARKER | ONLINE | CONTROLS | "/devices/0/FrontPanelFocus")
+        || (path.starts_with("/devices/0/") && path.ends_with("/SelectedOnFront"))
+        || (path.starts_with(INPUTS)
+            && (path.ends_with("/preamps/0/Gain")
+                || matches!(
+                    crate::path::split(path).1,
+                    "IOType" | "Stereo" | "48V" | "Pad" | "Phase" | "LowCut" | "HiZ"
+                )))
         || (path.starts_with(OUTPUTS)
             && matches!(crate::path::split(path).1, "IOType" | "Mute" | "CRMonitorLevel" | "DimOn" | "MixToMono"))
 }
@@ -125,14 +158,20 @@ fn nonce(token: &str) -> Option<u128> {
     u128::from_str_radix(token, 16).ok()
 }
 
-fn grant(value: &Value) -> Option<(&str, u128, bool)> {
+enum Profile<'a> {
+    Mute,
+    Outputs,
+    Mixer(&'a str),
+}
+
+fn grant(value: &Value) -> Option<(&str, u128, Profile<'_>)> {
     let (token, profile) = value.as_str()?.split_once(' ')?;
-    let mute_only = match profile {
-        "mute" => true,
-        "outputs level mute hp dim mono" => false,
-        _ => return None,
+    let profile = match profile {
+        "mute" => Profile::Mute,
+        "outputs level mute hp dim mono" => Profile::Outputs,
+        value => Profile::Mixer(value.strip_prefix("mixer level mute hp dim mono")?),
     };
-    Some((token, nonce(token)?, mute_only))
+    Some((token, nonce(token)?, profile))
 }
 
 #[derive(Default)]
@@ -206,6 +245,7 @@ pub struct PanelOffer {
     role: PanelRole,
     current: PanelValue,
     mute_only: bool,
+    gains: Option<Vec<usize>>,
 }
 
 // The private constructor only accepts finite, validated levels.
@@ -236,8 +276,27 @@ impl PanelOffer {
     pub fn current(&self) -> PanelValue {
         self.current
     }
+    pub(crate) fn permission(&self) -> Permission {
+        self.role.permission(self.mute_only)
+    }
     pub fn mute_only(&self) -> bool {
         self.mute_only
+    }
+
+    pub fn movement(&self) -> u64 {
+        self.movement
+    }
+
+    /// Previous appearance only. A new request always needs its own live offer.
+    pub fn included(&self, role: PanelRole) -> bool {
+        match role {
+            PanelRole::Gain(n) => self.gains.as_ref().is_some_and(|inputs| inputs.contains(&n)),
+            _ => !self.mute_only || role == PanelRole::Mute,
+        }
+    }
+
+    pub fn has_preamps(&self) -> bool {
+        self.gains.is_some()
     }
 
     pub fn same_session(&self, before: &Self) -> bool {
@@ -247,6 +306,7 @@ impl PanelOffer {
             && self.topology_revision == before.topology_revision
             && self.node_revision == before.node_revision
             && self.mute_only == before.mute_only
+            && self.gains == before.gains
     }
 
     /// Check the observed successor against an applied receipt. The caller
@@ -395,9 +455,10 @@ impl Store {
         let typed =
             |path: &str, ty: &str| self.property(path).filter(|p| p.meta.readonly && p.meta.ty.as_deref() == Some(ty));
         let controls = typed(CONTROLS, "string")?;
-        let (token, id, mute_only) = grant(controls.value.as_ref()?)?;
+        let (token, id, profile) = grant(controls.value.as_ref()?)?;
+        let mute_only = matches!(profile, Profile::Mute);
         if self.panel_session.retired.contains(&id)
-            || !self.connection()?.allows_panel(mute_only)
+            || !self.connection()?.allows_panel(role.permission(mute_only))
             || typed(MARKER, "bool")?.value != Some(Value::Bool(true))
             || typed(ONLINE, "bool")?.value != Some(Value::Bool(true))
             || controls.extra.get("panel_backend")?.as_str()? != "engine-v1"
@@ -442,6 +503,55 @@ impl Store {
             }
             revision = revision.max(self.path_revision(&path));
         }
+        // Metadata identifies every physical gain. The current offer grants
+        // only a subset, in physical input order. Source changes invalidate
+        // a turn even when both preamps report the same gain.
+        let mut gains = None;
+        if let Profile::Mixer(mut remaining) = profile {
+            let count = fields.len();
+            let mut eligible = Vec::new();
+            // Check the raw names before looking up parsed indices. A second
+            // entry named "00" would otherwise revalidate input "0".
+            for name in tree.children(INPUTS) {
+                let index = name.parse::<usize>().ok()?;
+                if index == usize::MAX || index.to_string() != *name {
+                    return None;
+                }
+                let base = format!("{INPUTS}/{name}");
+                let source = format!("{base}/IOType");
+                if !tree.panel_reports(&source)
+                    && !tree.panel_reports(&format!("{base}/preamps/0/Gain"))
+                    && !tree.panel_reports(&format!("{base}/preamps/0/GainTapered"))
+                {
+                    continue;
+                }
+                let preamp = topology.input(index)?.preamp.as_ref()?;
+                let io = typed(&source, "string")?.value.as_ref()?.as_str()?;
+                if !tree.panel_reports(&source) || !matches!(io, "Line" | "Mic") {
+                    return None;
+                }
+                revision = revision.max(self.path_revision(&source));
+                let gain = Gain(index);
+                fields.push((gain, preamp.gain_db()));
+                let key = format!(" {}", gain.key());
+                if let Some(tail) = remaining.strip_prefix(&key)
+                    && (tail.is_empty() || tail.starts_with(' '))
+                {
+                    if (io == "Mic" && self.value(&preamp.gain_db()) == Some(&Value::Number(0.0)))
+                        || (tree.panel_reports(&preamp.hi_z())
+                            && typed(&preamp.hi_z(), "bool")?.value != Some(Value::Bool(false)))
+                    {
+                        return None;
+                    }
+                    remaining = tail;
+                    eligible.push(index);
+                }
+            }
+            if fields.len() == count || !remaining.is_empty() || matches!(role, Gain(i) if !eligible.contains(&i)) {
+                return None;
+            }
+            gains = Some(eligible);
+        }
         // Every allowed action must appear exactly once, at its own role.
         if self.panel_session.actions != fields.len() {
             return None;
@@ -449,7 +559,7 @@ impl Store {
         let mut selected = None;
         for (field, path) in fields {
             let prop = typed(&path, if field.level() { "float" } else { "bool" })?;
-            let action = if mute_only { "mute-on" } else { field.key() };
+            let action = if mute_only { "mute-on".to_owned() } else { field.key() };
             if !tree.panel_reports(&path) || prop.extra.get("panel_action")?.as_str()? != action {
                 return None;
             }
@@ -477,6 +587,7 @@ impl Store {
             role,
             current,
             mute_only,
+            gains,
         })
     }
 

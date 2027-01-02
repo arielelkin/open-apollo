@@ -549,7 +549,9 @@ impl Driver {
                 self.rebuild();
             }
             "controls" => {
-                let panel = crate::panel::observer(&*self.model).ok_or("expected a mixer panel")?;
+                // Both presentations bind to the same hardware controls.
+                let panel = self.model.as_any().and_then(|m| m.downcast_ref::<engine_model::EngineMixer>())
+                    .ok_or("expected a mixer engine")?;
                 let ok = match arg(0)? {
                     "ready" => panel.panel_controls_ready(),
                     "pending" => panel.panel_change_pending(),

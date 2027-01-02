@@ -56,6 +56,7 @@ impl Controls {
         if let Some(p) = &mut self.pending {
             let interrupted = p.request.interrupted(store) && self.turn.take().is_some();
             let Some(result) = p.poll(store) else { return interrupted };
+            let gain = matches!(p.request.offer().role(), PanelRole::Gain(_));
             self.pending = None;
             self.notice = match result {
                 Outcome::Continue(next) => {
@@ -66,7 +67,7 @@ impl Controls {
                     self.advance(store);
                     return true;
                 }
-                Outcome::Changed => Some("Output changed again"),
+                Outcome::Changed => Some(if gain { "Gain changed again" } else { "Output changed again" }),
                 Outcome::Declined => Some("Edit declined"),
                 Outcome::Unknown => Some("Edit unconfirmed"),
                 Outcome::Done => None,
@@ -107,10 +108,7 @@ impl Controls {
 
     pub(super) fn was_enabled(&self, _kind: PanelControl) -> bool {
         #[cfg(all(feature = "local-socket", target_os = "linux"))]
-        return self
-            .pending
-            .as_ref()
-            .is_some_and(|p| role(_kind).is_some() && (!p.request.offer().mute_only() || _kind == PanelControl::Mute));
+        return self.pending.as_ref().is_some_and(|p| role(_kind).is_some_and(|r| p.request.offer().included(r)));
         #[cfg(not(all(feature = "local-socket", target_os = "linux")))]
         false
     }
@@ -123,6 +121,7 @@ impl EngineMixer {
             local_socket: Some(path),
             allow_panel_mute: writes,
             allow_panel_outputs: writes,
+            allow_panel_gains: writes,
             send_identity: false,
             ..Default::default()
         };
@@ -144,15 +143,21 @@ impl EngineMixer {
         if !peer.pending()
             && let Some(profile) = self.store.panel_offer(PanelRole::Mute)
         {
-            return Some(if profile.mute_only() { "MON mute only" } else { "Output controls" });
+            return Some(if profile.mute_only() {
+                "MON mute only"
+            } else if profile.has_preamps() {
+                "Mixer controls"
+            } else {
+                "Output controls"
+            });
         }
         None
     }
 
-    pub(super) fn bound_monitor_encoder(&self) -> Option<(ControlId, f64, u16)> {
+    pub(super) fn bound_encoder(&self, _kind: PanelControl) -> Option<rack::model::KnobBinding> {
         #[cfg(all(feature = "local-socket", target_os = "linux"))]
         {
-            let kind = PanelControl::Level;
+            let kind = _kind;
             let controls = self.local_panel.as_ref()?;
             if !self.panel_live() {
                 return None;
@@ -168,7 +173,7 @@ impl EngineMixer {
                 (id, db)
             };
             let (position, steps) = kind.encoder(db);
-            Some((id, position, steps))
+            Some(rack::model::KnobBinding::Encoder { id, position, steps })
         }
         #[cfg(not(all(feature = "local-socket", target_os = "linux")))]
         None
@@ -204,7 +209,8 @@ impl EngineMixer {
             {
                 match _action {
                     Action::Set(_, position) if (0.0..=1.0).contains(position) => {
-                        t.goal = db_at(*position);
+                        let Some(goal) = db_at(t.kind, t.origin, t.sent, *position) else { return };
+                        t.goal = goal;
                         t.latest = Some(gesture);
                         self.pump();
                         return;
@@ -264,8 +270,14 @@ use live::{Outcome, Pending, binding, db_at, role};
 mod live {
     use super::*;
 
-    pub(super) fn db_at(position: f64) -> f64 {
-        monitor::db_from_hw((position * f64::from(monitor::MAX_HW)).round() as u8)
+    pub(super) fn db_at(kind: PanelControl, origin: f64, sent: f64, position: f64) -> Option<f64> {
+        if matches!(kind, PanelControl::Gain(_)) {
+            let code = kind.encoder_target(origin as u8, position)?;
+            let floor = if sent > 0.0 { ua_engine::tapers::preamp::MIN_DB } else { 0.0 };
+            Some(f64::from(code).max(floor))
+        } else {
+            Some(monitor::db_from_hw(kind.encoder_target(monitor::hw_from_db_exact(origin)?, position)?))
+        }
     }
 
     pub(super) fn role(kind: PanelControl) -> Option<PanelRole> {
@@ -275,6 +287,7 @@ mod live {
             PanelControl::Mute => PanelRole::Mute,
             PanelControl::Dim => PanelRole::Dim,
             PanelControl::Mono => PanelRole::Mono,
+            PanelControl::Gain(index) => PanelRole::Gain(index),
             _ => return None,
         })
     }
@@ -287,13 +300,15 @@ mod live {
             PanelRole::Mute => (0, Control::MonitorMute),
             PanelRole::Dim => (0, Control::MonitorDim),
             PanelRole::Mono => (0, Control::MonitorMono),
+            PanelRole::Gain(index) => (index, Control::Preamp("preamp_gain".into())),
         };
         let strip = format!(
-            "surface/{index}/peer/{}/{}/{}/{}/{}/{}",
+            "surface/{index}/peer/{}/{}/{}/{}/{}/{}/{}",
             offer.connection_id(),
             offer.generation(),
             offer.tree_revision(),
             offer.revision(),
+            offer.movement(),
             offer.nonce(),
             offer.property()
         );
@@ -358,7 +373,11 @@ mod live {
             match store.request_panel(&before, target, gesture) {
                 Ok(request) => {
                     self.pending = Some(Pending { request, next: None, sample: None });
-                    self.notice = Some("Checking output");
+                    self.notice = Some(if matches!(before.role(), PanelRole::Gain(_)) {
+                        "Checking gain"
+                    } else {
+                        "Checking output"
+                    });
                 }
                 Err(_) => {
                     self.turn = None;
@@ -391,12 +410,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gain_never_rises_on_a_downward_turn_or_writes_zero_when_reversing() {
+        let kind = PanelControl::Gain(3);
+        assert_eq!(db_at(kind, 0.0, 0.0, 0.0), Some(0.0));
+        assert_eq!(db_at(kind, 0.0, 0.0, 1.0 / 56.0), Some(10.0));
+        assert_eq!(db_at(kind, 0.0, 10.0, 0.0), Some(10.0));
+        for db in 10..=65 {
+            let db = f64::from(db);
+            let (origin, steps) = kind.encoder(db);
+            assert_eq!(db_at(kind, db, db, origin), Some(db));
+            let lower = (origin - 1.0 / f64::from(steps)).max(0.0);
+            assert_eq!(db_at(kind, db, db, lower), Some((db - 1.0).max(10.0)));
+        }
+    }
+
+    #[test]
     fn both_layouts_start_at_the_measured_code_and_decrease_without_a_taper_round_trip() {
         for kind in [PanelControl::Level, PanelControl::Headphones(1)] {
             for code in 0..=monitor::MAX_HW {
                 let db = monitor::db_from_hw(code);
                 let (position, steps) = kind.encoder(db);
                 let decrement = 1.0 / f64::from(steps);
+                let db_at = |p| db_at(kind, db, db, p).unwrap();
                 assert_eq!(db_at(position), db);
                 assert_eq!(db_at((position - decrement).max(0.0)), monitor::db_from_hw(code.saturating_sub(1)));
                 assert_eq!(db_at((position - decrement) + decrement), db);

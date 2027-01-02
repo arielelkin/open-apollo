@@ -388,7 +388,11 @@ fn strips<'a>(ui: &mut Ui<'a>, mut bars: Option<&mut Ui<'a>>, mixer: &EngineMixe
               panel: &PanelSurface, meters: &mut Meters, keyboard: &mut Keyboard) {
     let hardware = mixer.surface_selection();
     let desktop = interactive(mixer);
-    let selected = if desktop { keyboard.sync_input(panel, hardware) } else { None };
+    let selected = if desktop {
+        keyboard.sync_input(panel, hardware, mixer.uses_local_controls())
+    } else {
+        None
+    };
     meters.begin(mixer.store().tree_revision(), std::time::Instant::now());
     let width = layout(panel, desktop).width;
     let output_x = (width - body_width(panel)) * 0.5 + panel.inputs.len() as f32 * INPUT_WIDTH;

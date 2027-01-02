@@ -94,8 +94,11 @@ impl Keyboard {
         self.selected_input.replace(index) != Some(index)
     }
 
-    pub(super) fn sync_input(&mut self, panel: &PanelSurface, hardware: Option<&str>) -> Option<usize> {
+    pub(super) fn sync_input(&mut self, panel: &PanelSurface, hardware: Option<&str>, local: bool) -> Option<usize> {
         self.selected_input = self.selected_input.filter(|&index| panel.inputs.iter().any(|strip| strip.index == index));
+        // The local observer marks the physical focus separately. A remote
+        // change must not redirect keyboard edits to a different preamp.
+        if local { return self.selected_input; }
         let Some(hardware) = hardware else { return self.selected_input };
         // A missing sample or first readback must not take over a clicked input.
         let previous = self.hardware_focus.as_deref();
@@ -558,28 +561,35 @@ mod tests {
         let second = Some(panel.inputs[1].base.as_str());
         let monitor = Some("/devices/0/outputs/21");
         let mut kb = Keyboard::default();
-        assert_eq!(kb.sync_input(panel, first), Some(0));
+        assert_eq!(kb.sync_input(panel, first, false), Some(0));
         assert!(kb.select_input(1));
         for hardware in [first, None, first, monitor] {
-            assert_eq!(kb.sync_input(panel, hardware), Some(1));
+            assert_eq!(kb.sync_input(panel, hardware, false), Some(1));
         }
         let gain = HitKind::Encoder { value: 0.5, steps: 56, span: 300.0 };
         let hits = [hit("panel-new-gain1", gain.clone()), hit("panel-new-gain2", gain)];
         assert!(kb.press(&hits[..1], ArrowUp, physical(ArrowUp), false, false, true).is_empty());
-        assert_eq!(kb.sync_input(panel, first), Some(0));
+        assert_eq!(kb.sync_input(panel, first, false), Some(0));
         let actions = kb.press(&hits, ArrowUp, physical(ArrowUp), false, false, true);
         assert_eq!(actions.first(), Some(&Action::GestureBegin(hits[0].id.clone())));
-        assert_eq!(kb.sync_input(panel, second), Some(1));
+        assert_eq!(kb.sync_input(panel, second, false), Some(1));
         assert_eq!(kb.release(physical(ArrowUp)), Some(Action::GestureEnd(hits[0].id.clone())));
         assert_eq!(kb.key(&hits, ArrowRight, false).first(), Some(&Action::GestureBegin(hits[0].id.clone())));
 
         let mut kb = Keyboard::default();
         assert!(kb.select_input(1));
-        assert_eq!(kb.sync_input(panel, first), Some(1));
+        assert_eq!(kb.sync_input(panel, first, false), Some(1));
         let actions = kb.press(&hits, ArrowDown, physical(ArrowDown), false, false, true);
         assert_eq!(actions.first(), Some(&Action::GestureBegin(hits[1].id.clone())));
-        assert_eq!(kb.sync_input(&PanelSurface::default(), None), None);
-        assert_eq!(kb.sync_input(panel, first), Some(0));
+        let mut peer = Keyboard::default();
+        assert_eq!(peer.sync_input(panel, monitor, true), None);
+        peer.select_input(1);
+        assert_eq!(peer.sync_input(panel, first, true), Some(1));
+        let actions = peer.press(&hits, ArrowUp, physical(ArrowUp), false, false, true);
+        assert_eq!(actions.first(), Some(&Action::GestureBegin(hits[1].id.clone())));
+
+        assert_eq!(kb.sync_input(&PanelSurface::default(), None, false), None);
+        assert_eq!(kb.sync_input(panel, first, false), Some(0));
     }
 
     #[test]

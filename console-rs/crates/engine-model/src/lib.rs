@@ -919,8 +919,16 @@ impl MixerModel for EngineMixer {
         self.surface_monitor_options()
     }
 
-    fn monitor_encoder(&self) -> Option<(ControlId, f64, u16)> {
-        self.bound_monitor_encoder()
+    fn knob_binding(&self, id: ControlId) -> Option<rack::model::KnobBinding> {
+        if self.local_panel.is_some() {
+            let kind = match &id.control {
+                Control::MonitorLevel => PanelControl::Level,
+                Control::Preamp(name) if &**name == "preamp_gain" => PanelControl::Gain(self.input(&id.strip)?.index),
+                _ => return None,
+            };
+            return self.bound_encoder(kind);
+        }
+        (!self.panel_locked()).then_some(rack::model::KnobBinding::Continuous(id))
     }
 
     fn output_control(&self, id: ControlId) -> Option<ControlId> {

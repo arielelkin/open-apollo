@@ -107,6 +107,9 @@ pub struct Options {
     /// Opt in separately to a complete five-action output profile on that transport.
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
     pub allow_panel_outputs: bool,
+    /// Opt in to absolute gain on individually offered physical inputs.
+    #[cfg(all(feature = "local-socket", target_os = "linux"))]
+    pub allow_panel_gains: bool,
     /// Sent as `{"path":"client_id","data":…}` (Console sends `console`).
     pub client_id: String,
     /// 32 hex digits identifying this client machine, sent as `{"path":"networkID",…}`.
@@ -145,6 +148,8 @@ impl Default for Options {
             allow_panel_mute: false,
             #[cfg(all(feature = "local-socket", target_os = "linux"))]
             allow_panel_outputs: false,
+            #[cfg(all(feature = "local-socket", target_os = "linux"))]
+            allow_panel_gains: false,
             client_id: "uaconsole".into(),
             network_id: random_network_id(),
             network_id_key: "networkID".into(),
@@ -172,8 +177,12 @@ impl Options {
     }
 
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
-    fn allows_panel(&self, mute_only: bool) -> bool {
-        self.local_transport() && if mute_only { self.allow_panel_mute } else { self.allow_panel_outputs }
+    fn allows_panel(&self, permission: panel::Permission) -> bool {
+        self.local_transport() && match permission {
+            panel::Permission::MuteOn => self.allow_panel_mute,
+            panel::Permission::Output => self.allow_panel_outputs,
+            panel::Permission::Preamp => self.allow_panel_gains,
+        }
     }
 
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
@@ -373,15 +382,15 @@ enum GuardedSet {
     Insert { chain: String, title: String },
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
     Panel {
-        nonce: String, mute_only: bool, expected: PanelValue, target: PanelValue, until_ns: i64, updates: u64,
+        nonce: String, permission: panel::Permission, expected: PanelValue, target: PanelValue, until_ns: i64, updates: u64,
     },
 }
 
 impl GuardedSet {
     fn check(&self, options: &Options, shared: &Shared) -> Result<Duration> {
         #[cfg(all(feature = "local-socket", target_os = "linux"))]
-        if let Self::Panel { updates, until_ns, mute_only, .. } = self {
-            if !options.allows_panel(*mute_only) || options.panel_pulse(shared, *updates).is_none() {
+        if let Self::Panel { updates, until_ns, permission, .. } = self {
+            if !options.allows_panel(*permission) || options.panel_pulse(shared, *updates).is_none() {
                 return Err(Error::WriteRefused);
             }
             if !panel::fresh_dispatch(*until_ns) {
@@ -666,8 +675,8 @@ impl EngineHandle {
     }
 
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
-    pub(crate) fn allows_panel(&self, mute_only: bool) -> bool {
-        self.options.allows_panel(mute_only)
+    pub(crate) fn allows_panel(&self, permission: panel::Permission) -> bool {
+        self.options.allows_panel(permission)
     }
 
     #[cfg(all(feature = "local-socket", target_os = "linux"))]
@@ -675,7 +684,7 @@ impl EngineHandle {
         &self, offer: &PanelOffer, target: PanelValue, until_ns: i64, updates: u64,
     ) -> Result<PendingReply> {
         self.request_guarded_set(offer.generation(), offer.property(), GuardedSet::Panel {
-            nonce: offer.nonce().to_owned(), mute_only: offer.mute_only(),
+            nonce: offer.nonce().to_owned(), permission: offer.permission(),
             expected: offer.current(), target, until_ns, updates,
         })
     }
@@ -1683,7 +1692,7 @@ mod tests {
                 generation,
                 property: "/devices/0/outputs/4/Mute".into(),
                 edit: GuardedSet::Panel {
-                    nonce: LOAD.into(), updates, until_ns, mute_only: true,
+                    nonce: LOAD.into(), updates, until_ns, permission: panel::Permission::MuteOn,
                     expected: PanelValue::Bool(false), target: PanelValue::Bool(true),
                 },
                 deadline: Instant::now() + WAIT,

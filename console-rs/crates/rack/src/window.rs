@@ -6,7 +6,7 @@ use crate::draw::Align;
 use crate::geometry::{MainStripGeometry, STRIP_W, StripKind, main_strip, window as W};
 use crate::input::{Control, ControlId, HitKind, ScrollTarget};
 use crate::model::{MixerModel, StripInfo};
-use crate::preamp::draw_preamp;
+use crate::preamp::draw_preamp_bound;
 use crate::surfaces::browser::draw_browser;
 use crate::surfaces::cells::{self, HEADER_H, INPUT_CELL_H, insert_list, send_list, visible_slots};
 use crate::surfaces::monitor::{draw_monitor_column, monitor_rect};
@@ -820,7 +820,8 @@ fn input_cell(ui: &mut Ui, model: &dyn MixerModel, s: &StripInfo, size: InsertSi
             // runs 2 pt past the 129-pt plate, as under SR CONVERT.
             ui.background("Secondary-Channel-Inserts-Background", Rect::new(4.0, 101.0 - dy, STRIP_W - 8.0, 131.0));
             ui.hit(Rect::new(0.0, 101.0 - dy, STRIP_W, 129.0), ControlId { strip: s.id.clone(), control: Control::PreampPlate }, HitKind::Tap);
-            draw_preamp(ui, layout, &state, &s.id, Rect::new(0.0, 101.0 - dy, STRIP_W, 129.0));
+            let gain = model.knob_binding(ControlId { strip: s.id.clone(), control: Control::Preamp("preamp_gain".into()) });
+            draw_preamp_bound(ui, layout, &state, &s.id, Rect::new(0.0, 101.0 - dy, STRIP_W, 129.0), gain);
         }
     } else if s.shows_sr_convert {
         let on = model.strip_menu_state(s).sr_convert.unwrap_or(false);

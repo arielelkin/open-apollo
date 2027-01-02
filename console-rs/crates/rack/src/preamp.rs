@@ -21,6 +21,14 @@ fn source_color(s: &str) -> Rgba {
 }
 
 pub fn draw_preamp(ui: &mut Ui, layout_name: &str, state: &PreampState, strip: &Arc<str>, origin: Rect) {
+    let id = ControlId { strip: strip.clone(), control: Control::Preamp("preamp_gain".into()) };
+    draw_preamp_bound(ui, layout_name, state, strip, origin, Some(crate::model::KnobBinding::Continuous(id)));
+}
+
+pub(crate) fn draw_preamp_bound(
+    ui: &mut Ui, layout_name: &str, state: &PreampState, strip: &Arc<str>, origin: Rect,
+    gain: Option<crate::model::KnobBinding>,
+) {
     let Some(layout) = ui.assets.layout(layout_name) else { return };
     let frames = layout.frames("default", origin.w, origin.h);
     let id = |c: &str| Some(ControlId { strip: strip.clone(), control: Control::Preamp(c.into()) });
@@ -30,7 +38,7 @@ pub fn draw_preamp(ui: &mut Ui, layout_name: &str, state: &PreampState, strip: &
             match child.id.as_str() {
                 "lower_state_plate" => ui.background("Send-Lower-State-Plate", r),
                 "preamp_input_meter" => ui.film("meters", "Preamp-Input-Meter", "image-film", state.input_led, r),
-                "preamp_gain" => ui.knob("Small-Green-Input", state.gain, r, id("preamp_gain"), None),
+                "preamp_gain" => ui.bound_knob("Small-Green-Input", state.gain, r, gain.as_ref()),
                 "input_source_secondary_backround" | "peamp_db_gain_secondary_backround" => ui.background("Secondary-Display-Background", r),
                 "input_source_backround" | "preamp_db_gain_backround" => ui.background("Display-Background", r),
                 "input_source" => {

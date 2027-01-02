@@ -10,7 +10,6 @@ pub(super) use turn::Turn;
 
 pub(super) const CONTROLS: &str = "/devices/0/PanelControls";
 const HP: PanelControl = Headphones(1);
-use crate::panel::GAIN_STEPS;
 
 pub(super) fn parse(message: &str, current: (u8, bool)) -> Option<Offer> {
     let (nonce, values) = message.split_once(' ')?;
@@ -81,22 +80,7 @@ impl Grant<'_> {
         if self.policy != Policy::Desktop {
             return kind.drag(current, position, self.ceiling(kind));
         }
-        Self::desktop_target(kind, current, position)
-    }
-
-    fn desktop_target(kind: PanelControl, current: u8, position: f64) -> Option<u8> {
-        if !(0.0..=1.0).contains(&position) { return None; }
-        match kind {
-            Level | HP if current <= monitor::MAX_HW => Some((position * f64::from(monitor::MAX_HW)).round() as u8),
-            // GainC 0 is a possible LINE reading below the first writable
-            // gain. Keep it as a no-op until the gesture moves up one step.
-            Gain(_) if current == 0 => {
-                let step = (position * f64::from(GAIN_STEPS + 1)).round() as u8;
-                Some(if step == 0 { 0 } else { tapers::preamp::MIN_DB as u8 + step - 1 })
-            }
-            Gain(_) => Some(tapers::preamp::db_from_tapered(position) as u8),
-            _ => None,
-        }
+        kind.encoder_target(current, position)
     }
 
     fn ceiling(&self, kind: PanelControl) -> Option<u8> {

@@ -49,6 +49,24 @@ impl PanelControl {
         }
     }
 
+    /// Inverse of the physical encoder. Output values are hardware
+    /// detents. Inputs have a readback-only position below minimum.
+    pub(crate) fn encoder_target(self, current: u8, position: f64) -> Option<u8> {
+        if !(0.0..=1.0).contains(&position) { return None; }
+        use PanelControl::*;
+        match self {
+            Level | Headphones(_) if current <= monitor::MAX_HW => Some((position * f64::from(monitor::MAX_HW)).round() as u8),
+            // GainC 0 is a possible LINE reading below the first writable
+            // gain. Keep it as a no-op until the gesture moves up one step.
+            Gain(_) if current == 0 => {
+                let step = (position * f64::from(GAIN_STEPS + 1)).round() as u8;
+                Some(if step == 0 { 0 } else { tapers::preamp::MIN_DB as u8 + step - 1 })
+            }
+            Gain(_) => Some(tapers::preamp::db_from_tapered(position) as u8),
+            _ => None,
+        }
+    }
+
     /// Normalized gesture position and number of intervals between its
     /// endpoints. The sampled mixer taper cannot round-trip every MON code.
     pub fn encoder(self, db: f64) -> (f64, u16) {

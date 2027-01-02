@@ -1,7 +1,7 @@
 //! Continuous desktop turns. Keep one hardware operation in flight and
 //! one replaceable pointer position. Only a confirmed edit may hand the
 //! gesture to a fresh grant. Never send a backlog of intermediate levels.
-use super::{Action, ControlId, EngineMixer, Grant, Offer, PREVIEW_WINDOW, PanelControl, Policy, RuntimeControl};
+use super::{Action, ControlId, EngineMixer, Offer, PREVIEW_WINDOW, PanelControl, Policy, RuntimeControl};
 use super::super::Receipt;
 use std::time::Instant;
 
@@ -99,7 +99,7 @@ impl EngineMixer {
         if turn.released || turn.id != *action.id() { return false; }
         match action {
             Action::Set(_, position) => {
-                if let Some(goal) = Grant::desktop_target(turn.kind, turn.origin, *position) {
+                if let Some(goal) = turn.kind.encoder_target(turn.origin, *position) {
                     turn.goal = if turn.gain_engaged() {
                         goal.max(ua_engine::tapers::preamp::MIN_DB as u8)
                     } else { goal };

@@ -319,12 +319,8 @@ fn correction_button(ui: &mut Ui, headphones: bool, power: bool, label: &str, y:
 }
 
 pub(super) fn monitor_knob(ui: &mut Ui, model: &dyn MixerModel, key: &str, display: f64, rect: Rect) {
-    if let Some((id, value, steps)) = model.monitor_encoder() {
-        ui.knob(key, display, rect, None, None);
-        ui.hit(rect, id, HitKind::Encoder { value, steps, span: 300.0 });
-    } else {
-        ui.knob(key, display, rect, model.output_control(mid(Control::MonitorLevel)), None);
-    }
+    let binding = model.knob_binding(mid(Control::MonitorLevel));
+    ui.bound_knob(key, display, rect, binding.as_ref());
 }
 
 /// `gain_and_session` (0, G, 96, 96): `Monitor-Gain-Session` art, the `layouts/gain_and_session`

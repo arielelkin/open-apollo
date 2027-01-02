@@ -89,6 +89,18 @@ impl Ui<'_> {
         }
     }
 
+    pub(crate) fn bound_knob(&mut self, key: &str, display: f64, rect: Rect, binding: Option<&crate::model::KnobBinding>) {
+        use crate::model::KnobBinding::*;
+        match binding {
+            Some(Encoder { id, position, steps }) => {
+                self.knob(key, display, rect, None, None);
+                self.hit(rect, id.clone(), HitKind::Encoder { value: *position, steps: *steps, span: 300.0 });
+            }
+            Some(Continuous(id)) => self.knob(key, display, rect, Some(id.clone()), None),
+            None => self.knob(key, display, rect, None, None),
+        }
+    }
+
     /// `Rack_Button`/`Rack_TextButton`: on/off image (stretched if the skin says so), icon
     /// overlay and/or label.
     pub fn toggle(&mut self, key: &str, label: Option<&str>, on: bool, enabled: bool, r: Rect, id: Option<ControlId>, color: Option<Rgba>) {
