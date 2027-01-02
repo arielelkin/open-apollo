@@ -1,0 +1,27 @@
+#: --layout panel --device-index 0
+# The normal fake x4 starts on Mic, with its input strips muted.
+await text MIC
+text LINE
+fill @275,289 97,227,181
+await fill panel:MicLine(1) 54,65,77
+
+# Move the selection from the first input card to the second.
+click @40,100
+fill @28.5,100 98,98,98
+click @260,100
+fill @28.5,100 29,36,44
+fill @248.5,100 98,98,98
+
+await fill panel:InputMute(1) 194,45,62
+click panel:InputMute(1)
+await fill panel:InputMute(1) 54,65,77
+click panel:InputMute(1)
+await fill panel:InputMute(1) 194,45,62
+#! tree /devices/0/inputs/1/Mute/value False
+#! tree /devices/0/inputs/1/Mute/value True
+#! no tree /devices/0/inputs/0/Mute/value False
+
+click panel:LowCut(1)
+await fill panel:LowCut(1) 97,227,181
+#! tree /devices/0/inputs/1/preamps/0/LowCut/value True
+#! hw set_mixer_param 1 1 4 1

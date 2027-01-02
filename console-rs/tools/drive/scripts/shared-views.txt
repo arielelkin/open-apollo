@@ -1,0 +1,18 @@
+#: --layout panel --console-peer ../fixtures/console-peer.txt
+# Each change of mute or mono comes from the opposite view. Neither
+# view can finish the sequence using just its own optimistic state.
+await monitor true false -55.0 dB
+await text MON UNMUTE
+click panel:Mono
+await monitor false true -55.0 dB
+await text MON MUTE
+click panel:Mono
+await monitor false false -55.0 dB
+#! tree /devices/0/outputs/18/Mute/value True
+#! tree /devices/0/outputs/18/MixToMono/value True
+#! tree /devices/0/outputs/18/Mute/value False
+#! tree /devices/0/outputs/18/MixToMono/value False
+#! hw set_mixer_param 2 0 3 2
+#! hw set_mixer_param 2 0 3 3
+#! hw set_mixer_param 2 0 3 1
+#! hw set_mixer_param 2 0 3 0

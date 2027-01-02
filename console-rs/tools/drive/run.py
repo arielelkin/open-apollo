@@ -4,6 +4,7 @@
 
     tools/drive/run.py SCRIPT.txt [--uaconsole BIN] [--daemon-arg ARG]... [--catalogue]
                       [--native-slots] [--specs] [--pipewire-fixture] [--keep]
+                      [--layout LAYOUT] [--device-index INDEX] [--panel-fixture | --front-panel]
 
 `tools/drive/suite.sh [BIN]` runs every script in scripts/, with the flags of its `#: ` line.
 
@@ -57,17 +58,28 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("script", type=lambda p: Path(p).resolve())
     ap.add_argument("--uaconsole", default=os.environ.get("UACONSOLE", "uaconsole"))
+    ap.add_argument("--layout", help="select a uaconsole layout")
+    ap.add_argument("--console-peer", type=Path,
+                    help="run a second drive script in the artwork layout on the same daemon")
+    ap.add_argument("--device-index", type=int, help="select an engine device for the panel layout")
     ap.add_argument("--daemon-arg", action="append", default=[])
     ap.add_argument("--keep", action="store_true", help="keep the temp dir")
     ap.add_argument("--catalogue", action="store_true",
                     help="give the daemon the synthetic plug-in catalogue (fixtures/catalogue)")
     ap.add_argument("--native-slots", action="store_true",
                     help="the daemon also publishes native slot lists for that catalogue")
+    panel = ap.add_mutually_exclusive_group()
+    panel.add_argument("--panel-fixture", action="store_true",
+                       help="drive the selected layout against a read-only Twin with --writes")
+    panel.add_argument("--front-panel", action="store_true",
+                       help="drive the dedicated --panel observer against a read-only Twin")
     ap.add_argument("--specs", action="store_true",
                     help="give uaconsole the synthetic panel specs (fixtures/specs), drawn as wireframes")
     ap.add_argument("--pipewire-fixture", action="store_true",
                     help="the daemon serves the synthetic pw-dump (mixer-engine/tests/fixtures) as PipeWire")
     a = ap.parse_args()
+    if a.panel_fixture or a.front_panel:
+        a.daemon_arg.append("--panel-fixture")
     if a.catalogue or a.native_slots:
         a.daemon_arg += ["--catalogue", str(HERE / "fixtures" / "catalogue")]
     if a.native_slots:
@@ -81,14 +93,42 @@ def main():
     daemon, port = start_daemon(log, a.daemon_arg)
     # Plug-in window scales are saved under the config home: keep the user's out of it.
     env = {**os.environ, "XDG_CONFIG_HOME": str(tmp / "config")}
+    if a.front_panel or a.layout == "panel":
+        # A local import must never mask a missing built-in drawing or control.
+        for key in ("OA_PLUGIN_ART", "OA_PLUGIN_SPECS", "UACONSOLE_PLUGIN_SPECS",
+                    "OA_PLUGIN_WIREFRAME"):
+            env.pop(key, None)
+        env.update(HOME=str(tmp / "home"), XDG_DATA_HOME=str(tmp / "data"),
+                   CONSOLE_RESOURCES=str(tmp / "no-resources"))
+    elif a.panel_fixture:
+        env["CONSOLE_RESOURCES"] = str(HERE / "fixtures" / "panel")
     if a.specs:
         env.update(OA_PLUGIN_SPECS=str(HERE / "fixtures" / "specs"), OA_PLUGIN_WIREFRAME="1")
+    console = [a.uaconsole, "--drive", str(a.script), "--engine", f"127.0.0.1:{port}",
+               "--panel" if a.front_panel else "--writes"]
+    if a.layout is not None:
+        console += ["--layout", a.layout]
+    if a.device_index is not None:
+        console += ["--device-index", str(a.device_index)]
     try:
-        run = subprocess.run([a.uaconsole, "--drive", str(a.script), "--engine", f"127.0.0.1:{port}", "--writes"],
-                             cwd=a.script.parent, text=True, capture_output=True, env=env)
-        sys.stdout.write(run.stdout)
-        if run.returncode:
-            sys.stderr.write(run.stderr)
+        def drive(cmd, settings):
+            return subprocess.run(cmd, cwd=a.script.parent, text=True, capture_output=True, env=settings)
+
+        if a.console_peer:
+            from concurrent.futures import ThreadPoolExecutor
+            peer = [a.uaconsole, "--drive", str(a.console_peer), "--engine", f"127.0.0.1:{port}",
+                    "--layout", "console", "--writes"]
+            artwork = dict(env, CONSOLE_RESOURCES=str(HERE / "fixtures" / "panel"))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                other = pool.submit(drive, peer, artwork)
+                runs = [drive(console, env), other.result()]
+        else:
+            runs = [drive(console, env)]
+        for run in runs:
+            sys.stdout.write(run.stdout)
+            if run.returncode:
+                sys.stderr.write(run.stderr)
+        if any(run.returncode for run in runs):
             return 1
         time.sleep(0.5)
     finally:

@@ -1,0 +1,7 @@
+# Both views start on the same x4. Wait for the panel to observe the
+# conventional mute and engage mono before changing mute again.
+await monitor false false -55.0 dB
+click monitor:MonitorMute
+await monitor true true -55.0 dB
+click monitor:MonitorMute
+await monitor false false -55.0 dB

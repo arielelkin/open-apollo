@@ -1,8 +1,9 @@
 """The mixer daemon over a recording fake backend, for end-to-end tests of
 clients (console-rs: console-rs/crates/engine-model/tests/daemon_hardware.rs).
 
-It runs MixerDaemon with the Apollo x4 device map and a HardwareRouter whose
-backend only records what it is asked to write.  It never opens a device
+By default MixerDaemon uses the x4 map and a recording HardwareRouter.
+--panel-fixture serves a fixed read-only Twin snapshot and records set/post
+attempts before any write could be applied.  It never opens a device
 node, ALSA, PipeWire or /sys, saves no state, starts no helper, WebSocket or
 Bonjour service, and listens on 127.0.0.1 only: on an ephemeral port, or on
 --port when that is outside the daemon's own port ranges.  Once the server
@@ -240,6 +241,43 @@ def plugin_loads(daemon, delay, refused, loading="Loading"):
     daemon._handle_set = set_
 
 
+def panel_fixture(scratch, port, log):
+    """Run the real observer against a repeating synthetic mixer_state sample."""
+    import panel_readback
+
+    class TestPanel:
+        model = "apollo-twin-mkii"
+
+        def poll(self):
+            return panel_readback.decode("""headphone_focus unset
+selected_input 0
+altmon_select 0
+readback generation 42
+direct monitor off
+monitor raw 84 mute 1 dim 0 mono 1
+headphone raw 44 talk 0
+meter words 80004000 02000100
+switches 1 pad 1 lowcut 0 phase 0 link 0
+input 1 line 1 phantom 0 gain 38 hiz1 0
+switches 2 pad 0 lowcut 1 phase 1 link 0
+input 2 line 1 phantom 0 gain 39 hiz1 0
+""")[1:]
+
+    class RecordingObserver(ua_mixer_daemon.PanelObserver):
+        async def _listen_engine(self):
+            await super()._listen_engine()
+            print(f"LISTENING {self.server.sockets[0].getsockname()[1]}", flush=True)
+
+        def _dispatch_cmd(self, client, cmd):
+            if cmd.verb in ("set", "post"):
+                hint = cmd.verb == "set" and cmd.path == "/Sleep" and isinstance(cmd.value, bool)
+                log({"hw": "panel_socket_hint" if hint else "panel_write_attempt",
+                     "args": [cmd.verb, cmd.path]})
+            return super()._dispatch_cmd(client, cmd)
+
+    return RecordingObserver(TestPanel(), port, scratch)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--port", type=int, default=0)
@@ -249,6 +287,8 @@ def main():
     parser.add_argument("--refuse-clock", action="append", default=[])
     parser.add_argument("--external-locks", action="store_true")
     parser.add_argument("--stereo-sends", action="store_true")
+    parser.add_argument("--panel-fixture", action="store_true",
+                        help="serve a read-only Twin snapshot and log attempted set/post commands")
     parser.add_argument("--catalogue", type=Path,
                         help="overlay this ua-catalogue folder (a synthetic "
                              "one for browser tests; see ua_catalogue.py)")
@@ -291,6 +331,12 @@ def main():
 
     def log(entry):
         out.write(json.dumps(entry, separators=(",", ":")) + "\n")
+
+    if args.panel_fixture:
+        with out, tempfile.TemporaryDirectory(prefix="fake-panel-") as tmp:
+            daemon = panel_fixture(Path(tmp), args.port, log)
+            asyncio.run(daemon.start())
+        return
 
     state = StateTree()
     state.load_device_map(DEVICE_MAP)

@@ -1,0 +1,21 @@
+#: --panel-fixture --layout panel --device-index 0
+# Even with --writes, the observer marker must disable ordinary panel edits.
+await monitor true true -54.0 dB
+text Read only
+text Input monitoring
+text MON UNMUTE
+notext MON MUTE
+text 38 dB
+text 39 dB
+hits panel: 0
+hits panel- 0
+# Try input one's gain knob and the monitor mute row.
+drag @130,172 0 -45
+click @680,320
+wait 1100
+monitor true true -54.0 dB
+text 38 dB
+hits panel: 0
+hits panel- 0
+#! hw panel_socket_hint set /Sleep
+#! no hw panel_write_attempt
