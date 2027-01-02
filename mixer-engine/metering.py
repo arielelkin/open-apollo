@@ -665,14 +665,20 @@ class ReadbackMeter(AlsaMeter):
     def stop(self):
         pass
 
-    def feed(self, words):
-        """Take one readback snapshot (40 words)."""
+    def feed(self, words, *, unavailable=()):
+        """Take one readback snapshot, clearing holds for missing word indices."""
         # The Mixer Engine skips a snapshot whose check words read all-ones
         if len(words) < 40 or 0xFFFFFFFF in (words[38], words[39]):
             return
         now = time.monotonic()
         with self._lock:
             for c, (word, shift, bits, _cid) in enumerate(self._table):
+                if word in unavailable:
+                    # A recovered lane must not revive a pre-gap peak or clip.
+                    self._levels[c] = self._shown[c] = self._peaks[c] = SILENCE_DB
+                    self._shown_times[c] = self._peak_times[c] = self._clip_times[c] = 0.0
+                    self._clips[c] = False
+                    continue
                 full = (1 << bits) - 1
                 v = (words[word] >> shift) & full
                 if bits == 16:

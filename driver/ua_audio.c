@@ -9242,13 +9242,14 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 {
 	struct ua_device *ua = entry->private_data;
 	u32 rb[UA_MIXER_RB_WORDS];
-	u64 generation;
+	u64 generation, sample_ns;
 	bool seen;
 	int direct;
 
 	mutex_lock(&ua->lock);
 	direct = ua->mkii_duplex ? ua_strips_mkii_monitor(ua) : -ENODATA;
 	generation = ua->mixer_rb_generation;
+	sample_ns = ua->mkii_panel_sample_ns;
 	memcpy(rb, ua->mixer_rb_data, sizeof(rb));
 	seen = ua->mixer_rb_seen;
 	mutex_unlock(&ua->lock);
@@ -9275,6 +9276,10 @@ static void ua_mixer_state_proc_read(struct snd_info_entry *entry,
 			return;
 		}
 		snd_iprintf(buf, "readback generation %llu\n", generation);
+		/* CLOCK_BOOTTIME at the previous re-arm. A newly drained word
+		 * can be old, and zero means the first sample has no age bound.
+		 */
+		snd_iprintf(buf, "panel sample_ns %llu\n", sample_ns);
 		snd_iprintf(buf, "direct monitor %s\n", direct == 0 ? "off" : "unknown");
 		snd_iprintf(buf, "monitor raw %u mute %u dim %u mono %u\n",
 			    UA_RB_MON_VOLUME(rb[2]), UA_RB_MON_MUTE(rb[2]),

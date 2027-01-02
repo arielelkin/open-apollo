@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Passive reads of the cold Twin MkII DUO driver's cached ALSA panel."""
+from pathlib import Path
+import re
+import time
+
+from hardware import monitor_hw_to_tapered
+from panel_twin_mkii import TwinMkII
+
+PROFILES = {TwinMkII.model: TwinMkII}
+SOUND = Path("/sys/class/sound")
+ASOUND = Path("/proc/asound")
+PARAMETER = Path("/sys/module/ua_apollo/parameters/mkii_duplex_bdf")
+PANEL_TIMEOUT_NS = 1_000_000_000
+
+
+def decode(text):
+    """Decode values for replay. Only Panel.poll establishes live freshness."""
+    return _snapshot(text)[:3]
+
+
+def _snapshot(text):
+    """Decode one snapshot, including its optional driver age bound."""
+    rows = {}
+    for line in text.splitlines():
+        # Require a single unambiguous row for each reading. Numbered
+        # input rows use the physical channel, independent of stereo pairing.
+        parts = line.split()
+        if not parts:
+            raise ValueError("empty mixer readback row")
+        name = parts[0]
+        if name in ("input", "switches") and len(parts) > 1:
+            name += " " + parts[1]
+        if name in rows:
+            raise ValueError(f"duplicate mixer readback field {name}")
+        rows[name] = line
+
+    def fields(name, pattern, convert=int):
+        match = re.fullmatch(name + r"[ \t]+" + pattern, rows.pop(name, ""), re.ASCII)
+        if not match:
+            raise ValueError(f"invalid or missing mixer readback field {name}")
+        return tuple(map(convert, match.groups()))
+
+    generation, = fields("readback", r"generation ([1-9][0-9]{0,19})")
+    if generation >= 1 << 64:
+        raise ValueError("invalid mixer readback generation")
+    sample_ns = None
+    if "panel" in rows:
+        sample_ns, = fields("panel", r"sample_ns (0|[1-9][0-9]{0,19})")
+        if sample_ns >= 1 << 64:
+            raise ValueError("invalid panel sample_ns")
+    mon, mute, dim, mono = fields("monitor", r"raw (\d{1,3}) mute ([01]) dim ([01]) mono ([01])")
+    hp, talk = fields("headphone", r"raw (\d{1,3}) talk ([01])")
+    if max(mon, hp) > 192:
+        raise ValueError("invalid output level")
+    alt, = fields("altmon_select", "([0-3])")
+    route, = fields("direct", "monitor (off|unknown)", str)
+    focus, = fields("headphone_focus", "(unset|monitor|headphone)", str)
+    selected, = fields("selected_input", "([0-7])")
+    if focus == "unset" and selected >= 2:
+        raise ValueError("invalid Twin panel selection")
+    values = dict(monitor_mute=bool(mute), monitor_dim=bool(dim), monitor_mono=bool(mono),
+                  monitor_level_raw=mon, monitor_level_tapered=monitor_hw_to_tapered(mon),
+                  hp1_level_raw=hp, talkback_active=bool(talk), altmon_selection=alt,
+                  direct_monitor=route, front_panel_focus=focus, front_panel_input=selected)
+    for i in range(2):
+        line, phantom, gain, hiz = fields(
+            f"input {i+1}", r"line ([01]) phantom ([01]) gain (\d{1,2}) hiz1 ([01])")
+        if gain != 0 and not 10 <= gain <= 65:
+            raise ValueError("invalid preamp gain")
+        # Both rows repeat input 1's one physical front jack.
+        if i and values["preamp_0_hiz"] != bool(hiz):
+            raise ValueError("inconsistent Hi-Z")
+        values["preamp_0_hiz"] = bool(hiz)
+        pad, lowcut, phase, link = fields(
+            f"switches {i+1}", "pad ([01]) lowcut ([01]) phase ([01]) link ([01])")
+        prefix = f"preamp_{i}_"
+        values[prefix + "gain"] = gain
+        for key, value in (("micline", line), ("48v", phantom), ("pad", pad),
+                           ("lowcut", lowcut), ("phase", phase), ("link", link)):
+            values[prefix + key] = bool(value)
+    lanes = fields("meter", r"words ([0-9a-f]{8}) ([0-9a-f]{8})", lambda word: int(word, 16))
+    if rows.keys() - {"low_noise", "temperature_raw", "analog_board_id"}:
+        raise ValueError("unexpected mixer readback format")
+    return generation, values, lanes, sample_ns
+
+
+class Panel:
+    """One card binding. A failed poll ends the observation session."""
+    model = TwinMkII.model
+
+    def __init__(self, card):
+        if type(card) is not int or card < 0:
+            raise ValueError("expected an ALSA card number")
+        self.bdf = PARAMETER.read_text().strip()
+        if not re.fullmatch(r"[a-f0-9]{4}:[a-f0-9]{2}:[01][a-f0-9]\.[0-7]", self.bdf):
+            raise ValueError("expected the opt-in Twin MkII DUO profile")
+        self.device = SOUND / f"card{card}" / "device"
+        self.path = ASOUND / f"card{card}" / "mixer_state"
+        self.identity = self.binding()
+        self.generation = 0
+        self.sample_ns = 0
+        self.started_ns = None
+
+    def binding(self):
+        target = self.device.resolve(strict=True)
+        # ua_mkii_claim_cold_probe checks DSP count, firmware, FPGA and
+        # boot words before this profile can register its ALSA card.
+        if (target.name != self.bdf or PARAMETER.read_text().strip() != self.bdf or
+                (target / "driver").resolve(strict=True).name != "ua_apollo"):
+            raise ValueError("panel device changed")
+        ids = tuple((target / name).read_text().strip() for name in
+                    ("vendor", "device", "subsystem_vendor", "subsystem_device"))
+        if ids != ("0x1a00", "0x0002", "0x1a00", "0x000d"):
+            raise ValueError("unexpected Twin MkII PCI identity")
+        return target.stat().st_ino, self.path.stat().st_ino, PARAMETER.stat().st_ino
+
+    def poll(self):
+        if self.started_ns is None:
+            self.started_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        if self.binding() != self.identity:
+            raise ValueError("panel replaced")
+        text = self.path.read_text(encoding="ascii")
+        if self.binding() != self.identity:
+            raise ValueError("panel replaced during read")
+        now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        if not self.generation and text == "no mixer readback yet\n":
+            if now - self.started_ns >= PANEL_TIMEOUT_NS:
+                raise ValueError("panel readback stalled")
+            return None
+        generation, values, lanes, sample_ns = _snapshot(text)
+        if sample_ns is None:
+            raise ValueError("panel sample_ns missing from driver, need a timed Twin MkII readback")
+        if generation < self.generation:
+            raise ValueError("panel restarted")
+        # A late driver service can drain an old sample into a new
+        # generation. Bound its age by the previous readback request.
+        if generation == 1 and sample_ns == 0 and not self.sample_ns:
+            if now - self.started_ns >= PANEL_TIMEOUT_NS:
+                raise ValueError("panel readback stalled")
+            self.generation = generation
+            return None
+        if not sample_ns or not 0 <= now - sample_ns < PANEL_TIMEOUT_NS:
+            raise ValueError("stale or invalid panel sample_ns")
+        if generation == self.generation:
+            if sample_ns != self.sample_ns:
+                raise ValueError("panel timestamp changed without a new generation")
+            return None
+        if sample_ns <= self.sample_ns:
+            raise ValueError("panel timestamp did not advance")
+        first = not self.generation
+        self.generation, self.sample_ns = generation, sample_ns
+        return None if first else (values, lanes)

@@ -698,6 +698,21 @@ class DeviceBinding(NamedTuple):
 class MixerDaemon:
     """TCP server for UA Mixer Engine (:4710) and UA Mixer Helper (:4720)."""
 
+    def _init_protocol(self, state, host, port, helper_port, trace, network_id=None):
+        """Shared wire state, independent of sessions and hardware ownership."""
+        import uuid
+        self.state = state
+        self.host = host
+        self.port = port
+        self.helper_port = helper_port
+        self.trace = trace
+        self.clients: dict[str, MixerClient] = {}
+        self.server: asyncio.Server | None = None
+        self.helper_server: asyncio.Server | None = None
+        self.network_id = network_id or uuid.uuid4().hex
+        self.process_id = uuid.uuid4().hex
+        self._meter_pulse_counter = 0
+
     def __init__(self, state: StateTree, hw_router: HardwareRouter | None,
                  host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
                  helper_port: int = DEFAULT_HELPER_PORT,
@@ -712,7 +727,7 @@ class MixerDaemon:
                  sessions_dir=None, software_only: bool = False,
                  presets_dir=None, factory_presets=None,
                  catalogue=None, startup_binding: DeviceBinding | None = None):
-        self.state = state
+        self._init_protocol(state, host, port, helper_port, trace, network_id)
         # Plugin hosting is inert unless a backend is injected: without one,
         # effect-slot SETs and GETs go through the tree exactly as before
         self.plugins_enabled = (plugin_hosting or plugin_backend is not None
@@ -754,28 +769,15 @@ class MixerDaemon:
                                           lease_provider=plugin_transactions)
         self.helper_tree = helper_tree  # Separate tree for 4720 Mixer Helper
         self.hw_router = hw_router
-        self.host = host
-        self.port = port
-        self.helper_port = helper_port
-        self.trace = trace
-        self.clients: dict[str, MixerClient] = {}
-        self.server: asyncio.Server | None = None
-        self.helper_server: asyncio.Server | None = None
         self._metering = metering or NullMeter()
         self._meter_map: dict = {}   # (kind, ch, meter) → record ch
         self._meter_map_ids: tuple | None = None
         self._meter_cfg: dict = {}   # (kind, ch, send, meter) → (cap, gain)
         self._last_meter: dict[str, float | bool] = {}  # delta detection
 
-        # Generate unique IDs matching real mixer engine format (hex UUIDs)
-        import uuid
-        self.network_id = network_id or uuid.uuid4().hex
-        self.process_id = uuid.uuid4().hex
-
         self._init_fired = False  # Track if we've sent the init sequence
 
-        # MeterPulse counter and the subscribed meters (_meter_tick)
-        self._meter_pulse_counter = 0
+        # Subscribed meters (_meter_tick)
         self._meter_cache: list[dict] | None = None
         self._meter_cache_gen = 0
         self._meter_ticks = 0
@@ -1334,12 +1336,14 @@ class MixerDaemon:
         self._send_response(client, path, self.state.get_value(path))
         return False
 
-    async def start(self):
-        """Start TCP servers on both ports (runs forever)."""
+    async def _listen_engine(self):
         self.server = await asyncio.start_server(
             self._handle_text_client, self.host, self.port,
             reuse_address=True)
 
+    async def start(self):
+        """Start TCP servers on both ports (runs forever)."""
+        await self._listen_engine()
         self._events_attach()
         if self._hw_online:
             self._on_device_connected()
@@ -2984,7 +2988,8 @@ class MixerDaemon:
         finally:
             log.info("Disconnected: %s", client)
             client.closed = True
-            self.console.history.disconnect(client.id)
+            if self.console is not None:
+                self.console.history.disconnect(client.id)
             self.state.unsubscribe_all(client.id)
             self.state.unregister_callback(client.id)
             self.clients.pop(client.id, None)
@@ -4652,7 +4657,7 @@ def lookup_device(device_type: int, public_type: int | None = None
     return model, (candidate if candidate.exists() else None)
 
 
-def generate_device_map(slug: str) -> Path | None:
+def generate_device_map(slug: str, *, cache_dir=None) -> Path | None:
     """Generate (or reuse) the cached map for a model, via tools/gen-device-map.py.
 
     The map lives in $XDG_CACHE_HOME/open-apollo/device_maps (default
@@ -4667,7 +4672,7 @@ def generate_device_map(slug: str) -> Path | None:
             return None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        return Path(mod.ensure_cached(slug))
+        return Path(mod.ensure_cached(slug, cache_dir=cache_dir))
     except Exception as e:   # missing tools/, bad JSON, unwritable cache ...
         log.warning("Could not generate a device map for %s: %s", slug, e)
         return None
@@ -4806,6 +4811,173 @@ def make_backend(args):
     return HardwareBackend(args.device, safe_mode=args.safe_mode)
 
 
+class PanelObserver(MixerDaemon):
+    """The engine protocol over one driver's already-running panel cache."""
+
+    def __init__(self, source, port, scratch, *, trace=False):
+        from types import SimpleNamespace
+        from panel_readback import PROFILES
+
+        profile = PROFILES.get(source.model)
+        if profile is None:
+            raise ValueError(f"unsupported panel source: {source.model}")
+        desc = load_descriptor(source.model)
+        device_map = generate_device_map(source.model, cache_dir=scratch)
+        if not desc or device_map is None:
+            raise ValueError(f"cannot generate {source.model} map")
+        state = StateTree()
+        state.load_device_map(device_map)
+        # Skip MixerDaemon's session restore, driver, command and hosting setup.
+        self._init_protocol(state, "127.0.0.1", port, 0, trace)
+        self.console = self.helper_tree = self.hw_router = None
+        self.plugin_remote_enabled = self._hw_online = False
+        self.source = source
+        self._writers = set()
+        self._closing = False
+
+        # Resolve roles from the generated map before dropping default values.
+        # This disconnected router supplies topology only. Never wire on_set.
+        self.topology = HardwareRouter(SimpleNamespace(connected=False), state,
+                                       model=ModelInfo.from_descriptor(source.model, desc))
+        self.topology.set_model_data(desc)
+        self.profile = profile(self.topology, state, desc)
+        self._metering = ReadbackMeter(tuple(self.profile.meters.values()))
+        self.panel_meters = {}
+        for channel, (base, lane) in enumerate(self.profile.meters.items()):
+            for name, field in (("MeterLevel", 0), ("MeterPeakLevel", 1), ("MeterClip", 2), ("Clip", 2)):
+                path = f"{base}/{name}"
+                if state.get_prop_dict(path) is not None:
+                    self.panel_meters[path] = (channel, lane[0], field)
+
+        for path in ("/initialized", "/initialized_percent", "/initialized_status",
+                     "/Sleep", "/devices/0/DeviceOnline"):
+            state.add_runtime_property(path, RUNTIME_PROPERTIES[path])
+        for path in state.all_paths():
+            prop = state.get_prop_dict(path)
+            prop["readonly"] = True
+            prop.pop("default", None)
+            name = path.rsplit("/", 1)[-1]
+            if name in ("Type", "Name", "DeviceName", "DeviceTypeID"):
+                continue
+            if name == "IOType" and not prop.get("values"):
+                continue
+            prop["value"] = None
+        state.add_runtime_property("/devices/0/PanelReadOnly",
+                                   {"type": "bool", "value": True, "readonly": True})
+        self._reported = set()
+        self._publish("/devices/0/DeviceOnline", False)
+        self._publish("/initialized", False)
+        self._publish("/Sleep", False)
+
+    def _publish(self, path, value):
+        # Bypass both session edits and the normal readback persistence path.
+        prop = self.state.get_prop_dict(path)
+        if prop is None:
+            raise ValueError(f"panel path missing from device map: {path}")
+        if prop.get("value") != value:
+            prop["value"] = value
+            self.state._notify_subscribers(path + "/value", value)
+
+    def _dispatch_cmd(self, client, cmd):
+        # Console opens read-only connections with this harmless socket hint.
+        if cmd.verb == "set" and cmd.path == "/Sleep" and isinstance(cmd.value, bool):
+            if cmd.raw_params:
+                self._send_response(client, cmd.path, False, cmd.raw_params)
+            return
+        if cmd.verb not in ("get", "subscribe", "unsubscribe", "json"):
+            self._send_engine_error(client, cmd.path, "Panel is read-only", cmd.raw_params)
+            return
+        # The normal GET handler treats a null value as a missing path.
+        if (cmd.verb == "get" and cmd.path.endswith("/value")
+                and self.state.get_prop_dict(cmd.path) is not None
+                and self.state.get_value(cmd.path) is None):
+            self._send_response(client, cmd.path, None, cmd.raw_params)
+            return
+        super()._dispatch_cmd(client, cmd)
+
+    def _subscribe_single(self, client, path, raw_params=None):
+        super()._subscribe_single(client, path, raw_params)
+        # Text subscriptions normally skip null leaves. An unavailable meter
+        # still has a reading to send and a subscriber to keep for recovery.
+        if (not client.ubjson and path.removesuffix("/value") in self._reported
+                and self.state.get_value(path) is None):
+            self._send_response(client, path, None, raw_params)
+
+    def refresh_panel(self):
+        try:
+            sample = self.source.poll()
+        except (OSError, ValueError):
+            self._publish("/devices/0/DeviceOnline", False)
+            raise
+        if sample is None:
+            return False
+        values, packed = sample
+        readings = self.profile.readbacks(values)
+        words, unavailable = self.profile.meter_frame(packed)
+        self._metering.feed(words, unavailable=unavailable)
+        for path, (channel, word, field) in self.panel_meters.items():
+            readings[path] = (None if word in unavailable else
+                              self._metering.get_channel_meter(channel)[field])
+        for path in readings.keys() - self._reported:
+            prop = self.state.get_prop_dict(path)
+            if prop is None:
+                raise ValueError(f"panel path missing from device map: {path}")
+            prop["panel_readback"] = True
+        self._reported.update(readings)
+        for path in self._reported:
+            self._publish(path, readings.get(path))
+        self._publish("/devices/0/DeviceOnline", True)
+        self._meter_pulse_counter += 1
+        self._publish("/MeterPulse", self._meter_pulse_counter)
+        return True
+
+    async def _handle_text_client(self, reader, writer):
+        if self._closing:
+            writer.transport.abort()
+            return
+        # Keep writers until wait_closed returns, even after client removal.
+        self._writers.add(writer)
+        try:
+            await super()._handle_text_client(reader, writer)
+        finally:
+            self._writers.discard(writer)
+
+    async def start(self):
+        try:
+            while not self.refresh_panel():
+                await asyncio.sleep(.05)
+            self._publish("/initialized_percent", 100.0)
+            self._publish("/initialized_status", "")
+            self._publish("/initialized", True)
+            await self._listen_engine()
+            log.info("Read-only panel listening on %s:%d", self.host, self.port)
+            while self.server.is_serving():
+                await asyncio.sleep(.05)
+                self.refresh_panel()
+        finally:
+            self._closing = True
+            self._publish("/devices/0/DeviceOnline", False)
+            if self.server:
+                self.server.close()
+            # Give the offline push a chance to drain, then bound shutdown
+            # even if a paused client has filled its receive buffer.
+            for writer in self._writers:
+                writer.close()
+            if self._writers:
+                await asyncio.sleep(.05)
+                for writer in self._writers:
+                    writer.transport.abort()
+
+
+def observe_panel(card, port, trace=False):
+    import tempfile
+    from panel_readback import Panel
+
+    with tempfile.TemporaryDirectory(prefix="oa-observer-") as tmp:
+        observer = PanelObserver(Panel(card), port, Path(tmp), trace=trace)
+    asyncio.run(observer.start())
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="UA Mixer Engine daemon for Linux",
@@ -4824,7 +4996,7 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
 """)
     parser.add_argument("--device-map", "-m", type=Path,
                         help="Path to device map JSON")
-    parser.add_argument("--host", default=DEFAULT_HOST,
+    parser.add_argument("--host",
                         help=f"Bind address (default: {DEFAULT_HOST})")
     parser.add_argument("--port", "-p", type=int, default=None,
                         help=f"Mixer Engine TCP port (default: {DEFAULT_PORT} "
@@ -4847,6 +5019,9 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
                              "/dev/ua_apollo*). One daemon serves one Apollo: "
                              "run one instance per device")
     hardware_mode = parser.add_mutually_exclusive_group()
+    hardware_mode.add_argument("--observe-panel", type=int, metavar="CARD",
+                               help="Read the cached Twin MkII DUO panel on ALSA card CARD "
+                                    "and serve read-only Console clients on loopback")
     hardware_mode.add_argument("--no-hardware", action="store_true",
                                help="Software-only mode (no hardware writes)")
     hardware_mode.add_argument("--require-hardware", action="store_true",
@@ -4936,6 +5111,25 @@ helper 4820 (and WS 4821 with --ws) with its own state file; pass
     parser.add_argument("--factory-presets-dir", type=Path,
                         help="Read-only factory .fxp/.uadchannel directory")
     args = parser.parse_args()
+    if args.observe_panel is not None:
+        allowed = {"observe_panel", "port", "host", "verbose", "trace",
+                   "no_helper", "no_ws", "no_bonjour", "no_ua_catalogue"}
+        for key, value in vars(args).items():
+            if key not in allowed and value != parser.get_default(key):
+                parser.error(f"--observe-panel cannot use --{key.replace('_', '-')}")
+        port = DEFAULT_PORT if args.port is None else args.port
+        if args.observe_panel < 0 or not 1 <= port <= 65535 or args.host not in (None, "127.0.0.1"):
+            parser.error("--observe-panel requires a nonnegative card number and 127.0.0.1 port 1-65535")
+        logging.basicConfig(level=logging.DEBUG if args.verbose or args.trace else logging.INFO)
+        try:
+            observe_panel(args.observe_panel, port, args.trace)
+        except KeyboardInterrupt:
+            pass
+        except (OSError, ValueError) as exc:
+            parser.exit(1, f"Panel unavailable: {exc}\n")
+        return
+    if args.host is None:
+        args.host = DEFAULT_HOST
     native_enabled = bool(args.native_plugin_provider or args.native_plugin_bundles)
     if args.emulator_workers < 0:
         parser.error("--emulator-workers must be 0 or more")

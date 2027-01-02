@@ -13,11 +13,13 @@ Examples:
     oa-daemon-client.py watch /devices/0/inputs/0/FaderLevel/value
     oa-daemon-client.py --port 4710 panel --meters --watch
 
-panel reads cached mixer state. Defaults, saved settings and software meters
-(including placeholder levels) cannot confirm hardware state or signal.
+panel reads cached mixer state or a fresh read-only hardware report from a
+panel observer. Defaults, saved settings and software meters (including
+placeholder levels) cannot confirm hardware state or signal.
 --device selects a tree index within the chosen daemon, independently of
 --port. JSON prints a snapshot followed by changed paths only with --watch.
-A null value means unknown.
+A null value means unavailable. The Twin MkII observer reports the stored
+MIC/LINE choice and MIC flags separately from its Hi-Z jack sensor.
 
 The daemon speaks NUL-terminated messages: commands are text
 ("set <path> <value>"), replies and pushes are JSON {"path":..., "data":...}.
@@ -149,6 +151,12 @@ INPUT = ("IOType", "Stereo", "SelectedOnFront")
 PREAMP = ("Gain", "48V", "Pad", "LowCut", "Phase", "HiZ")
 OUTPUT = ("CRMonitorLevel", "Mute", "DimOn", "MixToMono", "SelectedOnFront")
 METER = ("MeterLevel", "MeterPeakLevel", "MeterClip", "Clip")
+PANEL_DEVICE = ("FrontPanelFocus", "AltMonSelection", "DirectMonitor")
+PANEL_INPUT = ("DirectMonitor",)
+PANEL_PREAMP = ("GainTapered",)
+PANEL_OUTPUT = ("CRMonitorLevelTapered",)
+PANEL_TIMEOUT = 1.0
+PANEL_PULSE = "/MeterPulse/value"
 
 
 def indexed(node, group):
@@ -161,48 +169,140 @@ def panel_value(value):
     return None if isinstance(value, float) and not math.isfinite(value) else value
 
 
-def panel_values(tree, base, meters):
-    """Extract only the controls present on this device, including linked partners."""
+def panel_read_only(tree):
+    props = tree.get("properties", {})
+    if "PanelReadOnly" not in props:
+        return False
+    marker = props["PanelReadOnly"]
+    if not isinstance(marker, dict) or type(marker.get("value")) is not bool:
+        raise ValueError("invalid PanelReadOnly marker")
+    return marker["value"]
+
+
+def check_panel_online(tree):
+    if tree.get("properties", {}).get("DeviceOnline", {}).get("value") is not True:
+        raise ValueError("panel device offline")
+
+
+def panel_values(tree, base, meters, *, root=None):
+    """Extract this device's cached controls or its marked hardware readings."""
+    observer = panel_read_only(tree)
     values = {}
 
     def add(node, prefix, keys):
         props = node.get("properties", {})
         for key in keys:
-            if key in props:
-                values[f"{prefix}/{key}/value"] = panel_value(props[key].get("value"))
+            if key not in props:
+                continue
+            prop = props[key]
+            if observer:
+                marker = prop.get("panel_readback", False)
+                if type(marker) is not bool:
+                    raise ValueError(f"invalid panel_readback marker at {prefix}/{key}")
+                if not marker:
+                    continue
+            values[f"{prefix}/{key}/value"] = panel_value(prop.get("value"))
+
+    if observer:
+        check_panel_online(tree)
+        if root is not None:
+            add(root, "", ("TalkbackOn",))
+        add(tree, base, PANEL_DEVICE)
 
     for kind in ("inputs", "outputs"):
         for index, row in indexed(tree, kind):
             path = f"{base}/{kind}/{index}"
             if kind == "inputs":
                 preamps = [(i, pre) for i, pre in indexed(row, "preamps")
-                           if "Gain" in pre.get("properties", {})]
-                if not preamps:
+                           if observer or "Gain" in pre.get("properties", {})]
+                if not observer and not preamps:
                     continue
-                add(row, path, ("Name",) + INPUT)
+                add(row, path, INPUT + PANEL_INPUT if observer else ("Name",) + INPUT)
                 for i, pre in preamps:
-                    add(pre, f"{path}/preamps/{i}", PREAMP)
+                    add(pre, f"{path}/preamps/{i}", PREAMP + PANEL_PREAMP if observer else PREAMP)
             else:
-                if "CRMonitorLevel" not in row.get("properties", {}):
+                if not observer and "CRMonitorLevel" not in row.get("properties", {}):
                     continue
-                add(row, path, ("Name",) + OUTPUT)
+                add(row, path, OUTPUT + PANEL_OUTPUT if observer else ("Name",) + OUTPUT)
             if meters:
                 for lane, meter in indexed(row, "meters"):
                     # Stock maps include unused surround slots. Show only
                     # the first pair, by index, without assuming live audio.
-                    if lane in ("0", "1"):
+                    if observer or lane in ("0", "1"):
                         add(meter, f"{path}/meters/{lane}", METER)
     if not values:
-        raise ValueError("no preamps or monitor outputs")
-    add(tree, base, ("DeviceOnline", "Name"))
+        raise ValueError("no panel readbacks" if observer else "no preamps or monitor outputs")
+    if not observer:
+        add(tree, base, ("DeviceOnline", "Name"))
     return values
 
 
+def watch_panel_readback(conn, args, index, keys, display):
+    """Prove pulse progress, then re-read values and their current metadata together."""
+    base = f"/devices/{index}"
+    online = f"{base}/DeviceOnline/value"
+    conn.sock.settimeout(args.timeout)
+    conn.send(f"subscribe {online}")
+    conn.send(f"subscribe {PANEL_PULSE}")
+    timeout = min(args.timeout, PANEL_TIMEOUT)
+    target = "/?recursive=1&propfilter=" + ",".join((*keys, "MeterPulse", "TalkbackOn"))
+    pulse = None
+    before = None
+    while True:
+        for msg in conn.messages(None, timeout):
+            if not isinstance(msg, dict):
+                continue
+            path = msg.get("path")
+            if path == online and ("error" in msg or msg.get("data") is not True):
+                raise ValueError("panel device offline")
+            if path != PANEL_PULSE:
+                continue
+            tick = msg.get("data")
+            if "error" in msg or type(tick) is not int or tick < 0:
+                raise ValueError("invalid panel heartbeat")
+            if pulse is None:
+                pulse = tick
+            elif tick < pulse:
+                raise ValueError("panel heartbeat restarted")
+            elif tick > pulse:
+                break
+        else:
+            raise ValueError("panel heartbeat stopped or daemon disconnected")
+
+        msg = request(conn, "get", target, timeout)
+        if msg is None:
+            return 1
+        if "error" in msg:
+            print(show(msg), file=sys.stderr)
+            return 1
+        root = msg["data"]
+        tree = root["children"]["devices"]["children"][index]
+        if not panel_read_only(tree):
+            raise ValueError("read-only panel marker disappeared")
+        pulse = root["properties"]["MeterPulse"]["value"]
+        if type(pulse) is not int or pulse < tick:
+            raise ValueError("invalid panel snapshot heartbeat")
+        values = panel_values(tree, base, args.meters, root=root)
+        if before is None:
+            display("snapshot", values)
+            if not args.watch:
+                return 0
+        else:
+            changes = {path: value for path, value in values.items()
+                       if path not in before or type(value) is not type(before[path]) or value != before[path]}
+            changes.update(dict.fromkeys(path for path in before if path not in values))
+            if changes:
+                display("changes", changes)
+        before = values
+
+
 def cmd_panel(conn: Conn, args) -> int:
-    keys = ("DeviceOnline", "Name") + INPUT + PREAMP + OUTPUT
+    keys = ("DeviceOnline", "Name", "PanelReadOnly") + INPUT + PREAMP + OUTPUT
+    keys += PANEL_DEVICE + PANEL_INPUT + PANEL_PREAMP + PANEL_OUTPUT
     if args.meters:
         keys += METER
-    target = "/devices?recursive=1&propfilter=" + ",".join(dict.fromkeys(keys))
+    keys = tuple(dict.fromkeys(keys))
+    target = "/devices?recursive=1&propfilter=" + ",".join(keys)
     msg = request(conn, "get", target, args.timeout)
     if msg is None:
         return 1
@@ -219,26 +319,41 @@ def cmd_panel(conn: Conn, args) -> int:
         if not index.isascii() or not index.isdecimal() or index not in devices:
             raise ValueError("device index absent from mixer tree")
         base = f"/devices/{index}"
-        values = panel_values(devices[index], base, args.meters)
+        tree = devices[index]
+        observer = panel_read_only(tree)
+        if observer:
+            check_panel_online(tree)
+        else:
+            values = panel_values(tree, base, args.meters)
     except (AttributeError, KeyError, TypeError, ValueError) as e:
         print(f"invalid panel map ({e})", file=sys.stderr)
         return 1
 
     def display(event, data):
         if args.json:
-            print(json.dumps({"device": index, "source": "daemon-cache",
-                              "hardware_observed": None, event: data},
+            print(json.dumps({"device": index,
+                              "source": "panel-readback" if observer else "daemon-cache",
+                              "hardware_observed": True if observer else None, event: data},
                              allow_nan=False), flush=True)
             return
         if event == "snapshot":
-            print(f"{base}  Cached mixer values (hardware observation unknown)")
+            title = ("Read-only hardware panel" if observer else
+                     "Cached mixer values (hardware observation unknown)")
+            print(f"{base}  {title}")
         rows = {}
         for path, value in data.items():
             parent, key, _ = path.rsplit("/", 2)
             shown = "?" if value is None else json.dumps(value, allow_nan=False)
             rows.setdefault(parent, []).append(f"{key}={shown}")
         for parent, items in rows.items():
-            print(parent, *items, flush=True)
+            print(parent or "/", *items, flush=True)
+
+    if observer:
+        try:
+            return watch_panel_readback(conn, args, index, keys, display)
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
+            print(f"invalid panel readback ({e})", file=sys.stderr)
+            return 1
 
     display("snapshot", values)
     if not args.watch:
@@ -282,11 +397,11 @@ def main(argv=None) -> int:
     w.add_argument("paths", nargs="+")
     w.add_argument("--for", dest="duration", type=float, default=None,
                    metavar="SECONDS", help="stop after this long")
-    panel = sub.add_parser("panel", help="show cached preamp and monitor settings",
-                          description="Cached mixer values. Hardware observation is unknown.")
+    panel = sub.add_parser("panel", help="show preamp and monitor settings",
+                          description="Show cached mixer values or fresh observer readback.")
     panel.add_argument("--device", help="device index in this daemon's tree")
     panel.add_argument("--json", action="store_true", help="emit one JSON object per line")
-    panel.add_argument("--meters", action="store_true", help="include cached meter lanes 0 and 1")
+    panel.add_argument("--meters", action="store_true", help="include meter readings")
     panel.add_argument("--watch", action="store_true", help="print changes until Ctrl-C")
     args = p.parse_args(argv)
     if not 1 <= args.port <= 65535:

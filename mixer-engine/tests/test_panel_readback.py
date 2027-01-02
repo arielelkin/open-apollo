@@ -1,0 +1,227 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Cold DUO panel fixtures. All device paths point inside tmp_path."""
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import panel_readback as panel
+from hardware import HardwareRouter
+from model_features import load_descriptor
+from state_tree import StateTree
+from ua_mixer_daemon import descriptor_model, generate_device_map
+
+
+# Shared observer fixtures replace "41" to advance both generation and
+# the previous readback request in this simulated 100 ms sequence.
+TEXT = """headphone_focus\tunset
+selected_input\t1
+altmon_select\t0
+low_noise\t0
+temperature_raw\t0
+analog_board_id\t0
+readback generation 41
+panel sample_ns 4100000000
+direct monitor off
+monitor raw 0 mute 0 dim 0 mono 1
+headphone raw 44 talk 0
+meter words 80004000 04000200
+switches 1 pad 1 lowcut 0 phase 0 link 1
+input 1 line 0 phantom 1 gain 38 hiz1 0
+switches 2 pad 0 lowcut 1 phase 1 link 0
+input 2 line 1 phantom 0 gain 39 hiz1 0
+"""
+
+
+@pytest.fixture
+def source(tmp_path, monkeypatch):
+    clock = SimpleNamespace(CLOCK_BOOTTIME=panel.time.CLOCK_BOOTTIME, now=4_500_000_000)
+
+    def clock_gettime_ns(clock_id):
+        assert clock_id == clock.CLOCK_BOOTTIME
+        return clock.now
+
+    clock.clock_gettime_ns = clock_gettime_ns
+    monkeypatch.setattr(panel, "time", clock)
+    address = "0000:01:00.0"
+    device = tmp_path / address
+    device.mkdir()
+    for name, value in (("vendor", "0x1a00"), ("device", "0x0002"),
+                        ("subsystem_vendor", "0x1a00"), ("subsystem_device", "0x000d")):
+        (device / name).write_text(value + "\n")
+    driver = tmp_path / "ua_apollo"
+    driver.mkdir()
+    (device / "driver").symlink_to(driver)
+    card = tmp_path / "card4"
+    card.mkdir()
+    (card / "device").symlink_to(device)
+    bdf = tmp_path / "mkii_duplex_bdf"
+    bdf.write_text(address + "\n")
+    monkeypatch.setattr(panel, "PARAMETER", bdf)
+    monkeypatch.setattr(panel, "ASOUND", tmp_path)
+    monkeypatch.setattr(panel, "SOUND", tmp_path)
+    (card / "mixer_state").write_text(TEXT)
+    return panel.Panel(4)
+
+
+def test_progress(source):
+    source.path.write_text("no mixer readback yet\n")
+    assert source.poll() is None
+    source.path.write_text(TEXT)
+    assert source.poll() is None
+    assert source.poll() is None and source.sample_ns == 4_100_000_000
+    source.path.write_text(TEXT.replace("41", "43"))
+    values, lanes = source.poll()
+    assert values["direct_monitor"] == "off"
+    assert lanes == (0x80004000, 0x04000200)
+    source.path.write_text(TEXT)
+    with pytest.raises(ValueError, match="restarted"):
+        source.poll()
+
+
+def test_busy_observer_accepts_fresh_progress(source):
+    assert source.poll() is None
+    panel.time.now += 2_000_000_000
+    source.path.write_text(TEXT.replace("41", "64"))
+    assert source.poll() == panel.decode(TEXT)[1:]
+
+
+@pytest.mark.parametrize("generation", ["41", "42"])
+def test_old_previous_request_expires_even_after_a_new_drain(source, generation):
+    assert source.poll() is None
+    source.path.write_text(TEXT.replace("41", generation))
+    panel.time.now = int(generation) * 100_000_000 + 1_000_000_000
+    with pytest.raises(ValueError, match="stale"):
+        source.poll()
+
+
+def test_subsecond_delay(source):
+    assert source.poll() is None
+    source.path.write_text(TEXT.replace("41", "42"))
+    panel.time.now = 5_199_999_999
+    assert source.poll() is not None
+
+
+@pytest.mark.parametrize("stamp", [
+    "0", "04000000000", "4000000000", "4100000000", "4500000001", "18446744073709551616",
+    "4200000000\npanel sample_ns 4300000000",
+])
+def test_invalid_or_nonadvancing_request(source, stamp):
+    assert source.poll() is None
+    source.path.write_text(TEXT.replace("generation 41", "generation 42").replace("4100000000", stamp))
+    with pytest.raises(ValueError):
+        source.poll()
+
+
+def test_timestamp_alone_cannot_refresh_generation(source):
+    assert source.poll() is None
+    source.path.write_text(TEXT.replace("4100000000", "4200000000"))
+    with pytest.raises(ValueError, match="without a new generation"):
+        source.poll()
+
+
+def test_legacy_replay_has_no_live_timestamp(source):
+    old = TEXT.replace("panel sample_ns 4100000000\n", "")
+    assert panel.decode(old) == panel.decode(TEXT)
+    source.path.write_text(old)
+    with pytest.raises(ValueError, match="sample_ns missing"):
+        source.poll()
+
+
+UNTIMED = TEXT.replace("generation 41", "generation 1").replace("4100000000", "0")
+
+
+@pytest.mark.parametrize("pending", ["no mixer readback yet\n", UNTIMED])
+def test_startup_wait_is_bounded(source, pending):
+    source.path.write_text(pending)
+    assert source.poll() is None
+    panel.time.now += 1_000_000_000
+    with pytest.raises(ValueError, match="stalled"):
+        source.poll()
+
+
+def test_first_generation_can_be_untimed(source):
+    source.path.write_text(UNTIMED)
+    assert source.poll() is None
+    source.path.write_text(TEXT.replace("generation 41", "generation 2"))
+    assert source.poll() is not None
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("vendor", "0xffff"), ("device", "0x0001"),
+    ("subsystem_vendor", "0x0000"), ("subsystem_device", "0x000e"),
+])
+def test_wrong_card(source, field, bad):
+    (source.device / field).write_text(bad)
+    with pytest.raises(ValueError, match="PCI identity"):
+        panel.Panel(4)
+
+
+def test_replacement_during_read(source, monkeypatch):
+    assert source.poll() is None
+    original = Path.read_text
+
+    def replace(path, *args, **kwargs):
+        result = original(path, *args, **kwargs)
+        if path == source.path:
+            path.rename(path.with_name("old"))
+            path.write_text(TEXT)
+        return result
+
+    source.path.write_text(TEXT.replace("41", "42"))
+    monkeypatch.setattr(Path, "read_text", replace)
+    with pytest.raises(ValueError, match="replaced"):
+        source.poll()
+
+
+def test_binding(source):
+    panel.PARAMETER.write_text("0000:01:00.1")
+    with pytest.raises(ValueError, match="changed"):
+        source.poll()
+    panel.PARAMETER.write_text(source.bdf)
+    (source.device / "driver").unlink()
+    (source.device / "driver").symlink_to(source.path.parent)
+    with pytest.raises(ValueError, match="changed"):
+        source.poll()
+
+
+@pytest.mark.parametrize("before,after", [
+    ("41", "0"), ("41", "18446744073709551616"),
+    ("41", "41\nreadback generation bad"), ("link 1", "link 1\n switches 1 invalid"),
+    ("direct monitor off", "direct monitor on"), ("mute 0", "mute 2"),
+    ("selected_input\t1", "selected_input\t2"), ("gain 38", "gain 9"),
+    ("gain 39 hiz1 0", "gain 39 hiz1 1"), ("raw 44", "raw 193"),
+    ("80004000", "8000400"), ("input 2", "input 3"),
+    ("41", "41\ninvalid mixer readback"),
+])
+def test_invalid_snapshot(before, after):
+    with pytest.raises(ValueError):
+        panel.decode(TEXT.replace(before, after))
+
+
+def test_physical_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    slug = panel.Panel.model
+    desc = load_descriptor(slug)
+    state = StateTree()
+    state.load_device_map(generate_device_map(slug))
+    topology = HardwareRouter(SimpleNamespace(connected=False), state, model=descriptor_model(slug))
+    profile = panel.PROFILES[slug](topology, state, desc)
+    _, sample, packed = panel.decode(TEXT.replace("monitor off", "monitor unknown"))
+    readings = profile.readbacks(sample)
+    assert all(state.get_prop_dict(path) is not None for path in readings)
+    left, right = profile.inputs
+    assert readings[left + "/Stereo"] is True and readings[right + "/Stereo"] is False
+    assert readings[left + "/preamps/0/48V"] is True
+    assert readings[left + "/preamps/0/HiZ"] is False
+    assert right + "/preamps/0/HiZ" not in readings
+    assert readings[left + "/IOType"] == "Mic" and readings[right + "/IOType"] == "Line"
+    assert readings[right + "/SelectedOnFront"] is True
+    assert readings[right + "/DirectMonitor"] == "unknown"
+    assert readings[profile.mon + "/CRMonitorLevel"] == -96.0
+    assert readings[profile.mon + "/Mute"] is False
+    assert readings[profile.hp + "/CRMonitorLevel"] == -74.0
+    assert profile.meter_frame((0xffffffff, 0xf0000000))[1] == {8, 18}
+    assert profile.meter_frame(packed)[1] == set()
+    assert list(profile.meters) == [left + "/meters/0", right + "/meters/0",
+                                    profile.mon + "/meters/0", profile.mon + "/meters/1"]

@@ -187,7 +187,7 @@ def test_query_parameters_and_custom_tags(client, verb):
     assert srv.commands == [" ".join(command)]
 
 
-def dispatch(client, monkeypatch, daemon, *args, helper=False):
+def dispatch(client, monkeypatch, daemon, *args, helper=False, after_send=None):
     """Loop the CLI through the daemon parser, _dispatch_cmd and text encoder."""
     from test_plugin_lifecycle import Writer
     from ua_mixer_daemon import MixerClient
@@ -195,10 +195,18 @@ def dispatch(client, monkeypatch, daemon, *args, helper=False):
     writer = Writer()
     peer = MixerClient(None, writer, ubjson=helper)
     sock = MagicMock()
+    if after_send is not None:
+        from protocol import encode_response_bytes
+
+        daemon.state.register_callback(
+            peer.id, lambda path, value: peer.send(encode_response_bytes(path, value)))
 
     def send(frame):
         assert frame.endswith(b"\0")
-        daemon._dispatch(peer, frame[:-1].decode())
+        command = frame[:-1].decode()
+        daemon._dispatch(peer, command)
+        if after_send is not None:
+            after_send(command)
 
     sock.sendall.side_effect = send
     sock.recv.side_effect = lambda size: writer.frames.pop(0) if writer.frames else b""
@@ -361,3 +369,125 @@ def test_panel_watch_resets_snapshot_timeout(client, monkeypatch):
     subscribe = next(i for i, call in enumerate(calls)
                      if call[0] == "sendall" and call.args[0].startswith(b"subscribe "))
     assert calls[subscribe - 1][0] == "settimeout" and calls[subscribe - 1].args == (2,)
+
+
+@pytest.fixture
+def observer(tmp_path):
+    from panel_readback import decode
+    from test_panel_readback import TEXT
+    from ua_mixer_daemon import PanelObserver
+
+    source = SimpleNamespace(model="apollo-twin-mkii")
+    source.sample = decode(TEXT.replace("80004000", "f0000000"))[1:]
+    source.poll = lambda: source.sample
+    daemon = PanelObserver(source, 0, tmp_path)
+    assert daemon.refresh_panel()
+    return daemon
+
+
+def test_observer_panel_reports_only_fresh_marked_values(client, monkeypatch, capsys, observer):
+    def progress(command):
+        if command == "subscribe /MeterPulse/value":
+            observer.refresh_panel()
+
+    # A default in the map and an unmarked meter must stay out of the report.
+    monitor = "/devices/0/outputs/4"
+    observer.state.get_prop_dict(monitor + "/meters/2/MeterLevel").update(value=-14.0)
+    hiz = "/devices/0/inputs/0/preamps/0/HiZ"
+    observer.state.get_prop_dict(hiz).update(value=True, panel_readback=False)
+    assert dispatch(client, monkeypatch, observer, "panel", "--meters", "--json",
+                    after_send=progress) == 0
+    event = json.loads(capsys.readouterr().out)
+    assert event["source"] == "panel-readback" and event["hardware_observed"] is True
+    values = event["snapshot"]
+    assert values["/TalkbackOn/value"] is False
+    assert values["/devices/0/AltMonSelection/value"] == 0
+    assert values["/devices/0/DirectMonitor/value"] == "off"
+    assert values["/devices/0/FrontPanelFocus/value"] == "input2"
+    assert values["/devices/0/inputs/1/SelectedOnFront/value"] is True
+    assert values["/devices/0/inputs/1/DirectMonitor/value"] == "off"
+    assert values["/devices/0/inputs/1/IOType/value"] == "Line"
+    assert values["/devices/0/inputs/0/preamps/0/48V/value"] is True
+    assert values["/devices/0/inputs/0/meters/0/MeterLevel/value"] is None
+    assert values[monitor + "/CRMonitorLevel/value"] == -96.0
+    assert values[monitor + "/MixToMono/value"] is True
+    assert values[monitor + "/meters/0/MeterLevel/value"] < 0
+    assert values["/devices/0/outputs/5/CRMonitorLevel/value"] == -74.0
+    assert values["/devices/0/outputs/5/SelectedOnFront/value"] is False
+    assert monitor + "/meters/2/MeterLevel/value" not in values
+    assert hiz + "/value" not in values
+    assert not any(path.endswith("/Name/value") for path in values)
+
+
+@pytest.mark.parametrize("stale", ["no progress", "offline", "missing marker", "bad marker",
+                                   "bad readback marker", "restarted"])
+def test_observer_panel_rejects_unconfirmed_readback(client, monkeypatch, capsys, observer, stale):
+    def progress(command):
+        if command != "subscribe /MeterPulse/value":
+            return
+        if stale == "no progress":
+            return
+        observer.refresh_panel()
+        if stale == "offline":
+            observer._publish("/devices/0/DeviceOnline", False)
+        elif stale == "missing marker":
+            observer.state.get_prop_dict("/devices/0/PanelReadOnly").pop("value")
+        elif stale == "bad marker":
+            observer.state.get_prop_dict("/devices/0/PanelReadOnly")["value"] = "true"
+        elif stale == "bad readback marker":
+            observer.state.get_prop_dict("/devices/0/DirectMonitor")["panel_readback"] = 1
+        else:
+            observer._publish("/MeterPulse", 0)
+
+    assert dispatch(client, monkeypatch, observer, "panel", "--json", after_send=progress) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert "panel readback" in output.err
+
+
+@pytest.mark.parametrize("name,value", [("PanelReadOnly", 1), ("DeviceOnline", 1),
+                                        ("DeviceOnline", False)])
+def test_observer_panel_rejects_bad_device_status_before_subscribing(
+        client, monkeypatch, capsys, observer, name, value):
+    observer.state.get_prop_dict("/devices/0/" + name)["value"] = value
+    commands = []
+    assert dispatch(client, monkeypatch, observer, "panel", "--json",
+                    after_send=commands.append) == 1
+    assert len(commands) == 1 and commands[0].startswith("get /devices?")
+    output = capsys.readouterr()
+    assert not output.out
+    assert "invalid panel map" in output.err
+
+
+def test_observer_panel_watch_rechecks_markers_and_omits_meters_by_default(
+        client, monkeypatch, capsys, observer):
+    route = "/devices/0/DirectMonitor"
+    hp = "/devices/0/outputs/5/CRMonitorLevel"
+    updates = 0
+
+    def progress(command):
+        nonlocal updates
+        if command == "subscribe /MeterPulse/value":
+            observer.refresh_panel()
+        elif command.startswith("get /?"):
+            updates += 1
+            if updates == 1:
+                observer.source.sample[0]["hp1_level_raw"] = 60
+                observer.refresh_panel()
+                observer.state.get_prop_dict(route).update(value="on", panel_readback=False)
+
+    assert dispatch(client, monkeypatch, observer, "panel", "--watch", "--json",
+                    after_send=progress) == 1
+    result = capsys.readouterr()
+    snapshot, update = map(json.loads, result.out.splitlines())
+    assert snapshot["snapshot"][route + "/value"] == "off"
+    assert "/meters/" not in result.out
+    assert update["changes"] == {route + "/value": None, hp + "/value": -66.0}
+    assert "heartbeat stopped or daemon disconnected" in result.err
+
+
+def test_observer_panel_edit_is_refused(client, monkeypatch, capsys, observer):
+    path = "/devices/0/outputs/5/CRMonitorLevel/value"
+    assert dispatch(client, monkeypatch, observer, "set", path, "-4") == 1
+    assert "read-only" in capsys.readouterr().out
+    assert observer.state.get_value(path) == -74.0
