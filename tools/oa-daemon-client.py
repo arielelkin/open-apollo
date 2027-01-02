@@ -8,7 +8,7 @@
     oa-daemon-client.py get --chain SLOT_PATH  inspect a live native input insert
     oa-daemon-client.py set --if-chain ID SLOT_PATH NAME  add to an empty slot or remove with ''
     oa-daemon-client.py watch [--for SECONDS] PATH...   subscribe, print pushes
-    oa-daemon-client.py --engine-socket /absolute/engine.sock panel [--mute | --set-output FIELD VALUE | --watch] [--json]
+    oa-daemon-client.py --engine-socket /absolute/engine.sock panel [--mute | --set-output FIELD VALUE | --set-gain CHANNEL DB | --watch] [--json]
     oa-daemon-client.py panel [--device INDEX] [--meters] [--watch] [--json]
 
 Examples:
@@ -29,6 +29,8 @@ On the private engine socket, --mute requests MON mute. HP remains live.
 With output controls enabled, use --set-output level (MON) or hp (headphone)
 with an absolute dB value from -96 to 0 in half-dB steps, or use mute,
 dim or mono with on or off.
+With preamp gain controls enabled, use --set-gain CHANNEL DB with an absolute
+gain from 10 to 65 dB in whole-dB steps on the channel's current source.
 
 The daemon speaks NUL-terminated messages: commands are text
 ("set <path> <value>"), replies and pushes are JSON {"path":..., "data":...}.
@@ -102,12 +104,12 @@ class Conn:
                     continue
                 if self.engine:
                     msg = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
-                    # Only level receipts require a canonical decimal spelling.
+                    # Float edit receipts require a canonical decimal spelling.
                     # Ordinary tree readbacks are JSON numbers.
                     if (isinstance(msg, dict) and type(msg.get("data")) is float
                             and isinstance(msg.get("parameters"), dict) and "if_panel" in msg["parameters"]
                             and json.loads(raw, parse_float=str)["data"] != show(msg["data"])):
-                        raise ValueError("noncanonical engine level receipt")
+                        raise ValueError("noncanonical engine float receipt")
                     yield msg
                     continue
                 text = raw.decode("utf-8", errors="replace")
@@ -368,6 +370,7 @@ PANEL_OUTPUT = ("CRMonitorLevelTapered",)
 PANEL_TIMEOUT = 1.0
 PANEL_PULSE = "/MeterPulse/value"
 OUTPUT_GRANT = " outputs level mute hp dim mono"
+MIXER_GRANT = " mixer level mute hp dim mono"
 OUTPUT_FIELDS = {
     "level": ("MON level", "Monitor", "CRMonitorLevel", "float"),
     "hp": ("Headphone level", "Headphone", "CRMonitorLevel", "float"),
@@ -547,13 +550,23 @@ def watch_panel_readback(conn, args, index, keys, display):
 
 def engine_actions(tree):
     # Check every row before indexed() can skip an alias of a guarded role.
-    actions = {}
-    for index, row in tree["children"]["outputs"]["children"].items():
-        if not re.fullmatch(r"0|[1-9][0-9]*", index):
-            raise ValueError("invalid output index")
-        for name, prop in row.get("properties", {}).items():
+    outputs = tree["children"]["outputs"]["children"]
+    if any(not re.fullmatch(r"0|[1-9][0-9]*", index) for index in outputs):
+        raise ValueError("invalid output index")
+    # Check every returned action tag, including aliases outside the expected
+    # preamp paths.
+    def marked(node, prefix):
+        for name, prop in node.get("properties", {}).items():
             if "panel_action" in prop:
-                actions[f"/devices/0/outputs/{index}/{name}/value"] = prop["panel_action"]
+                yield (*prefix, name), prop["panel_action"]
+        for name, child in node.get("children", {}).items():
+            yield from marked(child, (*prefix, name))
+
+    actions = {}
+    for path, action in marked(tree, ()):
+        if any(not part or "/" in part for part in path):
+            raise ValueError("invalid mixer action path")
+        actions["/devices/0/" + "/".join(path) + "/value"] = action
     return actions
 
 
@@ -592,23 +605,27 @@ def engine_remaining(args, *, dispatch=False, since=None):
 
 
 def cmd_engine_output(conn, args):
-    keys = ("DeviceOnline", "PanelReadOnly", "PanelControls", "IOType") + OUTPUT + PANEL_OUTPUT
+    keys = ("DeviceOnline", "PanelReadOnly", "PanelControls", "IOType", "Gain", "HiZ")
+    keys += PANEL_PREAMP + OUTPUT + PANEL_OUTPUT
     snapshots = panel_snapshots(conn, args, "0", keys, single_device=True)
-    key = "mute" if args.mute else args.set_output[0]
-    label = OUTPUT_FIELDS[key][0]
+    key = args.panel_key
+    label = f"Input {key[4:]} gain" if args.set_gain else OUTPUT_FIELDS[key][0]
     result = "unavailable"
     observed = {}
     try:
         snapshot = next(snapshots)
         tree, values, started = snapshot
-        target = True if args.mute else args.output_target
+        target = True if args.mute else args.panel_target
         mute_only = "panel_mute_only" in tree["properties"]["PanelControls"]
         if mute_only:
             if not args.mute:
                 raise ValueError("output controls unavailable")
             nonce, path, before = mute_snapshot(tree, values)
         else:
-            nonce, readings = output_snapshot(snapshot)
+            offer = output_snapshot(snapshot)
+            nonce, readings, _, eligible_gains = offer
+            if args.set_gain and key not in eligible_gains:
+                raise ValueError("no current offer for the requested preamp")
             path, before = readings[key]
         if not nonce or before == target:
             raise ValueError("no current offer or already at the requested setting")
@@ -638,7 +655,7 @@ def cmd_engine_output(conn, args):
                     or type(reply["data"]) is not type(target) or show(reply["data"]) != show(target)):
                 raise ValueError("mismatched receipt")
             if not mute_only:
-                current = confirm_output(snapshots, readings, key, target, successor)
+                current = confirm_output(snapshots, offer, key, target, successor)
                 engine_remaining(args)
                 observed[path] = current
             result = "confirmed"
@@ -653,6 +670,50 @@ def output_level(db):
     return float(db) or 0.0  # Canonicalize signed zero.
 
 
+def gain_db(db, *, allow_zero=False):
+    if type(db) in (int, float):
+        if allow_zero and db == 0:
+            return 0.0
+        if 10 <= db <= 65 and int(db) == db:
+            return float(db)
+    raise ValueError("expected a gain from 10 to 65 dB in whole-dB steps")
+
+
+def gain_snapshot(tree, values, eligible):
+    readings, actions, sources = {}, {}, {}
+    for index, row in tree["children"]["inputs"]["children"].items():
+        io = row.get("properties", {}).get("IOType", {})
+        preamps = row.get("children", {}).get("preamps", {}).get("children", {})
+        observed = {pre_index for pre_index, preamp in preamps.items()
+                    if any(preamp.get("properties", {}).get(name, {}).get("panel_readback")
+                           for name in ("Gain", "GainTapered"))}
+        if not observed and not io.get("panel_readback"):
+            continue
+        if observed - {"0"} or not re.fullmatch(r"0|[1-9][0-9]*", index):
+            raise ValueError("invalid physical preamp path")
+        key = f"gain{int(index) + 1}"
+        base = f"/devices/0/inputs/{index}"
+        path = base + "/preamps/0/Gain/value"
+        prop = preamps.get("0", {}).get("properties", {}).get("Gain", {})
+        source = values.get(base + "/IOType/value")
+        if (prop.get("type") != "float" or prop.get("readonly") is not True or path not in values
+                or io.get("type") != "string" or io.get("readonly") is not True
+                or source not in ("Line", "Mic")):
+            raise ValueError("missing marked physical preamp readback")
+        sense = preamps.get("0", {}).get("properties", {}).get("HiZ", {})
+        if key in eligible and sense.get("panel_readback") and (
+                sense.get("type") != "bool" or sense.get("readonly") is not True
+                or values.get(base + "/preamps/0/HiZ/value") is not False):
+            raise ValueError("unconfirmed preamp source")
+        actions[path] = key
+        sources[key] = source
+        readings[key] = (path, gain_db(values[path], allow_zero=source == "Line" or key not in eligible))
+    offered = sorted(readings.keys() & set(eligible), key=lambda key: int(key[4:]))
+    if not actions or list(eligible) != offered:
+        raise ValueError("invalid mixer gain offer")
+    return readings, actions, sources
+
+
 def output_snapshot(snapshot):
     tree, values, _ = snapshot
     grant = tree["properties"]["PanelControls"]
@@ -660,8 +721,12 @@ def output_snapshot(snapshot):
             or grant.get("type") != "string"
             or grant.get("panel_backend") != "engine-v1"
             or grant.get("panel_control") is not True or grant.get("readonly") is not True
-            or not re.fullmatch(r"(?:[0-9a-f]{32}" + OUTPUT_GRANT + r")?", grant["value"])):
+            or not re.fullmatch(r"(?:[0-9a-f]{32}(?:" + OUTPUT_GRANT + "|" + MIXER_GRANT
+                                + r"(?: gain[1-9][0-9]*)*))?", grant["value"])):
         raise ValueError("invalid output offer")
+    nonce, _, offer = grant["value"].partition(" ")
+    profile, *keys = offer.split(" ")
+    mixer = profile == "mixer"
 
     outputs = {}
     marked_levels = set()
@@ -693,18 +758,27 @@ def output_snapshot(snapshot):
         if kind == "bool" and type(value) is not bool:
             raise ValueError(f"invalid {role} {name} readback")
         readings[key] = (path, output_level(value) if kind == "float" else value)
-    if actions != {path: key for key, (path, _) in readings.items()}:
+    expected_actions = {path: key for key, (path, _) in readings.items()}
+    sources = None
+    eligible_gains = ()
+    if mixer:
+        eligible_gains = tuple(keys[len(OUTPUT_FIELDS):])
+        gains, gain_actions, sources = gain_snapshot(tree, values, eligible_gains)
+        readings.update(gains)
+        expected_actions.update(gain_actions)
+    if actions != expected_actions:
         raise ValueError("invalid engine output actions")
-    return grant["value"].partition(" ")[0], readings
+    return nonce, readings, sources, eligible_gains
 
 
-def confirm_output(snapshots, before, key, target, successor):
-    # The receipt is not a measurement. Re-read all five paths, then
+def confirm_output(snapshots, offer, key, target, successor):
+    # The receipt is not a measurement. Re-read all measured paths, then
     # require the same grant and readings across a later pulse.
+    _, before, sources, eligible_gains = offer
     expected = before.copy()
     expected[key] = (before[key][0], target)
     confirmation = output_snapshot(next(snapshots))
-    if (confirmation != (successor, expected)
+    if (confirmation != (successor, expected, sources, eligible_gains)
             or output_snapshot(next(snapshots)) != confirmation):
         raise ValueError("output readback changed or did not match the receipt")
     return confirmation[1][key][1]
@@ -849,7 +923,7 @@ def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     # Capture the gesture before parsing or waiting for the engine connection.
     started_ns = (output_now_ns() if hasattr(time, "CLOCK_BOOTTIME")
-                  and ("--mute" in argv or "--set-output" in argv) else None)
+                  and any(option in argv for option in ("--mute", "--set-output", "--set-gain")) else None)
     p = argparse.ArgumentParser(
         allow_abbrev=False, description="open-apollo mixer daemon client (set / get / watch / panel)")
     p.add_argument("--engine-socket", action="append", metavar="PATH",
@@ -891,22 +965,24 @@ def main(argv=None) -> int:
                         help="request MON mute on the engine socket (HP stays live)")
     action.add_argument("--set-output", action="append", nargs=2, metavar=("FIELD", "VALUE"),
                         help="use engine socket to set level or hp in half-dB steps, or mute, dim or mono on/off")
+    action.add_argument("--set-gain", action="append", nargs=2, metavar=("CHANNEL", "DB"),
+                        help="set the numbered input on its current source from 10 to 65 dB in whole-dB steps")
     args = p.parse_args(argv)
-    args.engine_edit = args.verb == "panel" and bool(args.mute or args.set_output)
+    args.engine_edit = args.verb == "panel" and bool(args.mute or args.set_output or args.set_gain)
     if args.engine_socket is not None:
         if (len(args.engine_socket) != 1 or not os.path.isabs(args.engine_socket[0])
                 or args.host is not None or args.port is not None or args.verb != "panel"
                 or args.device is not None
                 or args.meters or args.mute > 1 or (args.engine_edit and args.watch)):
-            p.error("expected --engine-socket PATH panel [--mute | --set-output FIELD VALUE | --watch] "
-                    "[--json] with one absolute path")
+            p.error("expected --engine-socket PATH panel "
+                    "[--mute | --set-output FIELD VALUE | --set-gain CHANNEL DB | --watch] [--json]")
         if (not sys.platform.startswith("linux") or not hasattr(time, "CLOCK_BOOTTIME")
                 or not hasattr(socket, "SO_PEERCRED")):
             p.error("--engine-socket requires Linux with CLOCK_BOOTTIME and SO_PEERCRED")
         args.engine_socket = args.engine_socket[0]
     else:
         if args.engine_edit:
-            p.error("--mute and --set-output require --engine-socket")
+            p.error("--mute, --set-output and --set-gain require --engine-socket")
         if args.host is None:
             args.host = os.environ.get("OA_DAEMON_HOST", "127.0.0.1")
         if args.port is None:
@@ -916,6 +992,21 @@ def main(argv=None) -> int:
                 p.error("expected an integer OA_DAEMON_PORT")
     if args.timeout is None:
         args.timeout = OUTPUT_WINDOW_NS / 1e9 if args.engine_edit else 1.0
+    if args.verb == "panel":
+        args.panel_key = "mute"
+    if args.verb == "panel" and args.set_gain:
+        if len(args.set_gain) != 1:
+            p.error("expected a single --set-gain action")
+        channel, value = args.set_gain[0]
+        if not re.fullmatch(r"[1-9][0-9]*", channel):
+            p.error("expected a positive channel number")
+        if not re.fullmatch(r"[1-6][0-9](?:\.0+)?", value):
+            p.error("expected a gain from 10 to 65 dB in whole-dB steps")
+        try:
+            args.panel_target = gain_db(float(value))
+        except ValueError as e:
+            p.error(str(e))
+        args.panel_key = "gain" + channel
     if args.verb == "panel" and args.set_output:
         if len(args.set_output) != 1:
             p.error("expected a single --set-output action")
@@ -923,17 +1014,18 @@ def main(argv=None) -> int:
         key, value = args.set_output
         if key not in OUTPUT_FIELDS:
             p.error("expected one of level, hp, mute, dim or mono")
+        args.panel_key = key
         if OUTPUT_FIELDS[key][3] == "float":
             try:
                 if not re.fullmatch(r"-?[0-9]{1,2}(?:\.[05]0*)?", value):
                     raise ValueError("expected a level from -96 to 0 dB in half-dB steps")
-                args.output_target = output_level(float(value))
+                args.panel_target = output_level(float(value))
             except ValueError as e:
                 p.error(str(e))
         else:
             if value not in ("on", "off"):
                 p.error("expected on or off")
-            args.output_target = value == "on"
+            args.panel_target = value == "on"
     if args.port is not None and not 1 <= args.port <= 65535:
         p.error("expected a port from 1 to 65535")
     if not math.isfinite(args.timeout) or args.timeout <= 0:

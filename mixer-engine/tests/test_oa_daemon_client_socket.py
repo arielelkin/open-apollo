@@ -219,6 +219,7 @@ def test_engine_checks_socket_before_sending(client, local, monkeypatch, bad):
     ["panel", "--mute-on", "/x"], ["panel", "--output", "/x", "mute", "on"],
     ["panel", "--mute-o", "/x"], ["panel", "--out", "/x", "mute", "on"],
     ["panel", "--set-output", "level", "-1"],
+    ["panel", "--set-gain", "1", "37"],
     ["panel", "--mute"], ["--engine", "/x", "panel"], ["--engine-socket", "relative", "panel"],
     *[["--engine-socket", "/x", *tail] for tail in [
         ["--engine-socket", "/x", "panel"], ["--host", "localhost", "panel"],
@@ -238,6 +239,13 @@ def test_engine_checks_socket_before_sending(client, local, monkeypatch, bad):
         ["panel", "--set-output", "hp", "-96.5"],
         ["panel", "--set-output", "level", "-1.25"],
         ["panel", "--set-output", "gain", "on"],
+        ["panel", "--set-gain", "1", "37", "--set-gain", "2", "38"],
+        ["panel", "--set-gain", "1", "37", "--mute"],
+        ["panel", "--set-gain", "1", "37", "--set-output", "dim", "on"],
+        ["panel", "--set-gain", "1", "37", "--watch"],
+        ["panel", "--set-gain", "01", "37"], ["panel", "--set-gain", "0", "37"],
+        ["panel", "--set-gain", "1", "0.0"], ["panel", "--set-gain", "1", "66"],
+        ["panel", "--set-gain", "1", "37.5"], ["panel", "--set-gain", "1", "3.7e1"],
         ["set", PATH + "?if_panel=" + NONCE, "true"], ["get", PATH], ["watch", PATH],
     ]],
 ])
@@ -270,8 +278,9 @@ def outputs(session, observer):
     return grant
 
 
-def test_engine_set_output_requires_full_offer(session, capsys):
-    code, commands = session("--set-output", "mute", "on")
+@pytest.mark.parametrize("options", [("--set-output", "mute", "on"), ("--set-gain", "1", "37")])
+def test_engine_edit_requires_full_offer(session, capsys, options):
+    code, commands = session(*options)
     assert code == 1 and not any(c.startswith("set ") for c in commands)
     assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
 
@@ -434,3 +443,192 @@ def test_engine_level_receipt_requires_canonical_decimal(client, number):
     conn.buf = json.dumps(receipt).replace("-6.0", number).encode() + client.NUL
     with pytest.raises(ValueError, match="noncanonical"):
         next(conn.messages(None))
+
+
+MIXER = " mixer level mute hp dim mono"
+GAIN_PATHS = [f"/devices/0/inputs/{i}/preamps/0/Gain/value" for i in (0, 1)]
+
+
+@pytest.fixture
+def gains(outputs, observer):
+    outputs["value"] = NONCE + MIXER + " gain1 gain2"
+    for i, path in enumerate(GAIN_PATHS, 1):
+        observer.state.get_prop_dict(path).update(panel_action=f"gain{i}", value=30 + i)
+    return outputs
+
+
+@pytest.mark.parametrize("options,eligible,path,before,target", [
+    (("--set-gain", "1", "37"), " gain1 gain2", GAIN_PATHS[0], 38, 37.0),
+    (("--set-gain", "2", "10.00"), " gain2", GAIN_PATHS[1], 0, 10.0),
+    (("--set-gain", "4", "65"), " gain1 gain2 gain4", GAIN_PATHS[1].replace("inputs/1", "inputs/3"), 37, 65.0),
+    (("--mute",), "", PATH, False, True),
+    (("--set-output", "hp", "-13.5"), "", ACTIONS["hp"], -74.0, -13.5),
+])
+def test_engine_mixer_edits(session, gains, observer, capsys, options, eligible, path, before, target):
+    state = observer.state
+    offer = MIXER + eligible
+    gains["value"] = NONCE + offer
+    if "gain4" in eligible:
+        rows = state.root["children"]["devices"]["children"]["0"]["children"]["inputs"]["children"]
+        rows["3"] = deepcopy(rows["1"])
+        state.get_prop_dict(path)["panel_action"] = "gain4"
+    prop = state.get_prop_dict(path)
+    prop["value"] = before
+    if "gain1" not in eligible:
+        state.get_prop_dict(GAIN_PATHS[0])["value"] = 0  # Ineligible Mic readback.
+    expected = json.dumps(before if type(before) is bool else float(before))
+    params = dict(PARAMS, expected=expected, next_panel=NEXT)
+
+    def pulse():
+        tick = state.get_prop_dict("/MeterPulse")
+        tick["value"] += 1
+        return [dict(path="/MeterPulse/value", data=tick["value"])]
+
+    def applied():
+        prop["value"] = int(target) if type(target) is float and target.is_integer() else target
+        gains["value"] = NEXT + offer
+        return [dict(path=path, data=target), dict(path=path, data=target, parameters=params), *pulse()]
+
+    code, commands = session(*options, receipt=applied, after_get=lambda tag: pulse() if tag == 3 else [])
+    assert code == 0
+    assert commands[3] == (f"set {path}?if_panel={NONCE}&expected={expected}"
+                           f"&until_ns=125000000000&func_id=2 {json.dumps(target)}")
+    assert [c.split("&func_id=")[-1] for c in commands[4:]] == ["3", "4"]
+    assert json.loads(capsys.readouterr().out) == dict(device="0", result="confirmed", snapshot={path: target})
+
+
+@pytest.mark.parametrize("path,update", [
+    ("PanelControls", {"value": NONCE + MIXER}),
+    ("PanelControls", {"value": NONCE + MIXER + " gain2"}),
+    ("PanelControls", {"value": NONCE + MIXER + " gain2 gain1"}),
+    ("PanelControls", {"value": NONCE + MIXER + " gain1 gain1"}),
+    ("PanelControls", {"value": NONCE + MIXER + " gain1 gain3"}),
+    ("PanelControls", {"value": NONCE + MIXER + " gain01"}),
+    ("PanelControls", {"value": NONCE + OUTPUTS + " gain1"}),
+    ("PanelControls", {"panel_backend": "twin-mkii-gains-v1"}),
+    ("PanelControls", {"panel_mute_only": False}),
+    ("PanelControls", {"panel_control": False}),
+    (GAIN_PATHS[0], {"value": 0}),   # Zero can only be an offered Line baseline.
+    (GAIN_PATHS[0], {"value": 37}),  # Same as the target.
+    (GAIN_PATHS[0], {"value": 37.1}),
+    (GAIN_PATHS[0], {"type": "int"}),
+    (GAIN_PATHS[0], {"readonly": False}),
+    (GAIN_PATHS[0], {"panel_readback": False}),
+    (GAIN_PATHS[0], {"panel_action": "gain2"}),
+    (GAIN_PATHS[1], {"panel_action": None}),
+    ("inputs/0/preamps/0/GainTapered", {"panel_action": "gain1"}),
+    ("inputs/0/IOType", {"panel_readback": False}),
+    ("inputs/0/IOType", {"value": "HiZ"}),
+    ("inputs/0/preamps/0/HiZ", {"panel_readback": True, "value": True}),
+    ("inputs/0/preamps/0/HiZ", {"panel_readback": True, "value": None}),
+])
+def test_engine_mixer_requires_current_consent(session, gains, observer, capsys, path, update):
+    if not path.startswith("/"):
+        path = "/devices/0/" + path
+    observer.state.get_prop_dict(path).update(update)
+    code, commands = session("--set-gain", "1", "37")
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("alias", ["00", "alias"])
+def test_engine_mixer_rejects_input_alias(session, gains, observer, capsys, alias):
+    rows = observer.state.root["children"]["devices"]["children"]["0"]["children"]["inputs"]["children"]
+    rows[alias] = deepcopy(rows["0"])
+    code, commands = session("--set-gain", "1", "37")
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+def test_engine_mixer_requires_consent_tags_without_eligible_gains(session, gains, observer, capsys):
+    gains["value"] = NONCE + MIXER
+    del observer.state.get_prop_dict(GAIN_PATHS[1])["panel_action"]
+    code, commands = session("--mute")
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("markers", ["missing Gain", "missing both tags", "IOType only", "GainTapered only"])
+def test_engine_mixer_requires_complete_ineligible_gain_metadata(session, gains, observer, capsys, markers):
+    state = observer.state
+    gains["value"] = NONCE + MIXER + " gain1"
+    if markers == "missing Gain":
+        rows = state.root["children"]["devices"]["children"]["0"]["children"]["inputs"]["children"]
+        del rows["1"]["children"]["preamps"]["children"]["0"]["properties"]["Gain"]
+    else:
+        prop = state.get_prop_dict(GAIN_PATHS[1])
+        del prop["panel_readback"]
+        del prop["panel_action"]
+        if markers == "IOType only":
+            state.get_prop_dict("/devices/0/inputs/1/preamps/0/GainTapered")["panel_readback"] = False
+        if markers == "GainTapered only":
+            state.get_prop_dict("/devices/0/inputs/1/IOType")["panel_readback"] = False
+    code, commands = session("--set-gain", "1", "37", receipt=lambda: [None])
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("db", [None, 66, 31.5])
+def test_engine_mixer_requires_measured_ineligible_gain(session, gains, observer, capsys, db):
+    gains["value"] = NONCE + MIXER + " gain1"
+    observer.state.get_prop_dict(GAIN_PATHS[1])["value"] = db
+    code, commands = session("--set-gain", "1", "37", receipt=lambda: [None])
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+def test_engine_mixer_tags_require_mixer_profile(session, gains, capsys):
+    gains["value"] = NONCE + OUTPUTS
+    code, commands = session("--mute")
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("number", ["37.00", "37e0", "37.00000000000000001"])
+def test_engine_gain_receipt_requires_canonical_decimal(client, number):
+    conn = client.Conn.__new__(client.Conn)
+    conn.engine = True
+    params = dict(PARAMS, expected="31.0", next_panel=NEXT)
+    receipt = dict(path=GAIN_PATHS[0], parameters=params, data=37.0)
+    conn.buf = json.dumps(receipt).replace("37.0", number).encode() + client.NUL
+    with pytest.raises(ValueError, match="noncanonical"):
+        next(conn.messages(None))
+
+
+@pytest.mark.parametrize("failure,result", [
+    ("stale", "declined"), ("integer receipt", "unknown"), ("lost eligibility", "unknown"),
+    ("changed source", "unknown"), ("ineligible movement", "unknown"), ("no newer pulse", "unknown"),
+])
+def test_engine_needs_current_gain_after_set(session, gains, observer, capsys, failure, result):
+    state = observer.state
+    path = GAIN_PATHS[0]
+    params = dict(PARAMS, expected="31.0")
+    if failure == "ineligible movement":
+        gains["value"] = NONCE + MIXER + " gain1"
+
+    def applied():
+        if failure == "stale":
+            return [dict(path=path, parameters=params, error="openapollo.panel_declined")]
+        value = 37 if failure == "integer receipt" else 37.0
+        state.get_prop_dict(path)["value"] = 37
+        state.get_prop_dict("/MeterPulse")["value"] = 2
+        offered = {"lost eligibility": " gain2", "ineligible movement": " gain1"}
+        gains["value"] = NEXT + MIXER + offered.get(failure, " gain1 gain2")
+        return [dict(path=path, data=value, parameters=dict(params, next_panel=NEXT)),
+                dict(path="/MeterPulse/value", data=2)]
+
+    def after_get(tag):
+        if tag != 3:
+            return []
+        if failure == "no newer pulse":
+            return [dict(path="/MeterPulse/value", data=2), None]
+        if failure == "changed source":
+            state.get_prop_dict("/devices/0/inputs/0/IOType")["value"] = "Line"
+        if failure == "ineligible movement":
+            state.get_prop_dict(GAIN_PATHS[1])["value"] = 33
+        state.get_prop_dict("/MeterPulse")["value"] = 3
+        return [dict(path="/MeterPulse/value", data=3)]
+
+    code, commands = session("--set-gain", "1", "37", receipt=applied, after_get=after_get)
+    assert code == 1 and sum(c.startswith("set ") for c in commands) == 1
+    assert json.loads(capsys.readouterr().out) == dict(device="0", result=result, snapshot={})
