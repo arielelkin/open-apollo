@@ -75,8 +75,10 @@ fn trace(panel: bool) -> Vec<String> {
         (Phase(0), Control::Preamp("phase".into()), "/devices/0/inputs/0"),
         (MicPad(0), Control::Preamp("pad".into()), "/devices/0/inputs/0"),
         (MicLine(0), Control::InputSource(0), "/devices/0/inputs/0"),
+        (Link(2), Control::Menu(rack::menu::MenuCmd::Link), "/devices/0/inputs/2"),
     ] {
         let id = if panel {
+            m.pump();
             let hit = m.surface_control(kind).unwrap();
             assert_eq!(PanelControl::from_surface_id(&hit), Some(kind));
             hit
@@ -95,7 +97,7 @@ fn trace(panel: bool) -> Vec<String> {
         }
     }
     let deadline = Instant::now() + Duration::from_secs(10);
-    while server.write_commands().len() < 30 {
+    while server.write_commands().len() < 33 {
         assert!(Instant::now() < deadline, "{:?}", server.write_commands());
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -113,6 +115,8 @@ fn bindings_require_both_write_gates_a_known_online_unit_and_a_current_capabilit
     let mut t = tree();
     let input = "/devices/0/inputs/1";
     t.set_value(&format!("{input}/preamps/0/HiZ"), Value::Null);
+    t.set_property("/devices/0/inputs/0/Stereo", Property::from_json(&json!({"value":false,"enabled":false})));
+    t.set_property("/devices/0/inputs/2/Stereo", Property::from_json(&json!({"value":true,"readonly":true})));
     t.set_property(&format!("{input}/Mute"), Property::from_json(&json!({"value":true,"readonly":true})));
     t.set_property("/devices/0/inputs/0/Mute", Property::from_json(&json!({"value":false,"read_only":true})));
     t.set_property("/devices/0/outputs/9/DimOn", Property::from_json(&json!({"value":false,"enabled":false})));
@@ -133,6 +137,71 @@ fn bindings_require_both_write_gates_a_known_online_unit_and_a_current_capabilit
     m.store_mut().apply([("/devices/0/DeviceTypeID".into(), "Unknown".into())]);
     assert!(m.surface_control(Mute).is_none());
     assert!(server.write_commands().is_empty());
+}
+
+#[test]
+fn link_requires_the_exact_pair_and_a_current_leader_hit() {
+    let mut t = tree();
+    t.set_value("/devices/0/inputs/1/IOType", Value::Null);
+    t.set_value("/devices/3/inputs/3/Active", false.into());
+    let server = MockEngine::start(t, MockOptions { withhold_echoes: true, ..MockOptions::default() }).unwrap();
+    let mut m = live(&server);
+    assert!(m.surface_control(Link(0)).is_none()); // next physical row is 2
+    let other = m.surface_control(Link(2)).unwrap();
+    m.select_panel_device(3);
+    assert!(m.surface_control(Link(1)).is_none());
+    m.apply(&Action::Tap(other));
+    let leader = "/devices/3/inputs/2/Stereo";
+    let stale = m.surface_control(Link(2)).unwrap();
+    m.apply(&Action::Tap(stale.clone()));
+    m.pump();
+    assert_eq!(m.surface_flag(leader), Some(false));
+    m.apply(&Action::Tap(stale));
+    assert_eq!(m.surface_flag(leader), Some(false));
+
+    refresh_other_input(&mut m);
+    let hit = m.surface_control(Link(0)).unwrap();
+    server.push("/devices/3/inputs/1/IOType", "Line");
+    refresh_other_input(&mut m);
+    m.apply(&Action::Tap(hit));
+    assert_eq!(m.surface_flag("/devices/3/inputs/0/Stereo"), Some(false));
+    assert!(m.surface_control(Link(0)).is_none());
+    server.push("/devices/3/inputs/1/IOType", "Mic");
+    refresh_other_input(&mut m);
+    m.apply(&Action::Tap(m.surface_control(Link(0)).unwrap()));
+    m.pump();
+    assert_eq!(m.surface_flag("/devices/3/inputs/0/Stereo"), Some(true));
+    assert_eq!(m.surface_flag("/devices/3/inputs/1/Stereo"), Some(false));
+    m.select_panel_device(0);
+    assert_eq!(m.surface_flag("/devices/0/inputs/2/Stereo"), Some(true));
+}
+
+#[test]
+fn linking_never_offers_to_copy_phantom_or_overwrite_a_live_instrument_or_unison() {
+    let server = MockEngine::start(tree(), MockOptions::default()).unwrap();
+    let mut m = live(&server);
+    for channel in [0, 1] {
+        let base = format!("/devices/0/inputs/{channel}/preamps/0");
+        for field in ["48V", "HiZ"] {
+            let path = format!("{base}/{field}");
+            let before = m.surface_control(Link(0)).unwrap();
+            for value in [Value::Bool(true), Value::Null] {
+                m.store_mut().apply([(path.clone(), value)]);
+                assert!(m.surface_control(Link(0)).is_none(), "{path}");
+            }
+            m.store_mut().apply([(path, false.into())]);
+            m.apply(&Action::Tap(before));
+            assert_eq!(m.surface_flag("/devices/0/inputs/0/Stereo"), Some(false));
+        }
+        let path = m.store().topology_for_device(0).unwrap().input(channel).unwrap()
+            .preamp.as_ref().unwrap().unison.effect_name();
+        m.store_mut().apply([(path.clone(), "Preamp".into())]);
+        assert!(m.surface_control(Link(0)).is_none());
+        m.store_mut().apply([(path, "".into())]);
+    }
+    // Unlink doesn't copy settings. Don't strand an existing stereo pair.
+    m.store_mut().apply([("/devices/0/inputs/2/preamps/0/48V".into(), true.into())]);
+    assert!(m.surface_control(Link(2)).is_some());
 }
 
 #[test]

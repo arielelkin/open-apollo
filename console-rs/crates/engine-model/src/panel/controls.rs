@@ -3,7 +3,7 @@
 //! reading. Only the freshly resolved rack target reaches MixerModel::apply.
 
 use super::{EngineMixer, InputStrip, PanelControl, Source, tapers};
-use rack::{Action, Control, ControlId, MixerModel};
+use rack::{Action, Control, ControlId, MixerModel, menu::MenuCmd};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -57,6 +57,7 @@ impl PanelControl {
             Control::MonitorDim => Dim,
             Control::MonitorMono => Mono,
             Control::Mute => InputMute(index),
+            Control::Menu(MenuCmd::Link) => Link(index),
             Control::InputSource(_) => MicLine(index),
             Control::Preamp(name) => match &**name {
                 "preamp_gain" => Gain(index),
@@ -255,7 +256,7 @@ impl EngineMixer {
                 };
                 (mon.index, mon.base.as_str(), control, path)
             }
-            InputMute(i) | Gain(i) | LowCut(i) | Phase(i) | MicPad(i) | MicLine(i) => {
+            InputMute(i) | Link(i) | Gain(i) | LowCut(i) | Phase(i) | MicPad(i) | MicLine(i) => {
                 let input = self.physical_preamps(device).find(|p| p.index == i)?;
                 let s = input.strip;
                 if !s.is_active || !s.enabled_by_user { return None; }
@@ -266,6 +267,38 @@ impl EngineMixer {
                 watch(&format!("{}/EnabledByUser", s.base));
                 if kind == InputMute(i) {
                     (i, s.base.as_str(), Control::Mute, s.mute())
+                } else if kind == Link(i) {
+                    // Both cards name the even leader. Resolve the actual next
+                    // physical input, never the next visible row. When folded,
+                    // its mixer strip is the leader even if its own Active is
+                    // false or its Stereo echo hasn't arrived.
+                    if i % 2 != 0 || s.index != i || !s.stereo_linkable { return None; }
+                    let right = self.physical_preamps(device).find(|p| p.index == i + 1)?;
+                    if !right.strip.is_active || !right.strip.enabled_by_user { return None; }
+                    for key in ["Stereo", "IOType", "Active", "EnabledByUser"] {
+                        watch(&format!("{}/{key}", right.base));
+                    }
+                    // The stock mixer copies the leader's preamp to its
+                    // partner on link. Never turn this button into a hidden
+                    // phantom, source or Unison change. Unlink copies nothing.
+                    if !linked {
+                        if !matches!(input.source.as_deref(), Some("MIC" | "LINE"))
+                            || right.source != input.source
+                            || self.surface_flag(&right.strip.stereo())? { return None; }
+                        for leg in [&input, &right] {
+                            let p = leg.strip.preamp.as_ref()?;
+                            if leg.phantom != Some(false) { return None; }
+                            let unison = p.unison.effect_name();
+                            if store.tree().has_property(&unison) && !self.str_at(&unison)?.is_empty() {
+                                return None;
+                            }
+                            for path in [p.phantom(), p.hi_z(), p.gain_db(), p.gain(), p.pad(),
+                                         p.low_cut(), p.phase(), unison] {
+                                watch(&path);
+                            }
+                        }
+                    }
+                    (i, s.base.as_str(), Control::Menu(MenuCmd::Link), s.stereo())
                 } else {
                     // There is no separate right-hand preamp action in rack.
                     // A leader action can affect both legs, so check both.
@@ -286,7 +319,7 @@ impl EngineMixer {
                     (i, s.base.as_str(), control, path)
                 }
             }
-            // No stock send, headphone level, phantom or unqualified link.
+            // No stock send, headphone level or phantom.
             _ => return None,
         };
         let meta = store.meta(&path)?;

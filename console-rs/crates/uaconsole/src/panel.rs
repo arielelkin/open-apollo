@@ -130,7 +130,7 @@ impl PendingTargets {
     pub(super) fn guarded(id: &rack::ControlId) -> bool {
         inserts::change_key(id).is_some()
             || PanelControl::is_peer_hit(id)
-            || matches!(PanelControl::from_surface_id(id), Some(PanelControl::Phantom(_)))
+            || matches!(PanelControl::from_surface_id(id), Some(PanelControl::Phantom(_) | PanelControl::Link(_)))
     }
 
     pub fn rebuilt(&mut self, before: &[rack::Hit], after: &[rack::Hit]) {
@@ -515,6 +515,21 @@ mod tests {
         assert!(!pending.needs_draw() && !pending.blocks(&rec[0].id));
         pending.rebuilt(&rec, &[hit("REC with another chain")]);
         assert!(pending.needs_draw());
+    }
+
+    #[test]
+    fn a_rebound_pair_needs_presentation_before_a_new_link_click() {
+        let button = |strip: &'static str| rack::Hit {
+            id: ControlId { strip: strip.into(), control: Control::Menu(rack::menu::MenuCmd::Link) },
+            rect: Rect::new(0., 0., 80., 24.), kind: rack::HitKind::Tap,
+        };
+        let before = [button("surface/0/old")];
+        let after = [button("surface/0/new")];
+        let mut pending = PendingTargets::default();
+        pending.rebuilt(&before, &after);
+        assert!(pending.blocks(&after[0].id));
+        pending.presented();
+        assert!(!pending.blocks(&after[0].id));
     }
 
     #[test]
