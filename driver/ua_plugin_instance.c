@@ -141,9 +141,11 @@ static int ua_inst_analog_restore(struct ua_device *ua, struct ua_plugin_inst *i
 	if (owns && !ret)
 		ret = ua_unison_restore(ua, in->epoch, &in->analog_base);
 	mutex_lock(&ua->lock);
-	if (owns && ret)
+	if (owns && !ret && !ua_instances_can_restore(ua, in->epoch, &in->analog_base))
+		ret = -ESTALE;
+	if (owns && ret && in->analog_owned)
 		ua_inst_analog_failed(ua, in, ret);
-	else if (owns) {
+	else if (owns && !ret) {
 		ua_unison_set_owned_locked(ua, in->synch, false);
 		in->analog_owned = false;
 	}
@@ -342,14 +344,16 @@ void ua_instances_teardown(struct ua_device *ua, const char *why)
 			 "plug-in host: %u instance(s) taken down (%s)\n", n, why);
 }
 
-/* Rebuild must not free the plain strip a pending/running insert will restore. */
+/* Keep the plain strip through placement, DSP stop and the final analog
+ * restore. A loaded instance can still be settling after it was unplaced.
+ */
 bool ua_instances_strips_busy(struct ua_device *ua)
 {
 	struct ua_plugin_inst *in;
 
 	lockdep_assert_held(&ua->lock);
 	list_for_each_entry(in, &ua->host->instances, node)
-		if (in->placed && in->strip_override && !in->lost)
+		if ((in->placed || in->loaded) && in->strip_override && !in->lost)
 			return true;
 	return false;
 }
@@ -960,17 +964,63 @@ unlock:
 	return ret;
 }
 
-/* host->mutex held; retain lane ownership until both fences complete. */
-static int ua_inst_retire(struct ua_device *ua, struct ua_plugin_inst *in)
+/* A failed clock change can retire the strip without changing the rate,
+ * file or even the host epoch. Check the original strip pass as well.
+ */
+static bool ua_inst_pass_live(struct ua_device *ua, const struct ua_plugin_inst *in,
+			      u64 epoch)
+{
+	u32 generation;
+
+	lockdep_assert_held(&ua->lock);
+	if (atomic_read(&ua->shutdown) || in->lost || !in->loaded ||
+	    in->epoch != epoch || ua->host->epoch != epoch ||
+	    !ua_plugin_dsp_admitted(ua, in->dsp))
+		return false;
+	if (!in->strip_override)
+		return true;
+	return !ua_strips_override_target(ua, in->dsp, in->synch, epoch, &generation, 0) &&
+	       generation == in->strip_generation;
+}
+
+/* An internal Unison write bypasses the ordinary analog conflict check.
+ * The owner of this exact baseline must still exist at each restore step.
+ */
+bool ua_instances_can_restore(struct ua_device *ua, u64 epoch,
+			      const struct ua_unison_image *base)
+{
+	struct ua_plugin_inst *in;
+
+	lockdep_assert_held(&ua->lock);
+	list_for_each_entry(in, &ua->host->instances, node)
+		if (&in->analog_base == base)
+			return in->analog_owned && ua_inst_pass_live(ua, in, epoch);
+	return false;
+}
+
+/* host->mutex held. An epoch of zero also permits forgetting a lost handle. */
+static int ua_inst_retire(struct ua_device *ua, struct ua_plugin_inst *in, u64 epoch)
 {
 	int ret;
+
 	mutex_lock(&ua->lock);
+	if (epoch && (!in->placed || !ua_inst_pass_live(ua, in, epoch))) {
+		mutex_unlock(&ua->lock);
+		return -ESTALE;
+	}
 	ret = ua_inst_unplace(ua, in, !in->lost, true);
-	mutex_unlock(&ua->lock);
+	/* Take the exact stop/release fence before dropping the device lock. */
 	if (ret > 0)
-		ret = ua_plugin_fence_wait(ua, in->dsp);
-	ret = ua_inst_analog_restore(ua, in, ret);
-	mutex_lock(&ua->lock);
+		ret = ua_plugin_fence_wait_locked(ua, in->dsp);
+	if (in->analog_owned) {
+		if (!ret && epoch && !ua_inst_pass_live(ua, in, epoch))
+			ret = -ESTALE;
+		mutex_unlock(&ua->lock);
+		ret = ua_inst_analog_restore(ua, in, ret);
+		mutex_lock(&ua->lock);
+	}
+	if (!ret && epoch && !ua_inst_pass_live(ua, in, epoch))
+		ret = -ESTALE;
 	list_del(&in->node);
 	ua->host->n_instances--;
 	ua_inst_free(ua, in);
@@ -978,7 +1028,7 @@ static int ua_inst_retire(struct ua_device *ua, struct ua_plugin_inst *in)
 	return ret;
 }
 
-static int ua_plugin_destroy(struct ua_device *ua, struct ua_file *uf, u32 handle)
+static int ua_plugin_destroy(struct ua_device *ua, struct ua_file *uf, u32 handle, u64 epoch)
 {
 	struct ua_plugin_host *h = ua->host;
 	struct ua_plugin_inst *in;
@@ -988,7 +1038,7 @@ static int ua_plugin_destroy(struct ua_device *ua, struct ua_file *uf, u32 handl
 	mutex_lock(&ua->lock);
 	in = ua_inst_find(h, uf, handle);
 	mutex_unlock(&ua->lock);
-	ret = in ? ua_inst_retire(ua, in) : -ENOENT;
+	ret = in ? ua_inst_retire(ua, in, epoch) : -ENOENT;
 	mutex_unlock(&h->mutex);
 	return ret;
 }
@@ -1003,7 +1053,7 @@ void ua_plugin_file_release(struct ua_file *uf)
 	mutex_lock(&h->mutex);
 	list_for_each_entry_safe (in, tmp, &h->instances, node) {
 		if (in->owner == uf)
-			ua_inst_retire(ua, in);
+			ua_inst_retire(ua, in, 0);
 	}
 	mutex_unlock(&h->mutex);
 }
@@ -1251,6 +1301,9 @@ static int ua_plugin_swap(struct ua_device *ua, struct ua_file *uf,
 			ret = ua_unison_drain(ua, req->epoch, NULL);
 			mutex_lock(&ua->lock);
 		}
+		if (!ret && (!ua_inst_pass_live(ua, from, req->epoch) ||
+			     !ua_inst_pass_live(ua, to, req->epoch)))
+			ret = -ESTALE;
 		if (!ret) {
 			if (from->analog_owned && !to->unison)
 				ua_unison_set_owned_locked(ua, from->synch, false);
@@ -1573,15 +1626,20 @@ long ua_plugin_ioctl_instance(struct ua_device *ua, struct ua_file *uf,
 		return -EINVAL;
 	}
 	if (req.struct_size != sizeof(req) ||
-	    req.epoch || req.license_state || req.license_word)
+	    req.license_state || req.license_word)
 		return -EINVAL;
 
 	switch (req.op) {
 	case UA_PLUGIN_INST_DESTROY:
 		if (req.flags || !req.handle)
 			return -EINVAL;
-		return ua_plugin_destroy(ua, uf, req.handle);
+		if (req.epoch && (req.render_id || req.dsp || req.n_resources ||
+				  req.n_private || req.resources || req.privates))
+			return -EINVAL;
+		return ua_plugin_destroy(ua, uf, req.handle, req.epoch);
 	case UA_PLUGIN_INST_CREATE:
+		if (req.epoch)
+			return -EINVAL;
 		break;
 	default:
 		return -EINVAL;

@@ -546,7 +546,7 @@ struct ua_dma_test {
  *     the same features word as before.
  */
 #define UA_ABI_MAJOR		1
-#define UA_ABI_MINOR		8
+#define UA_ABI_MINOR		9
 
 #define UA_FEAT_EVENTS		(1u << 0)  /* read()/poll() event channel */
 #define UA_FEAT_PUBLIC_TYPE	(1u << 1)  /* ua_device_info.public_type */
@@ -592,6 +592,8 @@ struct ua_dma_test {
 #define UA_FEAT2_PLUGIN_START_STAGED (1u << 8)
 /* CHAIN may begin with the Input Strip 0x83E and replace a Virtual input's strip. */
 #define UA_FEAT2_PLUGIN_VIRTUAL_INPUTS (1u << 9)
+/* DESTROY accepts a nonzero expected CREATE epoch (ABI 1.9). */
+#define UA_FEAT2_PLUGIN_DESTROY_EPOCH (1u << 10)
 
 struct ua_version {
 	__u32 abi_major;
@@ -1058,7 +1060,7 @@ struct ua_board_query {
  * UA_IOCTL_PLUGIN_INSTANCE: plug-in instances, owned by the open file that
  * created them.  Closing the file destroys them; so does the device going
  * away.  A reconnect, a rate change or a cold start ends them too: their
- * handle then fails with -ESTALE and DESTROY just forgets it.
+ * handle then fails with -ESTALE and a zero-epoch DESTROY just forgets it.
  *
  * UA_PLUGIN_INST_CREATE  in: render_id, dsp (UA_PLUGIN_DSP_ANY or an index),
  *   n_resources + resources (the plug-in's DSP modules by SHA-256),
@@ -1077,6 +1079,13 @@ struct ua_board_query {
  * UA_PLUGIN_INST_DESTROY  in: handle.  Releases what the instance placed:
  *   modules whose last user it was are released on the DSP, the memory goes
  *   back to the pools.
+ *   With UA_FEAT2_PLUGIN_DESTROY_EPOCH callers may supply the nonzero
+ *   CREATE epoch. All other unused fields must be zero. Success then
+ *   requires a live placement at entry, completion of its required DSP
+ *   and analog teardown and the same DSP and retained strip pass at
+ *   completion. An inactive instance need not issue a stop. A stale
+ *   placement returns -ESTALE. An error may come after teardown began.
+ *   Do not retry with epoch zero or infer that the old route is active.
  *
  * Errors: -EOPNOTSUPP (plugin_host=0), -EINVAL, -EACCES (the device does not
  * authorize the plug-in), -ENOENT (a module is not in the store), -ENOSPC
@@ -1240,7 +1249,7 @@ struct ua_plugin_instance {
 	__u32 n_private;	/* CREATE: 1..UA_PLUGIN_PRIV_MAX */
 	__u64 resources;	/* CREATE: user pointer */
 	__u64 privates;		/* CREATE: user pointer */
-	__u64 epoch;		/* CREATE: out; SERVICE: expected epoch */
+	__u64 epoch;		/* CREATE: out; SERVICE or checked DESTROY: expected epoch */
 	__u32 license_state;	/* out: UA_PLUGIN_LICENSE_* */
 	__u32 license_word;	/* out */
 	__u32 reserved[6];

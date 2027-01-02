@@ -69,7 +69,8 @@ int main(void)
 
 	assert(_IOC_NR(UA_IOCTL_GET_VERSION) == 0x04);
 	assert(_IOC_NR(UA_IOCTL_GET_PLUGIN_CAPS) == 0x07);
-	assert(UA_ABI_MAJOR == 1 && UA_ABI_MINOR == 8);
+	assert(UA_ABI_MAJOR == 1 && UA_ABI_MINOR == 9);
+	assert(UA_FEAT2_PLUGIN_DESTROY_EPOCH == (1u << 10));
 	assert(UA_FEAT_FEATURES2 == 1u << 31 && UA_FEAT2_PLUGIN_HOST == 1);
 	return 0;
 }
@@ -139,12 +140,15 @@ int main(void)
 	assert(ua_ioctl_get_version(&ua, 1) == 0);
 	base = out.features;
 	assert(!(base & UA_FEAT_FEATURES2) && out.reserved[0] == 0);
-	assert(out.abi_minor == 8);
+	assert(out.abi_minor == 9);
 	host = true;
 	assert(ua_ioctl_get_version(&ua, 1) == 0);
 	assert(out.features == (base | UA_FEAT_FEATURES2));
 	assert(out.reserved[0] == (UA_FEAT2_PLUGIN_HOST |
-	       UA_FEAT2_PLUGIN_MULTI_INPUT | UA_FEAT2_PLUGIN_STEREO | UA_FEAT2_PLUGIN_SWAP | UA_FEAT2_PLUGIN_CHAIN | UA_FEAT2_PLUGIN_DELAY | UA_FEAT2_PLUGIN_UNISON | UA_FEAT2_PLUGIN_ANALOG_LEASE | UA_FEAT2_PLUGIN_START_STAGED | UA_FEAT2_PLUGIN_VIRTUAL_INPUTS));
+	       UA_FEAT2_PLUGIN_MULTI_INPUT | UA_FEAT2_PLUGIN_STEREO | UA_FEAT2_PLUGIN_SWAP |
+	       UA_FEAT2_PLUGIN_CHAIN | UA_FEAT2_PLUGIN_DELAY | UA_FEAT2_PLUGIN_UNISON |
+	       UA_FEAT2_PLUGIN_ANALOG_LEASE | UA_FEAT2_PLUGIN_START_STAGED |
+	       UA_FEAT2_PLUGIN_VIRTUAL_INPUTS | UA_FEAT2_PLUGIN_DESTROY_EPOCH));
 	assert(UA_FEAT2_PLUGIN_MULTI_INPUT == 2 && UA_FEAT2_PLUGIN_STEREO == 4);
 	assert(!out.reserved[1] && !out.reserved[2] && !out.reserved[3]);
 	return 0;

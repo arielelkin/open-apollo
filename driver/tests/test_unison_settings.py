@@ -38,6 +38,12 @@ static bool ua_kind_allows(int kind,int option) { (void)kind;(void)option;return
 static u32 ua_read(struct ua_device *ua,int reg) { read_device=ua;(void)reg;return seq_read; }
 static bool ua_instances_analog_conflict(struct ua_device *ua,unsigned int i,u32 mask)
 { return !ua->host->analog_write && (blocked[i]&mask); }
+static bool lose_on_settle;
+static bool ua_instances_can_restore(struct ua_device *ua, u64 epoch, const struct ua_unison_image *base)
+{
+ assert(ua->lock.held);
+ return ua->host->epoch == epoch && !(blocked[3] & base->mask[3]);
+}
 static void ua_mixer_flush_settings(struct ua_device *ua)
 {
  if(!ua->mixer_dirty || seq_read!=ua->mixer_seq_wr) return;
@@ -63,7 +69,11 @@ static void ua_mixer_flush_settings(struct ua_device *ua)
 }
 static void msleep(unsigned int ms) {
  assert(read_device && !read_device->lock.held);
- if(ms==80) {restore_settles++;return;}
+ if(ms==80) {
+   restore_settles++;
+   if(lose_on_settle) blocked[3]=0x3fu<<16;
+   return;
+ }
  assert(ms==5);sleeps++;if(!stall) read_device->mixer_rb_generation++;
 }
 '''
@@ -193,6 +203,25 @@ int main(void) {
  assert((d.mixer_rb_data[3]>>22&63)==10);
  ua_unison_set_owned_locked(&d,0x00200002,false);
  assert(d.audio.preamp[2].gain==19);
+ return 0;
+}
+''')
+
+
+def test_restore_never_sends_deferred_gain_after_ownership_loss():
+    program(r'''
+int main(void) {
+ struct ua_plugin_host h={.epoch=7};
+ struct ua_device d={.host=&h,.mixer_ready=true,.mixer_rb_seen=true};
+ struct ua_unison_image base;
+ d.audio.num_preamps=4; d.mixer_rb_data[3]=10u<<16;
+ assert(ua_unison_capture_locked(&d,0x00200002,&base)==0);
+ emulate_preamp=true; lose_on_settle=true;
+ assert(ua_unison_restore(&d,7,&base)==-ESTALE);
+ assert(restore_settles==1 && custom_off_flush && !gain_flush && !partial_gain_writes);
+ assert(h.epoch==7 && !h.analog_write && (blocked[3]&base.mask[3]));
+ unsigned int sent=flushes;
+ assert(ua_unison_restore(&d,7,&base)==-ESTALE && flushes==sent);
  return 0;
 }
 ''')

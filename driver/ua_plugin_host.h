@@ -413,6 +413,7 @@ void ua_instances_dsp_gone(struct ua_device *ua, unsigned int dsp); /* ua->lock 
 void ua_plugin_file_release(struct ua_file *uf);	/* no lock */
 
 bool ua_instances_analog_conflict(struct ua_device *, unsigned int, u32);
+bool ua_instances_can_restore(struct ua_device *, u64, const struct ua_unison_image *);
 void ua_unison_set_owned_locked(struct ua_device *, u32, bool);
 int ua_unison_capture_locked(struct ua_device *, u32, struct ua_unison_image *);
 int ua_unison_apply_locked(struct ua_device *, const struct ua_unison_image *);

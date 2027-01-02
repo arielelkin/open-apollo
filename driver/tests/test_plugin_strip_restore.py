@@ -59,6 +59,15 @@ static long start(struct ua_file *f, u32 synch, unsigned int dsp,
     q->reserved[3] = (u64)p >> 32;
     return ua_plugin_ioctl_instance(&dev, f, (unsigned long)q);
 }
+static long checked_destroy(struct ua_file *f, const struct ua_plugin_instance *in)
+{
+    struct ua_plugin_instance q = {
+        .struct_size = sizeof(q), .op = UA_PLUGIN_INST_DESTROY,
+        .handle = in->handle, .epoch = in->epoch
+    };
+    assert(q.epoch);
+    return ua_plugin_ioctl_instance(&dev, f, (unsigned long)&q);
+}
 static void check_restore(unsigned int c)
 {
     unsigned int ring = 2; /* DSP 1 command ring */
@@ -81,6 +90,93 @@ static void check_restore(unsigned int c)
 
 def run(main):
     license.build_license(HELPERS + main, real_strips=True)
+
+
+def test_checked_destroy_requires_only_handle_and_create_epoch():
+    run(r'''
+int main(void)
+{
+    struct ua_plugin_instance q, bad;
+    struct ua_plugin_inst *in;
+    unsigned int sent, c;
+    setup_plain();
+    assert(start(&file_a, 0x00200000, 1, &q) == 0);
+    in = ua_inst_find(&host, &file_a, q.handle);
+    sent = nputs;
+    bad = (struct ua_plugin_instance) {
+        .struct_size = sizeof(bad), .op = UA_PLUGIN_INST_DESTROY,
+        .handle = q.handle, .epoch = q.epoch
+    };
+#define REJECT(field) do { \
+    bad.field = 1; \
+    assert(ua_plugin_ioctl_instance(&dev, &file_a, (unsigned long)&bad) == -EINVAL); \
+    bad.field = 0; \
+} while (0)
+    REJECT(flags); REJECT(render_id); REJECT(dsp);
+    REJECT(n_resources); REJECT(n_private); REJECT(resources); REJECT(privates);
+    REJECT(license_state); REJECT(license_word); REJECT(reserved[5]);
+#undef REJECT
+    assert(checked_destroy(&file_b, &q) == -ENOENT);
+    bad.handle++;
+    assert(checked_destroy(&file_a, &bad) == -ENOENT);
+    bad.handle = 0;
+    assert(checked_destroy(&file_a, &bad) == -EINVAL);
+    bad.handle = q.handle;
+    bad.epoch += 1ULL << 32;
+    assert(checked_destroy(&file_a, &bad) == -ESTALE);
+    host.epoch = bad.epoch;
+    assert(checked_destroy(&file_a, &q) == -ESTALE);
+    assert(checked_destroy(&file_a, &bad) == -ESTALE);
+    host.epoch = q.epoch;
+    plain->gen++;
+    assert(checked_destroy(&file_a, &q) == -ESTALE);
+    plain->gen--;
+    assert(nputs == sent && host.n_instances == 1 && !host.dsp[1].quarantined);
+    assert(ua_inst_find(&host, &file_a, q.handle) == in);
+    assert(in->loaded && in->placed && in->started && !in->lost);
+    c = dev.dsp[1].cmd.write_ptr;
+    assert(checked_destroy(&file_a, &q) == 0);
+    check_restore(c);
+    assert(host.dsp[1].releases == 2 && !host.n_instances && !host.fence[1]);
+    cleanup_plain();
+    return 0;
+}
+''')
+
+
+def test_checked_destroy_rechecks_ownership_after_dsp_wait():
+    run(r'''
+static enum { CLOCK_CHANGE, DISOWN, REBUILD } event;
+static void invalidate(void)
+{
+    on_tick = NULL;
+    assert(host.mutex.held && !dev.lock.held);
+    mutex_lock(&dev.lock);
+    if (event == CLOCK_CHANGE)
+        ua_instances_teardown(&dev, "clock change");
+    else if (event == DISOWN)
+        ua_plugin_disown(&dev, 1, "test lost");
+    else
+        plain->gen++;
+    mutex_unlock(&dev.lock);
+}
+int main(void)
+{
+    struct ua_plugin_instance q;
+    for (event = CLOCK_CHANGE; event <= REBUILD; event++) {
+        setup_plain();
+        assert(start(&file_a, 0x00200000, 1, &q) == 0);
+        unsigned int c = dev.dsp[1].cmd.write_ptr;
+        on_tick = invalidate;
+        assert(checked_destroy(&file_a, &q) == -ESTALE);
+        assert(!on_tick && host.epoch == q.epoch && !host.n_instances);
+        assert(((dev.dsp[1].cmd.write_ptr - c) & 1023) == 7);
+        check_restore(c);
+        cleanup_plain();
+    }
+    return 0;
+}
+''')
 
 
 def test_destroy_and_close_restore_only_the_retained_target():
@@ -110,18 +206,23 @@ int main(void)
 
 def test_shared_code_stop_only_fence_is_waited_and_timeout_propagates():
     run(r'''
-int main(void)
+static void timeout(bool checked)
 {
     struct ua_plugin_instance idle, q;
     setup_plain();
     assert(create(&file_b, 0x806, 0, &idle) == 0);
     assert(start(&file_a, 0x00200000, 1, &q) == 0);
     stalled = true;
-    assert(destroy(&file_a, q.handle) == -ETIMEDOUT);
+    assert((checked ? checked_destroy(&file_a, &q) : destroy(&file_a, q.handle)) == -ETIMEDOUT);
     assert(host.dsp[1].quarantined && !host.dsp[1].releases);
     assert(!host.fence[1] && host.n_instances == 1);
     stalled = false;
     cleanup_plain();
+}
+int main(void)
+{
+    timeout(false);
+    timeout(true);
     return 0;
 }
 ''')
@@ -200,7 +301,11 @@ int main(void)
     mutex_lock(&host.mutex);
     assert(ua_plugin_fence_wait(&dev, 1) == 0);
     mutex_unlock(&host.mutex);
+    unsigned int sent = nputs;
+    assert(checked_destroy(&file_a, &q) == -ESTALE);
+    assert(host.n_instances == 1 && nputs == sent);
     assert(destroy(&file_a, q.handle) == 0);
+    assert(!host.n_instances && nputs == sent);
     cleanup_plain();
     return 0;
 }
@@ -255,8 +360,10 @@ int main(void)
     ua_plugin_disown(&dev, 1, "test lost");
     mutex_unlock(&dev.lock);
     sent = nputs;
+    assert(checked_destroy(&file_a, &q) == -ESTALE);
+    assert(host.n_instances == 1 && nputs == sent);
     assert(destroy(&file_a, q.handle) == 0);
-    assert(nputs == sent);
+    assert(!host.n_instances && nputs == sent);
     cleanup_plain();
     return 0;
 }

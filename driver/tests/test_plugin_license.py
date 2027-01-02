@@ -810,6 +810,8 @@ static u32 analog_physical = 19;
 static unsigned int analog_captures, analog_applies, analog_drains;
 static int analog_drain_error;
 static unsigned int analog_drain_fail_at;
+static void (*on_analog_drain)(void);
+static bool analog_owned;
 static bool analog_custom;
 static unsigned int analog_settle_sleeps, analog_pga_puts, analog_custom_puts;
 static void msleep(unsigned int ms) {
@@ -819,7 +821,7 @@ static void msleep(unsigned int ms) {
  analog_settle_sleeps++;
 }
 void ua_unison_set_owned_locked(struct ua_device *ua, u32 synch, bool owned)
-{ lockdep_assert_held(&ua->lock); (void)synch; (void)owned; }
+{ lockdep_assert_held(&ua->lock); (void)synch; analog_owned = owned; }
 int ua_unison_capture_locked(struct ua_device *ua, u32 synch, struct ua_unison_image *im)
 {
  lockdep_assert_held(&ua->lock); analog_captures++;
@@ -850,6 +852,7 @@ int ua_unison_drain(struct ua_device *ua, u64 epoch, u32 *seq)
  if(epoch != ua->host->epoch) return -ESTALE;
  if(seq) *seq=analog_drains;
  if(analog_drain_fail_at==analog_drains) return -ETIMEDOUT;
+ if(on_analog_drain) on_analog_drain();
  return analog_drain_error;
 }
 int ua_unison_restore(struct ua_device *ua, u64 epoch, const struct ua_unison_image *base)

@@ -89,6 +89,34 @@ int main(void)
 ''')
 
 
+def test_checked_destroy_of_swapped_out_lease_leaves_stereo_successor_routed():
+    run(r'''
+int main(void)
+{
+    struct ua_plugin_instance old, next;
+    unsigned int c;
+    setup_plain();
+    assert(start(&file_a, 0x00010000, 1, &old) == 0);
+    assert(stage(&file_a, 0x00010000, &next) == 0);
+    assert(swap(&file_a, &old, &next) == 0);
+    c = dev.dsp[1].cmd.write_ptr;
+    assert(checked_destroy(&file_a, &old) == 0);
+    assert(dev.dsp[1].cmd.write_ptr == c); /* both modules still shared */
+    assert(!owned(&file_a, &old) && owned(&file_a, &next)->started);
+    assert(checked_destroy(&file_a, &next) == 0);
+    assert(slots[2][c][0] == 0x001f0004 && slots[2][c][1] == 0x00010000);
+    for (unsigned int ch = 0; ch < 2; ch++) {
+        unsigned int pos = (c + 1 + ch * 4) & 1023;
+        assert(slots[2][pos][1] == (0x00200000u | ch));
+        assert(slots[2][pos][2] == plain->strip[ch].header);
+    }
+    assert(host.dsp[1].releases == 2 && !host.n_instances && !host.fence[1]);
+    cleanup_plain();
+    return 0;
+}
+''')
+
+
 def test_stage_failure_and_close_keep_old_route_and_scratch():
     run(r'''
 int main(void)

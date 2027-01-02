@@ -1051,7 +1051,7 @@ static long ua_ioctl_get_version(struct ua_device *ua, unsigned long arg)
 				 UA_FEAT2_PLUGIN_CHAIN | UA_FEAT2_PLUGIN_DELAY |
 				 UA_FEAT2_PLUGIN_UNISON | UA_FEAT2_PLUGIN_ANALOG_LEASE |
 				 UA_FEAT2_PLUGIN_START_STAGED |
-				 UA_FEAT2_PLUGIN_VIRTUAL_INPUTS;
+				 UA_FEAT2_PLUGIN_VIRTUAL_INPUTS | UA_FEAT2_PLUGIN_DESTROY_EPOCH;
 	if (v.reserved[0])
 		v.features |= UA_FEAT_FEATURES2;
 
@@ -2989,7 +2989,7 @@ int ua_unison_restore(struct ua_device *ua, u64 epoch, const struct ua_unison_im
 	unsigned int k, ch, p;
 	int ret;
 	mutex_lock(&ua->lock);
-	if (ua->host->epoch != epoch) {
+	if (!ua_instances_can_restore(ua, epoch, base)) {
 		ret = -ESTALE;
 		goto unlock;
 	}
@@ -3018,7 +3018,7 @@ int ua_unison_restore(struct ua_device *ua, u64 epoch, const struct ua_unison_im
 		return ret;
 	msleep(80); /* original CUSTOM-off settling precedes deferred ordinary gain */
 	mutex_lock(&ua->lock);
-	if (ua->host->epoch != epoch) {
+	if (!ua_instances_can_restore(ua, epoch, base)) {
 		ret = -ESTALE;
 		goto unlock;
 	}

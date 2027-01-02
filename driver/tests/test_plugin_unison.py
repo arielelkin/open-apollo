@@ -165,8 +165,7 @@ int main(void) {
 ''')
 
 
-def test_ordinary_transition_restores_and_reacquires_baseline():
-    run(LEASE_HELPERS + r'''
+ORDINARY_STAGE = r'''
 static long ordinary_stage(struct ua_plugin_instance *q)
 {
  u32 cmd[]={0x00140004,0x01000000,0,42};uintptr_t p=(uintptr_t)cmd;
@@ -177,6 +176,21 @@ static long ordinary_stage(struct ua_plugin_instance *q)
  q->reserved[0]=0x00200000;q->reserved[1]=4;q->reserved[2]=(u32)p;q->reserved[3]=(u64)p>>32;
  return ua_plugin_ioctl_instance(&dev,&file_a,(unsigned long)q);
 }
+'''
+
+RESTORE_LOSS = r'''
+static void lose_during_restore(void)
+{
+    on_analog_drain = NULL;
+    assert(host.mutex.held && !dev.lock.held && analog_physical == 19);
+    mutex_lock(&dev.lock);
+    ua_instances_teardown(&dev, "clock change");
+    mutex_unlock(&dev.lock);
+}
+'''
+
+def test_ordinary_transition_restores_and_reacquires_baseline():
+    run(LEASE_HELPERS + ORDINARY_STAGE + r'''
 int main(void) {
  struct ua_plugin_instance a,b;
  setup_plain();
@@ -265,6 +279,103 @@ int main(void) {
  ua_plugin_file_release(&file_a);
  assert(!host.n_instances && analog_physical==19 && !analog_custom);
  cleanup_plain();return 0;
+}
+''')
+
+
+def test_rebuild_waits_for_unison_restore_after_the_dsp_fence_drains():
+    run(LEASE_HELPERS + r'''
+static void rebuild_during_restore(void)
+{
+    on_analog_drain = NULL;
+    assert(!dev.lock.held && !host.fence[1] && analog_physical == 19);
+    mutex_lock(&dev.lock);
+    ua_strips_rebuild_set("1", NULL);
+    ua_strips_service(&dev);
+    assert(plain->gen == 9 && plain->rebuild_seen != atomic_read(&ua_strips_rebuilds));
+    mutex_unlock(&dev.lock);
+}
+int main(void)
+{
+    struct ua_plugin_instance q;
+    setup_plain();
+    assert(launched(&q) == 0);
+    on_analog_drain = rebuild_during_restore;
+    assert(checked_destroy(&file_a, &q) == 0);
+    assert(!on_analog_drain && !host.n_instances && !analog_owned);
+    assert(!host.analog_block[3] && !host.dsp[1].quarantined);
+    mutex_lock(&dev.lock);
+    ua_strips_service(&dev);
+    assert(plain->gen == 10 && plain->rebuild_seen == atomic_read(&ua_strips_rebuilds));
+    mutex_unlock(&dev.lock);
+    cleanup_plain();
+    return 0;
+}
+''')
+
+
+def test_swap_cannot_commit_after_session_loss_during_ordinary_restore():
+    run(LEASE_HELPERS + ORDINARY_STAGE + RESTORE_LOSS + r'''
+int main(void)
+{
+    struct ua_plugin_instance a, b;
+    struct ua_plugin_inst *owner, *target;
+    struct ua_unison_image copy;
+
+    setup_plain();
+    assert(launched(&a) == 0);
+    assert(params(&file_a, &a, 30) == 0);
+    assert(ordinary_stage(&b) == 0);
+    mutex_lock(&dev.lock);
+    owner = ua_inst_find(&host, &file_a, a.handle);
+    target = ua_inst_find(&host, &file_a, b.handle);
+    copy = owner->analog_base;
+    assert(ua_instances_can_restore(&dev, a.epoch, &owner->analog_base));
+    assert(!ua_instances_can_restore(&dev, a.epoch, &copy));
+    assert(!ua_instances_can_restore(&dev, a.epoch, &target->analog_base));
+    mutex_unlock(&dev.lock);
+    on_analog_drain = lose_during_restore;
+    assert(handoff(&a, &b) == -ESTALE);
+    assert(!on_analog_drain && host.epoch == a.epoch);
+    assert(owner->lost && target->lost && !target->started);
+    mutex_lock(&dev.lock);
+    assert(!ua_instances_can_restore(&dev, a.epoch, &owner->analog_base));
+    mutex_unlock(&dev.lock);
+    assert(host.analog_block[3] == 0x3f && host.dsp[1].quarantined);
+    assert(destroy(&file_a, a.handle) == 0);
+    assert(destroy(&file_a, b.handle) == 0);
+    cleanup_plain();
+    return 0;
+}
+''')
+
+
+def test_checked_destroy_waits_for_begun_unison_restore_and_rechecks_loss():
+    run(LEASE_HELPERS + RESTORE_LOSS + r'''
+int main(void)
+{
+    struct ua_plugin_instance q;
+    u32 flags = UA_PLUGIN_CREATE_F_CHAIN | UA_PLUGIN_CREATE_F_UNISON | UA_PLUGIN_CREATE_F_STAGE;
+    int outcomes[] = {0, -ESTALE, -ETIMEDOUT};
+    for (unsigned int i = 0; i < ARRAY_SIZE(outcomes); i++) {
+        setup_plain();
+        assert(unison(&q, 1, flags) == 0);
+        assert(lifecycle(&file_a, &q, UA_PLUGIN_INST_BEGIN_UNISON) == 0);
+        assert(analog_physical == 0);
+        unsigned int drains = analog_drains;
+        if (outcomes[i] == -ESTALE)
+            on_analog_drain = lose_during_restore;
+        if (outcomes[i] == -ETIMEDOUT)
+            analog_drain_error = -ETIMEDOUT;
+        assert(checked_destroy(&file_a, &q) == outcomes[i]);
+        assert(!on_analog_drain && !host.n_instances && analog_drains == drains + 1);
+        assert(analog_physical == 19 && host.epoch == q.epoch);
+        assert(analog_owned == (outcomes[i] != 0));
+        if (outcomes[i])
+            assert(host.analog_block[3] == 0x3f && host.dsp[1].quarantined);
+        cleanup_plain();
+    }
+    return 0;
 }
 ''')
 
