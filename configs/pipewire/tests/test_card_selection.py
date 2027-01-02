@@ -1,8 +1,10 @@
 """Exercise setup-apollo-io.sh with synthetic PipeWire metadata, entirely offline."""
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -29,7 +31,7 @@ def apollo(label, device, card=None, widths=(16, 10)):
 class CardSelection(unittest.TestCase):
     def setup_map(self, objects, *, expected=None, model="twin-mkii", card="2", rate="48k",
                   delay=False, status=" 99. Apollo Twin MkII [alsa]", restart=None,
-                  restart_error=None, switching=False, omit_model=False):
+                  restart_error=None, switching=False, omit_model=False, dsp_state=None):
         # Restrict PATH to the tools used for file processing. Neither the
         # desktop nor the service manager can be contacted from this test.
         with tempfile.TemporaryDirectory() as folder:
@@ -67,7 +69,8 @@ source "$@"
                 fixture = home / "io_map"
                 fixture.write_text("".join(line for line in lines if not line.startswith("model")))
             args = ["bash", "-c", stubs, "mock", str(HERE.parent / "setup-apollo-io.sh"),
-                    "--io-map", str(fixture), "--virtual"]
+                    "--io-map", str(fixture)]
+            args += ["--dsp-state", str(dsp_state)] if dsp_state else ["--virtual"]
             if delay:
                 args += ["--output-delay", "apollo_monitor=12"]
             if card:
@@ -114,6 +117,46 @@ source "$@"
                                        f"alsa_output.{name}.pro-output-0"})
             if restart:
                 self.assertEqual((home / "profiles").read_text().split(), [str(device), "52"])
+            return generated
+
+    def test_duo_model_matches_captured_alsa_order(self):
+        root = HERE.parents[2]
+        generated = subprocess.check_output(
+            [sys.executable, root / "tools/gen-io-map-fixture.py",
+             root / "devices/apollo-twin-mkii.json", "--mode", "spdif"], text=True)
+        captured = (HERE / "twin-mkii-io_map-48k.txt").read_text()
+        # Synthesized DMA slots are placeholders. Compare only the ALSA
+        # indices and channel IDs that determine PipeWire positions.
+
+        def rows(source, direction):
+            section = source.split(direction + ": ")[1].split(direction + " descriptor:")[0]
+            return re.findall(r"^ +ch +(\d+) +slot +\d+ +(0x\w+)", section, re.M)
+
+        for direction, width in (("record", 16), ("playback", 10)):
+            self.assertEqual(len(rows(captured, direction)), width)
+            self.assertEqual(rows(generated, direction), rows(captured, direction))
+
+    def test_duo_analog_only_loopbacks(self):
+        other = apollo("x4", 11, 1, (22, 24))
+        config = self.setup_map(other + apollo("duo", 12, 2), expected=(12, "duo"),
+                                restart=apollo("duo", 52, 2) + other,
+                                dsp_state=HERE / "twin-mkii-dsp_state-analog.txt")
+        # Default setup must not publish the four unprovisioned Virtual
+        # channels, even though they are present in both PCM directions.
+        paths = []
+        for module in config.split("{ name = libpipewire-module-loopback")[1:]:
+            name, = re.findall(r'node\.name\s*=\s*"([^"]+)"', module)
+            target, = re.findall(r'node\.target\s*=\s*"([^"]+)"', module)
+            positions = re.findall(r"audio\.position\s*=\s*\[ (.*?) \]", module)
+            paths.append((name, target, positions))
+        source = "alsa_input.duo.pro-input-0"
+        self.assertCountEqual(paths, [
+            ("apollo_mic_1", source, ["AUX0", "MONO"]),
+            ("apollo_mic_2", source, ["AUX1", "MONO"]),
+            ("apollo_mic_stereo", source, ["AUX0 AUX1", "FL FR"]),
+            ("apollo_spdif_in", source, ["AUX8 AUX9", "FL FR"]),
+            ("apollo_monitor", "alsa_output.duo.pro-output-0", ["FL FR", "AUX0 AUX1"]),
+        ])
 
     def test_restart_reselects_the_same_card(self):
         old = apollo("mkii", 12, 2)
