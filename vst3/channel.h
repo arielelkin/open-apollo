@@ -87,4 +87,26 @@ struct Channel {
 static_assert(offsetof(Channel, send) == 64);
 static_assert(sizeof(Channel) == 64 + 2 * sizeof(Queue));
 
+// The socket stays open as a lifetime notification. All fd work happens
+// outside the DAW's process() and setProcessing() callbacks.
+struct Connection {
+    Channel* audio = nullptr;
+    int socket = -1;
+    bool simulation = false;
+    Connection() = default;
+    Connection(const Connection&) = delete;
+    Connection& operator=(const Connection&) = delete;
+    ~Connection() { close(); }
+    void close();
+    bool connect(const Title& title = compiledTitle);
+#ifdef OA_TEST_PEER
+    bool offer(int listener, const Title* dynamic = nullptr);
+    bool gone() const;
+#endif
+};
+
+#ifdef OA_TEST_PEER
+int listenLive(const Title& title, const char* session);
+#endif
+
 } // namespace oa

@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: GPL-2.0-only
+cmake_minimum_required(VERSION 3.25)
+enable_language(C CXX)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "The VST3 client requires Linux")
+endif()
+set(VST3_SDK_ROOT "" CACHE PATH "Steinberg VST3 SDK checkout")
+if(NOT VST3_SDK_ROOT OR NOT EXISTS "${VST3_SDK_ROOT}/pluginterfaces/base/funknown.h")
+    message(FATAL_ERROR "Set VST3_SDK_ROOT to a local VST3 SDK checkout with submodules")
+endif()
+# Pin the MIT release, including just the submodules built below.
+find_package(Git REQUIRED)
+function(check_sdk directory revision)
+    set(path "${VST3_SDK_ROOT}/${directory}")
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${path}" rev-parse HEAD
+                    OUTPUT_VARIABLE head OUTPUT_STRIP_TRAILING_WHITESPACE)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${path}" diff --quiet --ignore-submodules=all HEAD --
+                    RESULT_VARIABLE dirty)
+    if(NOT head STREQUAL revision OR NOT dirty EQUAL 0)
+        message(FATAL_ERROR "Expected a clean VST3 SDK v3.8.1_build_84 checkout in ${path}")
+    endif()
+endfunction()
+check_sdk(.              3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96)
+check_sdk(base           fcf9da0bd27a16f7f03773a3a39822f28f5c8477)
+check_sdk(cmake          054c9143cbb8d47fc4694e473f2ee3b4d951a8f5)
+check_sdk(pluginterfaces 4f547e8e102b47de4a8b8aaf343c73b700786372)
+check_sdk(public.sdk     586dc5e6c8012c3e4b01c79389375cbe96bdb1da)
+
+set(SMTG_CREATE_PLUGIN_LINK OFF CACHE BOOL "" FORCE)
+# Never activate a processor or load the bundle as a post-build step.
+set(SMTG_RUN_VST_VALIDATOR OFF CACHE BOOL "" FORCE)
+set(SMTG_CREATE_MODULE_INFO OFF CACHE BOOL "" FORCE)
+set(SMTG_ENABLE_VSTGUI_SUPPORT OFF CACHE BOOL "" FORCE)
+set(SMTG_ENABLE_VST3_PLUGIN_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SMTG_ENABLE_VST3_HOSTING_EXAMPLES OFF CACHE BOOL "" FORCE)
+add_subdirectory("${VST3_SDK_ROOT}" steinberg EXCLUDE_FROM_ALL)
+list(APPEND CMAKE_MODULE_PATH "${VST3_SDK_ROOT}/cmake/modules")
+include(SMTG_VST3_SDK)
+smtg_enable_vst3_sdk()
+
+smtg_add_vst3plugin(OpenApollo1176 plugin.cpp channel.cpp)
+target_compile_features(OpenApollo1176 PRIVATE cxx_std_17)
+target_link_libraries(OpenApollo1176 PRIVATE sdk)
+smtg_target_add_plugin_resources(OpenApollo1176 RESOURCES VST3-SDK-LICENSE.txt)
+
+if(BUILD_TESTING)
+    find_package(Threads REQUIRED)
+    add_executable(oa-processor-test tests/processor.cpp channel.cpp
+        "${VST3_SDK_ROOT}/public.sdk/source/common/memorystream.cpp"
+        "${VST3_SDK_ROOT}/public.sdk/source/vst/hosting/module_linux.cpp")
+    target_compile_features(oa-processor-test PRIVATE cxx_std_17)
+    target_compile_definitions(oa-processor-test PRIVATE OA_TEST_PEER=1)
+    target_link_libraries(oa-processor-test PRIVATE sdk_hosting Threads::Threads ${CMAKE_DL_LIBS})
+    add_dependencies(oa-processor-test OpenApollo1176)
+    get_target_property(bundle OpenApollo1176 SMTG_PLUGIN_PACKAGE_PATH)
+    add_test(NAME processor-state COMMAND oa-processor-test "${bundle}")
+    set_tests_properties(processor-state PROPERTIES TIMEOUT 20)
+endif()
