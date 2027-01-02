@@ -695,8 +695,8 @@ impl MixerModel for EngineMixer {
             return self.panel_preamp(s);
         }
         let io = self.io_type(s);
-        let gain_text = match self.str_at(&p.custom_display_text()) {
-            Some(custom) if custom.chars().any(|c| c.is_ascii_digit()) => custom.to_owned(),
+        let gain_text = match self.str_at(&p.custom_display_text()).and_then(custom_gain_text) {
+            Some(custom) => custom.to_owned(),
             _ => format!(
                 "{} dB",
                 self.f64_at(&p.gain_db()).unwrap_or(10.0).round() as i64
@@ -1163,6 +1163,11 @@ impl MixerModel for EngineMixer {
             }
         }
     }
+}
+
+/// A gain display override contains a digit. Map placeholders such as "---" fall back to gain.
+fn custom_gain_text(text: &str) -> Option<&str> {
+    text.chars().any(|c| c.is_ascii_digit()).then_some(text)
 }
 
 /// The four frames of the preamp signal indicator.

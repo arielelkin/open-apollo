@@ -29,7 +29,9 @@ use rack::{Action, Control, ControlId, Hit, Interaction, MixerModel, PluginWindo
 use ua_engine::InsertPaths;
 
 use crate::overlay::{Panel, PanelResponse, PluginHook, PointerEvent, UNISON_SLOT};
+use crate::panel::inserts;
 
+#[derive(Default)]
 pub struct PluginUiHook {
     specs: Option<Arc<PluginSpecLibrary>>,
     luna: Arc<LunaLibrary>,
@@ -101,6 +103,13 @@ fn resolve_strip(model: &dyn MixerModel, id: &str) -> Option<StripInfo> {
 
 impl PluginHook for PluginUiHook {
     fn on_open_plugin(&mut self, strip_id: &str, slot: u8, model: &dyn MixerModel) -> Option<Box<dyn Panel>> {
+        if let Some(mixer) = crate::panel::observer(model) {
+            let fx = inserts::inspected(mixer, strip_id, slot)?;
+            let name = fx.name?;
+            let title = format!("Input {}  ·  Insert {}  ·  {name}", fx.leader.saturating_add(1), fx.slot.index + 1);
+            let window = PluginWindow::open(fx.slot.base.as_str(), name, &title, None, None, false);
+            return Some(self.editor(model, strip_id.into(), slot, window, Some(fx.slot.clone())));
+        }
         let strip = resolve_strip(model, strip_id)?;
         let state = if slot == UNISON_SLOT {
             model.unison(&strip)
@@ -152,6 +161,13 @@ impl PluginHook for PluginUiHook {
                 ));
             }
         }
+        Some(self.editor(model, strip.id, slot, window, paths))
+    }
+}
+
+impl PluginUiHook {
+    fn editor(&self, model: &dyn MixerModel, strip: Arc<str>, slot: u8,
+              mut window: PluginWindow, paths: Option<InsertPaths>) -> Box<dyn Panel> {
         let offline = match (&paths, &window.content) {
             (Some(_), _) => None,
             (None, Content::Spec(p)) => Some(MockParams::from_spec(&p.spec)),
@@ -163,9 +179,10 @@ impl PluginHook for PluginUiHook {
             _ => ParamSnapshot::default(),
         };
         window.inline_popover = false;
-        Some(Box::new(WindowPanel {
+        Box::new(WindowPanel {
+            surface_editable: crate::panel::observer(model).map(|_| false),
             popup: None,
-            strip: strip.id.clone(),
+            strip,
             slot,
             mixer_actions: Vec::new(),
             window,
@@ -184,12 +201,15 @@ impl PluginHook for PluginUiHook {
             plugin_path: None,
             #[cfg(feature = "webview")]
             web: None,
-        }))
+        })
     }
 }
 
 /// One open plug-in window.
 pub struct WindowPanel {
+    /// Some only for the built-in layout. There the strip key binds a
+    /// particular publication, never an assignment or a toolbar command.
+    surface_editable: Option<bool>,
     /// The mixer strip and slot it shows (its ⋮ menu acts on them).
     strip: Arc<str>,
     slot: u8,
@@ -226,17 +246,19 @@ pub struct WindowPanel {
 
 impl WindowPanel {
     fn refresh(&mut self, model: &mut dyn MixerModel) {
-        self.window.insert_menu = Some(rack::menu::plugin_insert_menu(&*model, &self.strip, self.slot));
-        if let Some(s) = resolve_strip(&*model, &self.strip) {
-            self.window.preset_tree = model.plugin_presets(&s, self.slot);
-            self.window.presets = rack::presets::flatten(&self.window.preset_tree);
-            self.window.paste_enabled = model.can_paste_plugin_settings(&s, self.slot);
+        if self.surface_editable.is_none() {
+            self.window.insert_menu = Some(rack::menu::plugin_insert_menu(&*model, &self.strip, self.slot));
+            if let Some(s) = resolve_strip(&*model, &self.strip) {
+                self.window.preset_tree = model.plugin_presets(&s, self.slot);
+                self.window.presets = rack::presets::flatten(&self.window.preset_tree);
+                self.window.paste_enabled = model.can_paste_plugin_settings(&s, self.slot);
+            }
+            let footer = model.plugin_footer(&self.window.effect_name);
+            self.window.chrome.status = footer.as_ref().map(|f| f.status.clone());
+            self.window.chrome.status_state = footer.as_ref().map(|f| f.state).unwrap_or(0);
+            self.window.chrome.action = footer.as_ref().and_then(|f| f.action.clone());
+            self.plugin_path = footer.and_then(|f| f.plugin_path);
         }
-        let footer = model.plugin_footer(&self.window.effect_name);
-        self.window.chrome.status = footer.as_ref().map(|f| f.status.clone());
-        self.window.chrome.status_state = footer.as_ref().map(|f| f.state).unwrap_or(0);
-        self.window.chrome.action = footer.as_ref().and_then(|f| f.action.clone());
-        self.plugin_path = footer.and_then(|f| f.plugin_path);
         if let Some(e) = engine_mut(model) {
             let store = e.store_mut();
             if self.engine.is_none() {
@@ -245,7 +267,11 @@ impl WindowPanel {
                 }
             }
             if let Some(slot) = &mut self.engine {
-                slot.sync(store);
+                let changed = slot.sync(store);
+                if let Some(editable) = &mut self.surface_editable {
+                    *editable = slot.can_edit(store);
+                    if changed || !*editable { self.interaction.pointer_up(); }
+                }
                 self.window.loading = slot.loading();
                 self.window.loading_text = slot.loading_text(store).unwrap_or_default();
                 self.snapshot = ParamSnapshot::capture(&slot.view(store));
@@ -394,12 +420,19 @@ impl WindowPanel {
 
 impl Panel for WindowPanel {
     fn matches_plugin(&self, strip_id: &str, slot: u8, model: &dyn MixerModel) -> bool {
+        if self.surface_editable.is_some() {
+            return self.slot == slot && &*self.strip == strip_id
+                && engine(model).and_then(|m| inserts::inspected(m, strip_id, slot)).is_some();
+        }
         let Some(strip) = resolve_strip(model, strip_id) else { return false };
         if self.slot != slot || strip.id != self.strip {
             return false;
         }
         let state = if slot == UNISON_SLOT { Some(model.unison(&strip)) } else { model.inserts(&strip).get(slot as usize).cloned() };
+        // A replacement may reuse both the title and the instance handle. Let
+        // the stack close the old editor and discard its in-progress gestures.
         matches!(state, Some(InsertState::Loaded { name, .. }) if name == self.window.effect_name)
+            && self.engine.as_ref().is_none_or(|editor| engine(model).is_some_and(|m| editor.matches_load(m.store())))
     }
 
     fn plugin_slot(&self) -> Option<(String, u8)> {
@@ -411,13 +444,21 @@ impl Panel for WindowPanel {
     }
 
     fn size(&self) -> (f32, f32) {
+        if self.surface_editable.is_some() {
+            let (w, h) = self.window.editor_size(&self.snapshot);
+            return (w, h.min(14. * plugin_ui::generic::ROW_H + 8.) + inserts::PARAM_HEADER);
+        }
         self.window.size(&self.snapshot)
     }
 
     fn build(&mut self, ui: &mut Ui, rect: Rect) {
         self.origin = (rect.x, rect.y);
         let first = ui.hits.len();
-        self.title_bar = self.window.build(ui, self.origin, &self.snapshot).title_bar;
+        if let Some(editable) = self.surface_editable {
+            inserts::parameters(ui, rect, &self.window, &self.snapshot, editable);
+        } else {
+            self.title_bar = self.window.build(ui, self.origin, &self.snapshot).title_bar;
+        }
         // The stack drops panel hits from the frame; keep ours for `pointer`.
         self.hits = ui.hits[first..].to_vec();
     }
@@ -438,6 +479,7 @@ impl Panel for WindowPanel {
     }
 
     fn key(&self) -> Option<String> {
+        if self.surface_editable.is_some() { return Some(self.window.slot.to_string()); }
         Some(format!("{}:{}", self.strip, self.slot))
     }
 
@@ -455,6 +497,39 @@ impl Panel for WindowPanel {
 
     fn pointer(&mut self, ev: PointerEvent, model: &mut dyn MixerModel) -> PanelResponse {
         let (dx, dy) = self.origin;
+        if self.surface_editable.is_some() {
+            model.pump();
+            if !self.matches_plugin(&self.strip, self.slot, model) {
+                self.close(model);
+                return PanelResponse::Close;
+            }
+            let (x, y) = ev.pos();
+            if !x.is_finite() || !y.is_finite() {
+                self.interaction.pointer_up();
+                return PanelResponse::Handled;
+            }
+            if let PointerEvent::Wheel { lines, .. } = ev {
+                if !lines.is_finite() { return PanelResponse::Ignored; }
+                let height = self.size().1 - inserts::PARAM_HEADER;
+                if let Content::Generic(panel) = &mut self.window.content && !self.interaction.is_dragging() {
+                    panel.scroll_by(-lines * crate::app::SCROLL_PER_LINE, height, &self.snapshot);
+                }
+                return PanelResponse::Handled;
+            }
+            // Check the displayed target only. Meter updates and changes
+            // to unrelated rows must neither steal Close nor block a knob.
+            let editable = self.surface_editable;
+            let previous = std::mem::take(&mut self.snapshot);
+            self.refresh(model);
+            if matches!(ev, PointerEvent::Down { .. })
+                && let Some(hit) = self.hits.iter().rev().find(|h| h.rect.contains(x + dx, y + dy))
+                && let Control::PluginParam(k) | Control::PluginStep(k, _) = hit.id.control
+                && (editable != self.surface_editable || !previous.params.keys().eq(self.snapshot.params.keys())
+                    || previous.params.get(&k) != self.snapshot.params.get(&k))
+            {
+                return PanelResponse::Handled;
+            }
+        }
         // A load in flight: the panel is locked; only Close answers.
         if self.window.loading {
             if let PointerEvent::Down { x, y, .. } = ev {
@@ -514,6 +589,14 @@ impl Panel for WindowPanel {
         }
         let mut close = false;
         for a in &actions {
+            if let Some(editable) = self.surface_editable {
+                match a.id().control {
+                    Control::PluginWindow(B::Close) => close = true,
+                    Control::PluginParam(_) | Control::PluginStep(..) if editable => { self.apply(a, model); }
+                    _ => {}
+                }
+                continue;
+            }
             if a.id().strip != self.window.slot && matches!(a, Action::Tap(_) | Action::Toggle(_)) {
                 // A ⋮ menu row: the mixer's.
                 self.window.popover = None;
@@ -556,6 +639,7 @@ impl Panel for WindowPanel {
     }
 
     fn open_menu(&mut self, which: &str) -> bool {
+        if self.surface_editable.is_some() { return false; }
         self.window.popover = Some(match which {
             "assign" => B::Assign,
             "more" | "help" => B::More,
@@ -567,7 +651,7 @@ impl Panel for WindowPanel {
 
     /// Console's plug-in windows are independent windows: the mixer stays usable.
     fn modal(&self) -> bool {
-        false
+        self.surface_editable.is_some()
     }
 
     /// A web GUI needs GTK and its bridge serviced every tick; an empty slot re-reads itself.
@@ -812,6 +896,83 @@ mod tests {
     }
 
     #[test]
+    fn stock_window_reopens_same_named_load_without_carrying_over_a_drag() {
+        use crate::overlay::{OverlayStack, Routed};
+        use std::time::{Duration, Instant};
+        use ua_engine::{MockEngine, MockOptions, Property, Tree};
+
+        const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const NEXT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let slot = InsertPaths::from_slot("/devices/0/inputs/0/effects/0");
+        let mut tree = Tree::new();
+        for path in ["/NativePluginHosting", "/devices/0/DeviceOnline", "/devices/0/inputs/0/Active"] {
+            tree.set_value(path, true.into());
+        }
+        tree.set_value("/devices/0/DeviceTypeID", "Apollo x4".into());
+        tree.set_value("/devices/0/inputs/0/IOType", "Mic".into());
+        tree.set_value(&slot.power(), true.into());
+        tree.set_value(&slot.status(), "".into());
+        tree.set_value(&slot.effect_instance(), 41.0.into());
+        tree.set_value(&slot.effect_name(), "Gain".into());
+        tree.set_property(&slot.load_id(), Property::from_json(
+            &r#"{"readonly":true,"type":"string","value":""}"#.parse().unwrap()));
+        tree.set_value(&slot.parameter(0).name(), "Drive".into());
+        tree.set_property(&slot.parameter(0).normalized(), Property::from_json(
+            &r#"{"type":"float","value":0.4}"#.parse().unwrap()));
+        let server = MockEngine::start(tree, MockOptions::default()).unwrap();
+        let mut model = EngineMixer::connect(server.endpoint(), true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let wait = |model: &mut EngineMixer, ready: &dyn Fn(&ua_engine::Store) -> bool| loop {
+            model.pump();
+            if ready(model.store()) { break; }
+            assert!(Instant::now() < deadline, "timed out waiting for the stock window");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // A window opened before the first publication keeps its identity.
+        wait(&mut model, &|s| s.property(&slot.load_id()).is_some());
+        let mut hook = PluginUiHook::default();
+        let mut panel = hook.on_open_plugin("in0", 0, &model).unwrap();
+        let rev = model.store().node_revision();
+        panel.sync(&mut model);
+        wait(&mut model, &|s| s.node_revision() > rev);
+        server.push(&slot.load_id(), FIRST);
+        wait(&mut model, &|s| s.native_plugin_load(&slot) == Some(FIRST));
+        assert!(panel.matches_plugin("in0", 0, &model));
+        panel.sync(&mut model);
+        model.store_mut().set_writes_enabled(false);
+        assert!(panel.matches_plugin("in0", 0, &model));
+        model.store_mut().set_writes_enabled(true);
+
+        let assets = assets();
+        let mut stack = OverlayStack::new(Box::new(hook));
+        stack.push(panel);
+        let layer = stack.top_layer_id().unwrap();
+        let press = |stack: &mut OverlayStack, model: &mut EngineMixer| {
+            stack.sync(model);
+            stack.build(&mut Ui::new(&assets), Rect::new(0., 0., 1024., 768.));
+            let (x, y) = stack.top_hits().iter().find(|h| h.id.control == Control::PluginParam(0))
+                .expect("editable Drive control").rect.center();
+            assert_eq!(stack.pointer(PointerEvent::Down { x, y, double: false }, model), Routed::Changed);
+            PointerEvent::Move { x, y: y - 25., fine: false }
+        };
+        let old_move = press(&mut stack, &mut model);
+        server.push(&slot.load_id(), NEXT);
+        wait(&mut model, &|s| s.native_plugin_load(&slot) == Some(NEXT));
+        stack.sync(&mut model);
+        assert_eq!(stack.top_layer_id().as_deref(), Some(layer.as_str()));
+        assert_eq!(stack.pointer(old_move, &mut model), Routed::ToMixer);
+
+        let new_move = press(&mut stack, &mut model);
+        assert_eq!(stack.pointer(new_move, &mut model), Routed::Changed);
+        wait(&mut model, &|_| !server.raw_write_commands().is_empty());
+        let writes = server.raw_write_commands();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(writes[0].starts_with(&format!("set {}/value?if_plugin={NEXT}&", slot.parameter(0).normalized())));
+        assert!(stack.close(&layer, &mut model));
+        assert_eq!(model.store().retained_subscriptions().count(), 0);
+    }
+
+    #[test]
     fn panel_reads_engine_and_writes_through_the_gate() {
         let assets = assets();
         let mut hook = PluginUiHook::new(&assets.images);
@@ -845,6 +1006,7 @@ mod tests {
         }
         let after = model.store().value(&path).and_then(|v| v.as_f64()).unwrap();
         assert!(after > before || after == 1.0, "{before} → {after}");
+        assert!(panel.matches_plugin("in0", 1, &model), "ordinary parameter edits keep the window");
         assert_eq!(model.store().writer().sent_count(), 0, "read-only by default");
         // Close releases the parameter subscriptions.
         let close = ui.hits.iter().find(|h| h.id.control == Control::PluginWindow(B::Close)).unwrap().rect;

@@ -125,6 +125,14 @@ impl EngineMixer {
         v.is_finite().then_some(*v)
     }
 
+    /// Custom gain readout for one physical input on an ordinary panel.
+    pub fn surface_gain_custom_text(&self, index: usize) -> Option<&str> {
+        let Source::Engine(_) = self.panel_surface.source else { return None };
+        let input = self.panel_surface.inputs.iter().find(|input| input.index == index)?;
+        let value = self.surface_value(&input.preamp.as_ref()?.custom_display_text())?.as_str()?;
+        crate::custom_gain_text(value)
+    }
+
     pub fn surface_source(&self, strip: &InputStrip) -> Option<String> {
         if self.panel_surface.source == Source::Observer { return self.panel_source(strip); }
         if let Some(p) = strip.preamp.as_ref().filter(|p| p.has_hi_z)

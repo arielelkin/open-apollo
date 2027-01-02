@@ -1,0 +1,20 @@
+#: --layout panel --console-peer peers/native.txt --native-edit /devices/0/inputs/0/effects/0/parameters/0/NormalizedValue/value 0.634
+# The CLI requested 0.634. Read both display strings from the committed
+# snapshot, including the read-only parameter that follows Gain.
+await hits /devices/0/inputs/0:Desktop("input-menu0chain") 1
+click /devices/0/inputs/0:Desktop("input-menu0chain")
+await hits /devices/0/inputs/0/effects/0:Inspect 1
+click /devices/0/inputs/0/effects/0:Inspect
+await text Gain 63 1 Echo Read only 12
+await text Drag up/down to adjust
+hits /devices/0/inputs/0/effects/0:PluginParam(1) 0
+drag /devices/0/inputs/0/effects/0:PluginParam(0) 0 -18 1
+# Only the console peer can produce this pair.
+await text Gain 80 1 Echo Read only 16
+# A final edit reaches the already-open console through its subscription.
+drag /devices/0/inputs/0/effects/0:PluginParam(0) 0 -20 1
+await text Gain 90 1 Echo Read only 18
+#! native 0.63 0.12
+#! native 0.72 0.14
+#! native 0.80 0.16
+#! native 0.90 0.18

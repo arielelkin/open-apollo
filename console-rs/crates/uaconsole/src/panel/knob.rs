@@ -55,8 +55,14 @@ fn readout(kind: PanelControl, db: f64) -> String {
 
 pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect, db: Option<f64>, focus: bool) {
     let input = matches!(kind, PanelControl::Gain(_));
+    let custom = match kind {
+        PanelControl::Gain(index) => mixer.surface_gain_custom_text(index),
+        _ => None,
+    };
     let action = mixer.surface_control(kind);
-    let preview = mixer.panel_preview(kind);
+    // A custom readout has no standard dB position or encoder.
+    let db = db.filter(|_| custom.is_none());
+    let preview = mixer.panel_preview(kind).filter(|_| custom.is_none());
     let shown = preview.or(db);
     let enabled = action.is_some() || preview.is_some() || mixer.panel_was_enabled(kind);
     // Both indicators follow the device taper. Only gestures use the linear encoder.
@@ -73,7 +79,11 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
     }) {
         ui.image(&key, r, None, None, 1.0);
     }
-    let value = shown.map_or_else(|| "—".into(), |db| readout(kind, db));
+    let value = match (custom, shown) {
+        (Some(text), _) => text.to_owned(),
+        (None, Some(db)) => readout(kind, db),
+        (None, None) => "—".into(),
+    };
     let text = Rect::new(r.x, r.y + r.h * 0.5 - 13.0, r.w, 26.0);
     let color = if preview.is_some() { AMBER } else if enabled { TEXT } else { DIM };
     let size = if input { 15.0 } else if r.w < 130.0 { 14.0 } else { 16.0 };
@@ -90,6 +100,65 @@ pub(super) fn draw(ui: &mut Ui, mixer: &EngineMixer, kind: PanelControl, r: Rect
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_gain_cards_use_custom_text_without_a_standard_position() {
+        use rack::Draw;
+        use ua_engine::{Snapshot, Store, Tree};
+
+        let cases = [
+            (0, Some(Value::from(10.0)), Value::from("---"), "10 dB", false),
+            (1, Some(Value::from(21.0)), Value::Null, "21 dB", false),
+            (2, Some(Value::Null), Value::from("---"), "—", false),
+            (3, Some(Value::from(43.0)), Value::from("Step  4"), "Step  4", true),
+            (4, None, Value::from("2.5 ×"), "2.5 ×", true),
+        ];
+        let mut tree = Tree::new();
+        tree.set_value("/devices/7/DeviceTypeID", "Apollo x8p".into());
+        for (index, db, custom, _, _) in &cases {
+            let base = format!("/devices/7/inputs/{index}");
+            tree.set_value(&format!("{base}/IOType"), "Mic".into());
+            tree.set_value(&format!("{base}/Stereo"), false.into());
+            if let Some(db) = db {
+                tree.set_value(&format!("{base}/preamps/0/Gain"), db.clone());
+            }
+            tree.set_value(&format!("{base}/preamps/0/PreampGainCustomDisplayText"), custom.clone());
+        }
+        let mut mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+        mixer.select_panel_device(7);
+        let assets = assets();
+        assert_eq!(mixer.panel_surface().inputs.len(), cases.len());
+        for (strip, card) in input_cards(mixer.panel_surface(), true) {
+            let (_, _, _, expected, custom) = &cases[strip.index];
+            let mut ui = Ui::new(&assets);
+            super::super::input(&mut ui, None, &mixer, strip, card, false, false, &mut Meters::default(), &mut vec![]);
+            let (key, dial) = ui.list.items.iter().find_map(|draw| match draw {
+                Draw::Image { key, dst, .. } => Some((key, dst)),
+                _ => None,
+            }).unwrap();
+            assert_eq!(ui.list.text_in(*dial).as_deref(), Some(*expected));
+            if *custom {
+                let raster = assets.images.get(key).unwrap();
+                assert_eq!(raster.rgba, face(dial.w as u32, None, false, false, false).rgba);
+            }
+            assert!(ui.hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn observer_gain_dial_keeps_its_db_readout() {
+        use ua_engine::{Snapshot, Store, Tree};
+
+        let mut tree = Tree::new();
+        tree.set_value("/devices/0/PanelReadOnly", true.into());
+        tree.set_value("/devices/0/inputs/0/preamps/0/PreampGainCustomDisplayText", "Step 4".into());
+        let mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+        let assets = assets();
+        let mut ui = Ui::new(&assets);
+        let dial = Rect::new(0.0, 0.0, 112.0, 112.0);
+        draw(&mut ui, &mixer, PanelControl::Gain(0), dial, Some(37.0), false);
+        assert_eq!(ui.list.text_in(dial).as_deref(), Some("37 dB"));
+    }
 
     #[test]
     fn dash_tracks_the_end_of_the_segmented_ring() {

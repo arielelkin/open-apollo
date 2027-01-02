@@ -106,10 +106,36 @@ target during a gesture can end that gesture.
 On an ordinary mixer, the panel uses the same engine controls for monitor
 level, mute, dim, mono, strip mute and supported preamp edits as the
 artwork layout. Availability depends on the active device and its reported
-state. Inspect saved inserts in the panel. Use the artwork layout for
-ordinary mixer plug-in editing. A visible insert name alone cannot establish
-DSP processing. A headphone cue selection and a headphone volume are
-different settings. The panel only shows a level when the device reports one.
+state. A headphone cue selection and a headphone volume are different
+settings. The panel only shows a level when the device reports one.
+
+Open **Audio FX** to inspect a strip. **Parameters** opens the built-in
+editor for a powered native insert when the mixer identifies its current
+load. With writes enabled, drag a writable parameter up or down. Both
+layouts display values returned by the same mixer, including its rounding.
+Replacing an insert ends the old edit even if the name stays the same.
+An insert name alone cannot establish DSP processing. Use the artwork
+layout for assignment and preset management on ordinary engines.
+
+The CLI can read and edit that same load. For example, with a writable
+first parameter on the first input of device 0, inspect the active load.
+
+```sh
+path=/devices/0/inputs/0/effects/0/parameters/0/NormalizedValue/value
+python3 tools/oa-daemon-client.py --port 4710 get --plugin "$path"
+```
+
+Replace the placeholder below with the returned `PluginLoadId` before
+setting a normalized value.
+
+```sh
+id='<PluginLoadId from get>'
+python3 tools/oa-daemon-client.py --port 4710 set --if-plugin "$id" "$path" 0.5
+```
+
+Run these commands from the repository root. Read the resulting value
+before making a further change. After a load change or lost confirmation,
+inspect the slot again before deciding whether to edit it.
 
 The [Twin MkII DUO observer](../docs/twin-panel-observer.md) is read-only
 in both layouts, even with `--writes`. The optional Linux `panel-compat`

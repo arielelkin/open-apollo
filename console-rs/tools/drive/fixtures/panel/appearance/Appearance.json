@@ -1,4 +1,7 @@
 {
+  "inserts": {
+    "Small-Normal": {}
+  },
   "views": {
     "Input-Line-Big": {},
     "Switch-Red-Tight-Kerning": {}

@@ -602,7 +602,7 @@ impl App {
             self.panel_keyboard.follow_gesture(&actions);
         }
         for a in actions {
-            if self.overlays.input_editor.route(&mut *self.model, self.mixer.input_menu.as_ref(), &a) { continue; }
+            if self.overlays.route_panel(&mut *self.model, &mut self.mixer, &a) { continue; }
             for effect in self.mixer.route(a, &*self.model) {
                 match effect {
                     Effect::Model(Action::Tap(ControlId {
@@ -710,7 +710,9 @@ impl App {
         let menu_open = self.mixer.input_menu.is_some();
         let phantom = crate::panel::phantom_at(active_hits!(self), x, y).cloned();
         if self.dirty {
+            let inspection = crate::panel::inserts::inspect_at(active_hits!(self), x, y).cloned();
             self.rebuild(); // hit values must match what the model holds now
+            if inspection.as_ref() != crate::panel::inserts::inspect_at(active_hits!(self), x, y) { return; }
         }
         // Never reinterpret a displayed OFF request as ON, including
         // later presses in a burst after a fast readback.
@@ -774,15 +776,16 @@ impl App {
         if !self.source.uses_panel() { return; }
         let Some(gpu) = &self.gpu else { return };
         let (x, y) = self.cursor_pt();
-        let hit = self.frame.hits.iter().rev().find(|h| h.rect.contains(x, y));
+        let hits = if self.overlays.modal() { self.overlays.top_hits() } else { &self.frame.hits };
+        let hit = hits.iter().rev().find(|h| h.rect.contains(x, y));
         let icon = if self.interaction.is_dragging_horizontal()
             || (!self.interaction.is_dragging() && hit.is_some_and(|h| matches!(h.kind, rack::HitKind::Horizontal { .. }))) {
             CursorIcon::EwResize
         } else if self.interaction.is_dragging() || hit.is_some_and(|h| matches!(h.kind,
-            rack::HitKind::Knob { .. } | rack::HitKind::Encoder { .. })) {
+            rack::HitKind::Knob { .. } | rack::HitKind::Drag { .. } | rack::HitKind::Encoder { .. })) {
             CursorIcon::NsResize
         } else if hit.is_some_and(|h| !crate::panel::inserts::dismiss(h))
-            || (self.mixer.input_menu.is_none() && crate::panel::input_at(&*self.model, x, y).is_some())
+            || (!self.overlays.modal() && self.mixer.input_menu.is_none() && crate::panel::input_at(&*self.model, x, y).is_some())
         {
             CursorIcon::Pointer
         } else {
@@ -795,6 +798,9 @@ impl App {
     }
 
     fn cancel_panel_drag(&mut self) {
+        if crate::panel::observer(&*self.model).is_some() {
+            self.overlays.cancel_modal_drag(&mut *self.model);
+        }
         if self.overlays.input_editor.turning() {
             self.overlays.input_editor.cancel();
             self.changed();
@@ -1018,7 +1024,7 @@ impl App {
                     self.mixer.drag_cancel();
                     self.deferred_tap = None;
                     self.changed();
-                } else if self.overlays.dismiss_top() {
+                } else if self.overlays.dismiss_top(&mut *self.model) {
                     self.changed();
                 } else if self.mixer.menu.is_some()
                     || self.mixer.popover.is_some()
@@ -1655,7 +1661,10 @@ impl App {
                     if event.logical_key == Key::Named(NamedKey::Escape) {
                         if event.repeat { return; }
                         self.cancel_panel_drag();
-                        if self.overlays.input_editor.close_options() || self.panel_keyboard.escape(&mut self.mixer) { self.changed(); }
+                        if self.overlays.dismiss_top(&mut *self.model) || self.overlays.input_editor.close_options()
+                            || self.panel_keyboard.escape(&mut self.mixer) { self.changed(); }
+                    } else if self.overlays.modal() {
+                        return;
                     } else if !self.interaction.is_dragging()
                         && (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)
                     {

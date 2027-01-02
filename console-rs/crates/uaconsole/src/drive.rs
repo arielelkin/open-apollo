@@ -80,6 +80,7 @@ pub struct Driver {
 }
 
 pub fn name(id: &ControlId) -> String {
+    if crate::panel::inserts::inspect_hit(id).is_some() { return format!("{}:Inspect", id.strip); }
     if id.strip.starts_with("surface/")
         && let Some(kind) = engine_model::PanelControl::from_surface_id(id)
     {
@@ -200,7 +201,7 @@ impl Driver {
             self.panel_keyboard.follow_gesture(&actions);
         }
         for a in actions {
-            if self.overlays.input_editor.route(&mut *self.model, self.mixer.input_menu.as_ref(), &a) { continue; }
+            if self.overlays.route_panel(&mut *self.model, &mut self.mixer, &a) { continue; }
             for effect in self.mixer.route(a, &*self.model) {
                 match effect {
                     Effect::Model(Action::Tap(ControlId { strip, control: Control::Insert(slot) })) => {
@@ -359,6 +360,7 @@ impl Driver {
             "#" => {}
             "size" => {
                 self.mixer.window = Some((num(0)?, num(1)?));
+                self.overlays.cancel_modal_drag(&mut *self.model);
                 crate::panel::cancel_drag(&mut *self.model, &mut self.interaction);
                 self.rebuild();
             }
@@ -445,6 +447,13 @@ impl Driver {
             "key" => {
                 if crate::panel::observer(&*self.model).is_some() {
                     use winit::keyboard::NamedKey;
+                    if self.overlays.modal() {
+                        if arg(0)? == "escape" {
+                            self.overlays.dismiss_top(&mut *self.model);
+                            self.rebuild();
+                        }
+                        return Ok(());
+                    }
                     let filter = match arg(0)? {
                         "text" => self.panel_keyboard.filter(&mut self.mixer, Some(&args[1..].join(" "))),
                         "space" => self.panel_keyboard.filter(&mut self.mixer, Some(" ")),

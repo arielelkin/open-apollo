@@ -15,6 +15,14 @@ SCRIPT is a `uaconsole --drive` script (crates/uaconsole/src/drive.rs). Lines st
     #! tree /devices/0/inputs/0/Stereo/value true      a value the daemon published
     #! no hw set_driver_param 0 *          the opposite
 
+With --native-edit PATH VALUE, seed the loaded synthetic insert with the CLI.
+List every expected committed Gain/Echo pair in order, including the CLI edit:
+
+    #! native 0.63 0.12
+
+All writes must use the load ID from CLI inspection. Check CLI readback after
+the seed and again after the views exit.
+
 Exit 0 when the script ran and every assertion held. The daemon log is printed on failure.
 """
 import argparse
@@ -68,6 +76,8 @@ def main():
                     help="give the daemon the synthetic plug-in catalogue (fixtures/catalogue)")
     ap.add_argument("--native-slots", action="store_true",
                     help="the daemon also publishes native slot lists for that catalogue")
+    ap.add_argument("--native-edit", nargs=2, metavar=("PATH", "VALUE"),
+                    help="load the synthetic insert and edit it via the CLI before driving")
     panel = ap.add_mutually_exclusive_group()
     panel.add_argument("--panel-fixture", action="store_true",
                        help="drive the selected layout against a read-only Twin with --writes")
@@ -78,6 +88,13 @@ def main():
     ap.add_argument("--pipewire-fixture", action="store_true",
                     help="the daemon serves the synthetic pw-dump (mixer-engine/tests/fixtures) as PipeWire")
     a = ap.parse_args()
+    checks = [l[3:].split() for l in a.script.read_text().splitlines() if l.startswith("#! ")]
+    native = [(float(c[1]), float(c[2])) for c in checks if c[0] == "native"]
+    checks = [c for c in checks if c[0] != "native"]
+    if bool(a.native_edit) != bool(native):
+        ap.error("--native-edit and #! native assertions must be used together")
+    if a.native_edit:
+        a.daemon_arg.append("--loaded-native")
     if a.panel_fixture or a.front_panel:
         a.daemon_arg.append("--panel-fixture")
     if a.catalogue or a.native_slots:
@@ -114,6 +131,16 @@ def main():
         def drive(cmd, settings):
             return subprocess.run(cmd, cwd=a.script.parent, text=True, capture_output=True, env=settings)
 
+        if a.native_edit:
+            path, value = a.native_edit
+            client = CONSOLE_RS.parent / "tools" / "oa-daemon-client.py"
+
+            def cli(*args):
+                cmd = [sys.executable, str(client), "--host", "127.0.0.1", "--port", str(port), *args]
+                return json.loads(subprocess.check_output(cmd, env=env))
+
+            load = cli("get", "--plugin", path)["PluginLoadId"]
+            seed = cli("set", "--if-plugin", load, path, value)
         if a.console_peer:
             from concurrent.futures import ThreadPoolExecutor
             peer = [a.uaconsole, "--drive", str(a.console_peer), "--engine", f"127.0.0.1:{port}",
@@ -131,12 +158,24 @@ def main():
         if any(run.returncode for run in runs):
             return 1
         time.sleep(0.5)
+        if a.native_edit:
+            final = cli("get", "--plugin", path)
     finally:
         daemon.terminate()
         daemon.wait()
     entries = [json.loads(l) for l in log.read_text().splitlines() if l.strip()]
-    checks = [l[3:].split() for l in a.script.read_text().splitlines() if l.startswith("#! ")]
     failed = []
+    total = len(checks)
+    if a.native_edit:
+        total += 3  # ordered commits and two CLI readbacks
+        edits = [e for e in entries if e.get("native") == "set"]
+        if ([(e["actual"], e["echo"]) for e in edits] != native
+                or any(not e["committed"] or e["if_plugin"] != load
+                       or e["path"].removesuffix("/value") != path.removesuffix("/value") for e in edits)):
+            failed.append(f"expected guarded commits for {path} on {load}: {native}")
+        for snapshot, expected in ((seed, native[0][0]), (final, native[-1][0])):
+            if snapshot["PluginLoadId"] != load or snapshot["NormalizedValue"] != expected:
+                failed.append(f"expected CLI readback {expected} on {load}, got {snapshot}")
     for c in checks:
         negate = c[0] == "no"
         pat = c[1:] if negate else c
@@ -148,11 +187,11 @@ def main():
     if failed:
         print("--- daemon log")
         for e in entries:
-            if "hw" in e or any(k in e.get("tree", "") for k in ("Stereo", "Link", "Active", "Name")):
+            if "hw" in e or "native" in e or any(k in e.get("tree", "") for k in ("Stereo", "Link", "Active", "Name")):
                 print(json.dumps(e))
     if not a.keep:
         subprocess.run(["rm", "-rf", str(tmp)])
-    print(f"{len(checks) - len(failed)}/{len(checks)} assertions passed")
+    print(f"{total - len(failed)}/{total} assertions passed")
     return 1 if failed else 0
 
 

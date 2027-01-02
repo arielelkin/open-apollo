@@ -2,7 +2,7 @@
 //! also publish saved inserts without a host. Show those as settings.
 use super::*;
 pub mod editor;
-use engine_model::{InputFx, InputFxState};
+use engine_model::{InputFx, InputFxState, SurfaceInsert};
 use rack::{Control, ControlId, Hit};
 
 fn fit_label(ui: &mut Ui, rect: Rect, text: &str, size: f32, color: Rgba, align: Align) {
@@ -41,6 +41,37 @@ pub(super) fn engine_chain(ui: &mut Ui, row: Rect, mixer: &EngineMixer, strip: &
     ui.hit(row, action(&strip.base, &format!("input-menu {} chain", strip.index)), HitKind::Tap);
 }
 
+// Keep the physical card as well as the resolved slot. A right-leg click
+// ceases to name its leader's effect after unlink, even if it stays loaded.
+fn inspect_key(mixer: &EngineMixer, input: usize, fx: SurfaceInsert<'_>) -> Option<String> {
+    let store = mixer.store();
+    let load = store.native_plugin_load(fx.slot)?;
+    Some(format!("input-inspect {input} {} {} {} {} {} {load:?} {:?}",
+        fx.slot.index, fx.slot.base, store.connection()?.generation(), store.tree_revision(), fx.instance?, fx.name?))
+}
+
+pub fn inspect_hit(id: &ControlId) -> Option<(&str, usize, u8)> {
+    let Control::Desktop(key) = &id.control else { return None };
+    let mut parts = key.strip_prefix("input-inspect ")?.split_whitespace();
+    let input = parts.next()?.parse().ok()?;
+    let slot = parts.next()?.parse().ok()?;
+    (parts.next()? == &*id.strip).then_some((key, input, slot))
+}
+
+pub fn inspect_at(hits: &[Hit], x: f32, y: f32) -> Option<&ControlId> {
+    let h = hits.iter().rev().find(|h| h.rect.contains(x, y))?;
+    inspect_hit(&h.id).map(|_| &h.id)
+}
+
+// Rebuild the entire key on open, sync and pointer dispatch. Only a
+// published physical slot that also resolves to its rack slot can match.
+pub fn inspected<'a>(mixer: &'a EngineMixer, key: &str, slot: u8) -> Option<SurfaceInsert<'a>> {
+    let input = key.strip_prefix("input-inspect ")?.split_whitespace().next()?.parse().ok()?;
+    mixer.surface_inserts(input).into_iter().find(|fx| {
+        fx.slot.index == usize::from(slot) && inspect_key(mixer, input, *fx).as_deref() == Some(key)
+    })
+}
+
 fn inspect_engine_chain(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer, input: usize) {
     let slots = mixer.surface_inserts(input);
     let Some(first) = slots.first() else { return };
@@ -63,18 +94,52 @@ fn inspect_engine_chain(ui: &mut Ui, rect: Rect, area: Rect, mixer: &EngineMixer
         let r = row(pos + 1).inset(5., 0., 5., 0.);
         let title = format!("{}   {name}", slot.slot.index.saturating_add(1));
         fit_label(ui, Rect { w: r.w - 105., ..r }, &title, 14., TEXT, Align::Left);
-        fit_label(ui, Rect { x: r.max_x() - 96., w: 96., ..r }, state, 12., DIM, Align::Right);
+        let hint = Rect { x: r.max_x() - 96., w: 96., ..r };
+        if let Some(key) = inspect_key(mixer, input, *slot) {
+            fit_label(ui, hint, "Parameters  ›", 12., GREEN, Align::Right);
+            ui.hit(r, action(&slot.slot.base, &key), HitKind::Tap);
+        } else {
+            fit_label(ui, hint, state, 12., DIM, Align::Right);
+        }
+    }
+}
+
+pub const PARAM_HEADER: f32 = 36.;
+
+// The shared editor without the artwork layout's assignment, preset,
+// power and licensing controls. Keep the Close hit in read-only mode.
+pub fn parameters(ui: &mut Ui, rect: Rect, window: &plugin_ui::PluginWindow,
+                  params: &plugin_ui::ParamSnapshot, editable: bool) {
+    let plugin_ui::Content::Generic(panel) = &window.content else { return };
+    let header = Rect { h: PARAM_HEADER, ..rect };
+    let close = header.inset(header.w - 60., 4., 4., 4.);
+    ui.fill(header, CARD);
+    fit_label(ui, header.inset(12., 0., 223., 0.), &window.chrome.title, 15., TEXT, Align::Left);
+    let note = if editable { "Drag up/down to adjust" } else { "Read only" };
+    label(ui, header.inset(header.w - 220., 0., 72., 0.), note, 12., DIM, Align::Right);
+    ui.fill(close, LINE);
+    label(ui, close, "Close", 12., TEXT, Align::Center);
+    let control = Control::PluginWindow(rack::PluginWindowButton::Close);
+    ui.hit(close, ControlId { strip: window.slot.clone(), control }, HitKind::Tap);
+    let first = ui.hits.len();
+    let body = rect.inset(0., PARAM_HEADER, 0., 0.);
+    panel.build(ui, body, params);
+    if !editable { ui.hits.truncate(first); }
+    let full = panel.size(params).1;
+    if full > body.h {
+        let scale = body.h / full;
+        ui.fill(Rect::new(body.max_x() - 5., body.y + panel.scroll * scale, 4., body.h * scale), DIM);
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum Picker {
+pub(crate) enum Picker {
     Single,
     Slot(usize),
     Chain,
 }
 
-pub(super) fn picker(id: &ControlId) -> Option<(usize, Picker)> {
+pub(crate) fn picker(id: &ControlId) -> Option<(usize, Picker)> {
     let Control::Desktop(name) = &id.control else { return None };
     let mut parts = name.strip_prefix("input-menu ")?.split(' ');
     let input = parts.next()?.parse().ok()?;
@@ -571,6 +636,115 @@ mod tests {
         assert_eq!(words.iter().filter(|s| **s == "Unverified").count(), 2);
         assert!(ui.hits.iter().all(|h| dismiss(h) ||
             matches!(&h.id.control, Control::Desktop(c) if &**c == "input-search")));
+    }
+
+    #[test]
+    fn ordinary_editor_follows_the_linked_leader_and_drops_stale_gestures() {
+        use crate::overlay::{PointerEvent, Routed};
+        use std::time::{Duration, Instant};
+        use ua_engine::{MockEngine, MockOptions, Property, Tree};
+
+        let mut tree = Tree::new();
+        tree.set_value("/NativePluginHosting", true.into());
+        tree.set_value("/devices/3/DeviceTypeID", "Apollo x4".into());
+        tree.set_value("/devices/3/DeviceOnline", true.into());
+        for i in [2, 3] {
+            let input = format!("/devices/3/inputs/{i}");
+            tree.set_value(&format!("{input}/IOType"), "Mic".into());
+            tree.set_value(&format!("{input}/preamps/0/Gain"), 12.0.into());
+            tree.set_value(&format!("{input}/Stereo"), (i == 2).into());
+            tree.set_value(&format!("{input}/Active"), true.into());
+        }
+        let base = "/devices/3/inputs/2/effects/0";
+        tree.set_value(&format!("{base}/EffectName"), "Compressor".into());
+        tree.set_value(&format!("{base}/Power"), true.into());
+        tree.set_value(&format!("{base}/Latency"), 24.0.into());
+        tree.set_value(&format!("{base}/Status"), "".into());
+        tree.set_value(&format!("{base}/EffectInstance"), 41.0.into());
+        tree.set_property(&format!("{base}/PluginLoadId"), Property::from_json(
+            &r#"{"type":"string","readonly":true,"value":"0123456789abcdef0123456789abcdef"}"#.parse().unwrap()));
+        tree.set_value(&format!("{base}/parameters/4/Name"), "Drive".into());
+        tree.set_property(&format!("{base}/parameters/4/NormalizedValue"), Property::from_json(
+            &r#"{"type":"float","value":0.4}"#.parse().unwrap()));
+
+        let server = MockEngine::start(tree, MockOptions::default()).unwrap();
+        let mut m = EngineMixer::connect(server.endpoint(), true);
+        m.select_panel_device(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let assets = assets();
+        let mut stack = overlays(&assets, &m);
+        let mut view = ViewState::default();
+        let menu = action("/devices/3/inputs/3", "input-menu 3 chain");
+        let hit = loop {
+            m.pump();
+            let mut ui = Ui::new(&assets);
+            inspect_engine_chain(&mut ui, SLOT, AREA, &m, 3);
+            if let Some(h) = ui.hits.iter().find(|h| inspect_hit(&h.id).is_some()) { break h.id.clone(); }
+            assert!(Instant::now() < deadline, "no live slot");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(&*hit.strip, base);
+        // A bypassed native instance retains its identity but has no
+        // parameter editor until the engine reports it as powered.
+        m.store_mut().apply([(format!("{base}/Power"), false.into())]);
+        let mut off = Ui::new(&assets);
+        inspect_engine_chain(&mut off, SLOT, AREA, &m, 3);
+        assert!(labels(&off).contains(&"Power off"));
+        assert!(off.hits.iter().all(|h| inspect_hit(&h.id).is_none()));
+        m.store_mut().apply([(format!("{base}/Power"), true.into())]);
+        let open = Action::Tap(hit);
+        view.input_menu = Some(menu.clone());
+        assert!(stack.route_panel(&mut m, &mut view, &open));
+        assert!(view.input_menu.is_none() && stack.modal());
+        assert_eq!(stack.pointer(PointerEvent::Down { x: 1., y: 1., double: true }, &mut m), Routed::Consumed);
+        assert!(stack.modal(), "the second press before the first frame closed the editor");
+        let (x, y) = loop {
+            m.pump();
+            stack.sync(&mut m);
+            let mut ui = Ui::new(&assets);
+            stack.build(&mut ui, AREA);
+            if let Some(h) = stack.top_hits().iter().find(|h| h.id.control == Control::PluginParam(4)) {
+                assert!(labels(&ui).contains(&"Drive"));
+                assert_eq!(stack.top_hits().len(), 2); // Only Drive and Close.
+                break h.rect.center();
+            }
+            assert!(Instant::now() < deadline, "no editable control");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        m.store_mut().set_writes_enabled(false);
+        stack.sync(&mut m);
+        let mut ui = Ui::new(&assets);
+        stack.build(&mut ui, AREA);
+        assert!(labels(&ui).contains(&"Read only"));
+        assert_eq!(stack.top_hits().len(), 1);
+        let (cx, cy) = stack.top_hits()[0].rect.center();
+        m.store_mut().set_writes_enabled(true);
+        // Close still works if the write gate or the readback has changed
+        // between the displayed frame and dispatch.
+        m.store_mut().apply([(format!("{base}/parameters/4/NormalizedValue"), 0.6.into())]);
+        assert_eq!(stack.pointer(PointerEvent::Down { x: cx, y: cy, double: false }, &mut m), Routed::Changed);
+        assert!(!stack.modal());
+        assert_eq!(m.store().retained_subscriptions().count(), 0);
+        view.input_menu = Some(menu.clone());
+        assert!(stack.route_panel(&mut m, &mut view, &open));
+        stack.sync(&mut m);
+        stack.build(&mut Ui::new(&assets), AREA);
+        // A double-click opening the editor must not start a new gesture.
+        assert_eq!(stack.pointer(PointerEvent::Down { x, y, double: true }, &mut m), Routed::Consumed);
+        stack.pointer(PointerEvent::Move { x, y: y - 10., fine: false }, &mut m);
+        stack.pointer(PointerEvent::Up { x, y: y - 10. }, &mut m);
+        assert_eq!(m.store().pending_plugin_value(&ua_engine::InsertPaths::from_slot(base),
+            "0123456789abcdef0123456789abcdef", 4), None);
+        assert_eq!(stack.pointer(PointerEvent::Down { x, y, double: false }, &mut m), Routed::Changed);
+        // Unlink between down and motion, before the next frame.
+        m.store_mut().apply([("/devices/3/inputs/2/Stereo".into(), false.into())]);
+        assert_eq!(stack.pointer(PointerEvent::Move { x, y: y - 25., fine: false }, &mut m), Routed::Changed);
+        assert!(!stack.modal());
+        assert_eq!(m.store().retained_subscriptions().count(), 0);
+        view.input_menu = Some(menu);
+        assert!(stack.route_panel(&mut m, &mut view, &open));
+        assert!(!stack.modal());
+        assert!(server.write_commands().is_empty());
     }
 
     #[test]

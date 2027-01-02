@@ -285,6 +285,7 @@ pub struct OverlayStack {
     area: Rect,
     /// The top panel took the pointer-down: moves and the release go to it.
     captured: bool,
+    opening_parameters: bool,
     /// A panel reopened while open (layer id): the shell focuses its window.
     pub focus: Option<String>,
 }
@@ -304,6 +305,7 @@ impl OverlayStack {
             hook,
             area: Rect::default(),
             captured: false,
+            opening_parameters: false,
             focus: None,
         }
     }
@@ -315,6 +317,7 @@ impl OverlayStack {
     pub fn push(&mut self, panel: Box<dyn Panel>) {
         self.panels.push(panel);
         self.captured = false;
+        self.opening_parameters = false;
     }
 
     /// The layer id of the topmost panel (its OS window, where windows are separate).
@@ -332,6 +335,21 @@ impl OverlayStack {
             rack::Control::Insert(slot) if !text.is_empty() => self.on_open_plugin(&id.strip, slot, &*model),
             _ => false,
         }
+    }
+
+    /// Local panel operations are resolved before the mixer's modifier,
+    /// assignment and desktop command paths.
+    pub fn route_panel(&mut self, model: &mut dyn MixerModel, view: &mut rack::ViewState, a: &rack::Action) -> bool {
+        use crate::panel::inserts;
+        if let rack::Action::Tap(id) = a && let Some((key, input, slot)) = inserts::inspect_hit(id) {
+            if view.input_menu.as_ref().and_then(inserts::picker) == Some((input, inserts::Picker::Chain)) {
+                view.input_menu = None;
+                model.pump();
+                self.opening_parameters = self.on_open_plugin(key, slot, model);
+            }
+            return true;
+        }
+        self.input_editor.route(model, view.input_menu.as_ref(), a)
     }
 
     /// Asks the hook for a panel for `strip_id`/`slot` and opens it, or raises the one already
@@ -455,10 +473,21 @@ impl OverlayStack {
         self.captured = false;
     }
 
+    pub fn modal(&self) -> bool {
+        self.panels.last().is_some_and(|p| p.modal())
+    }
+
+    /// Focus or scale changed while a modal editor held a gesture.
+    pub fn cancel_modal_drag(&mut self, model: &mut dyn MixerModel) {
+        if self.captured && self.modal() {
+            self.pointer(PointerEvent::Up { x: 0., y: 0. }, model);
+        }
+    }
+
     /// Escape: closes the top modal panel.
-    pub fn dismiss_top(&mut self) -> bool {
-        if self.panels.last().is_some_and(|p| p.modal()) {
-            self.panels.pop();
+    pub fn dismiss_top(&mut self, model: &mut dyn MixerModel) -> bool {
+        if self.modal() {
+            self.panels.pop().unwrap().closed(model);
             self.captured = false;
             return true;
         }
@@ -505,6 +534,13 @@ impl OverlayStack {
 
     /// Routes a pointer event (window points) to the top panel.
     pub fn pointer(&mut self, ev: PointerEvent, model: &mut dyn MixerModel) -> Routed {
+        // The second press of a double-click on Parameters may fall on a
+        // control, or outside the newly centred dialog and dismiss it.
+        if let PointerEvent::Down { double, .. } = ev
+            && std::mem::take(&mut self.opening_parameters) && double && self.modal()
+        {
+            return Routed::Consumed;
+        }
         let Some(top) = self.panels.last() else {
             return Routed::ToMixer;
         };
@@ -517,7 +553,7 @@ impl OverlayStack {
                 self.captured = inside;
                 if !inside {
                     if modal {
-                        self.panels.pop();
+                        self.dismiss_top(model);
                         return Routed::Changed;
                     }
                     return Routed::ToMixer;
@@ -613,7 +649,7 @@ mod tests {
                 Some(Box::new(InsertPanel(strip.into(), slot)))
             }
         }
-        let model = PreviewMixer::default();
+        let mut model = PreviewMixer::default();
         let opens = Rc::new(Cell::new(0));
         let mut stack = OverlayStack::new(Box::new(Hook(opens.clone())));
         for (strip, slot) in [("in0", 0), ("in0", 1), ("in1", 0)] {
@@ -629,7 +665,7 @@ mod tests {
             assert!(!stack.captured);
         }
         assert_eq!(opens.get(), 3);
-        assert!(stack.dismiss_top());
+        assert!(stack.dismiss_top(&mut model));
         assert!(stack.on_open_plugin("in0", 0, &model));
         assert_eq!(opens.get(), 4);
         assert_eq!(stack.panels.len(), 3);
@@ -711,7 +747,7 @@ mod tests {
         );
         assert!(stack.panels.is_empty());
         stack.on_open_plugin("aux0", 0, &model);
-        assert!(stack.dismiss_top());
-        assert!(!stack.dismiss_top());
+        assert!(stack.dismiss_top(&mut model));
+        assert!(!stack.dismiss_top(&mut model));
     }
 }

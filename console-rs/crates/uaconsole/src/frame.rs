@@ -61,6 +61,10 @@ pub fn build_frame(
         // Paint above the live meters without invalidating the cached controls.
         overlays.input_editor.build(&mut ui, observer, view.input_menu.as_ref(), area);
         overlays.input_editor.pages.build(&mut ui, observer, view, area);
+        if !observer.panel_only() && overlays.modal() {
+            ui.hits.clear();
+            overlays.build(&mut ui, area);
+        }
         crate::panel::layout(panel, crate::panel::interactive(observer))
     } else {
         let layout = build_window_with(&mut ui, model, view);

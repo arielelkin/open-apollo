@@ -322,7 +322,7 @@ impl EngineMixer {
                 let tapered = self.surface_number(&p.gain())?;
                 if !(tapers::preamp::MIN_DB..=tapers::preamp::MAX_DB).contains(&db)
                     || (!mirrored && (db - tapers::preamp::db_from_tapered(tapered)).abs() > 1.0)
-                    || self.str_at(&p.custom_display_text()).is_some_and(|v| v.chars().any(|c| c.is_ascii_digit()))
+                    || self.str_at(&p.custom_display_text()).and_then(crate::custom_gain_text).is_some()
                 { return None; }
                 watch(&p.gain_db());
                 watch(&p.knob_steps());

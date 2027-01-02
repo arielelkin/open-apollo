@@ -292,6 +292,38 @@ const RIGHT_GAIN: &str = "/devices/0/inputs/3/preamps/0/GainTapered";
 const RIGHT_DB: &str = "/devices/0/inputs/3/preamps/0/Gain";
 
 #[test]
+fn custom_gain_text_blocks_standard_turns_on_linked_and_unlinked_inputs() {
+    let custom = "/devices/0/inputs/3/preamps/0/PreampGainCustomDisplayText";
+    let link = "/devices/0/inputs/2/Stereo";
+    let mut t = tree();
+    t.set_value(custom, "---".into());
+    let server = MockEngine::start(t, MockOptions::default()).unwrap();
+    let mut m = live(&server);
+    refresh_other_input(&mut m);
+    let stale = m.surface_control(Gain(2)).unwrap();
+    assert_eq!(m.surface_gain_custom_text(3), None);
+
+    server.push(custom, "Step  4");
+    refresh_other_input(&mut m);
+    assert_eq!(m.surface_gain_custom_text(2), None);
+    assert_eq!(m.surface_gain_custom_text(3), Some("Step  4"));
+    assert!(m.surface_control(Gain(2)).is_none());
+    gesture(&mut m, stale, 0.2);
+    assert_eq!(m.store().writer().gesture_depth(), 0);
+
+    server.push(link, false);
+    refresh_other_input(&mut m);
+    assert_eq!(m.surface_gain_custom_text(3), Some("Step  4"));
+    assert!(m.surface_control(Gain(2)).is_some());
+    assert!(m.surface_control(Gain(3)).is_none());
+
+    m.store_mut().apply([(custom.into(), Value::Null)]);
+    assert_eq!(m.surface_gain_custom_text(3), None);
+    assert!(m.surface_control(Gain(3)).is_some());
+    assert!(server.write_commands().is_empty());
+}
+
+#[test]
 fn linked_gain_accepts_staggered_or_batched_echoes_and_cancels_on_conflict() {
     for order in ["tapered first", "db first", "together"] {
         let server = MockEngine::start(tree(), MockOptions::default()).unwrap();

@@ -56,8 +56,10 @@ pub fn cancel_drag(model: &mut dyn MixerModel, interaction: &mut rack::Interacti
 }
 
 pub fn overlays(assets: &Assets, model: &dyn MixerModel) -> OverlayStack {
-    if observer(model).is_some() {
-        OverlayStack::new(Box::new(PlaceholderHook))
+    if let Some(mixer) = observer(model) {
+        if mixer.panel_only() { return OverlayStack::new(Box::new(PlaceholderHook)); }
+        // No spec, installation, web component or preference discovery.
+        OverlayStack::new(Box::new(crate::plugin::PluginUiHook::default()))
     } else {
         OverlayStack::new(Box::new(crate::plugin::PluginUiHook::new(&assets.images)))
     }
@@ -101,6 +103,10 @@ fn live(mixer: &EngineMixer) -> bool {
     mixer.desktop().is_none_or(|s| matches!(s.phase(),
         "observer" | "ready" | "select" | "finish" | "interrupt" | "stopping"))
         && mixer.surface_ready()
+}
+
+fn stock_device(mixer: &EngineMixer) -> Option<usize> {
+    mixer.surface_device().filter(|&device| !mixer.store().tree().is_panel(device))
 }
 
 pub fn input_at(model: &dyn MixerModel, x: f32, y: f32) -> Option<usize> {
@@ -159,6 +165,10 @@ impl Button {
     fn new(mixer: &EngineMixer, kind: PanelControl) -> Self {
         let id = mixer.surface_control(kind);
         Self { available: id.is_some() || mixer.panel_was_enabled(kind), id }
+    }
+
+    fn muted_label(&self, mixer: &EngineMixer, mute_only: bool) -> &'static str {
+        if mute_only || (self.id.is_none() && stock_device(mixer).is_some()) { "MUTED" } else { "UNMUTE" }
     }
 }
 
@@ -248,7 +258,9 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
             label(ui, selector, &source, 16.0, TEXT, Align::Center);
         }
     }
-    if let Some(p) = strip.preamp.as_ref().filter(|p| mixer.surface_has(&p.gain_db())) {
+    if let Some(p) = strip.preamp.as_ref().filter(|p| {
+        mixer.surface_has(&p.gain_db()) || mixer.surface_gain_custom_text(index).is_some()
+    }) {
         let gain = mixer.surface_number(&p.gain_db());
         let dial = if chain { Rect::new(x + 47., 112., 84., 84.) } else { Rect::new(x + 33., 120., 112., 112.) };
         knob::draw(ui, mixer, PanelControl::Gain(index), dial, gain, focus);
@@ -274,10 +286,18 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         switch(ui, phantom, title, flag(&p.phantom()), AMBER, button);
     }
     let cell = |i| Rect { x: x + 98.0 * i as f32, w: if i == 0 { 92.0 } else { 80.0 }, ..row(if compact { 2 } else { 3 }) };
-    if mixer.surface_has(&strip.stereo()) {
+    let stereo = strip.stereo();
+    let stock = stock_device(mixer).and_then(|device| mixer.store().topology_for_device(device));
+    let linked = stock.is_some_and(|topology| topology.all_inputs.iter().any(|leader| {
+        leader.right_index.is_some_and(|right| index == leader.index || index == right)
+    }));
+    if linked || mixer.surface_has(&stereo) {
+        // The conventional mixer folds a pair using the leader. The observer
+        // instead reports and draws each physical link bit independently.
+        let state = if linked { Some(true) } else { flag(&stereo).map(|value| stock.is_none() && value) };
         let button = strip.preamp.as_ref().map(|_| Button::new(mixer, PanelControl::Link)).unwrap_or_default();
         if button.id.is_none() { disabled.push((link, Hint::Blocked(PanelControl::Link))); }
-        switch(ui, link, "Stereo link", flag(&strip.stereo()), GREEN, button);
+        switch(ui, link, "Stereo link", state, GREEN, button);
     }
     if let Some(p) = &strip.preamp {
         if mixer.surface_has(&p.phase()) {
@@ -313,7 +333,9 @@ fn input<'a>(ui: &mut Ui<'a>, bars: Option<&mut Ui<'a>>, mixer: &EngineMixer,
         inserts::engine_chain(ui, monitor_row, mixer, strip);
         // A stock strip mute is not an independent hardware monitor send.
         if let Some(muted) = mixer.surface_input_mute(index) {
-            mute_button(ui, mute_row, 0.0, Some(muted), Button::new(mixer, PanelControl::InputMute(index)), "UNMUTE");
+            let button = Button::new(mixer, PanelControl::InputMute(index));
+            let muted_label = button.muted_label(mixer, false);
+            mute_button(ui, mute_row, 0.0, Some(muted), button, muted_label);
         }
         return;
     }
@@ -667,19 +689,110 @@ mod tests {
     }
 
     #[test]
-    fn mute_title_and_red_fill_follow_readback_even_when_read_only() {
+    fn stock_link_follows_the_mixer_pair_on_both_physical_cards() {
+        use ua_engine::{Snapshot, Store, Tree};
+        let assets = assets();
+        let mut tree = Tree::new();
+        tree.set_value("/devices/7/DeviceTypeID", "Apollo x4".into());
+        for index in 4..8 {
+            let base = format!("/devices/7/inputs/{index}");
+            tree.set_value(&format!("{base}/IOType"), "Mic".into());
+            tree.set_value(&format!("{base}/preamps/0/Gain"), (20.0 + index as f64).into());
+            tree.set_value(&format!("{base}/preamps/0/Phase"), (index == 5).into());
+            if index >= 6 { tree.set_value(&format!("{base}/Stereo"), false.into()); }
+        }
+        let left = "/devices/7/inputs/4/Stereo";
+        let right = "/devices/7/inputs/5/Stereo";
+        for (leader, follower) in [(true, Some(false)), (true, None), (false, Some(true))] {
+            let mut tree = tree.clone();
+            tree.set_value(left, leader.into());
+            if let Some(value) = follower { tree.set_value(right, value.into()); }
+            let mut mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+            mixer.select_panel_device(7);
+            assert_eq!(mixer.surface_flag(right), follower);
+            assert_eq!(mixer.panel_surface().inputs.len(), 4);
+            let mut ui = Ui::new(&assets);
+            for (strip, card) in input_cards(mixer.panel_surface(), true) {
+                input(&mut ui, None, &mixer, strip, card, false, false, &mut Meters::default(), &mut vec![]);
+                let active = |caption: &str| {
+                    let rect = ui.list.items.iter().find_map(|draw| match draw {
+                        Draw::Text { text, rect, .. } if text == caption && card.contains(rect.center().0, rect.center().1) => Some(*rect),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("missing {caption} on input {}", strip.index));
+                    ui.list.items.iter().any(|draw| matches!(draw, Draw::Fill { rect: fill, color } if *fill == rect && *color == GREEN))
+                };
+                let gain = Rect::new(card.x + 14.0, 130.0, card.w - 28.0, 95.0);
+                assert_eq!(ui.list.text_in(gain), Some(format!("{} dB", strip.index + 20)));
+                assert_eq!(active("Ø Inv"), strip.index == 5);
+                assert_eq!(active("Stereo link"), leader && strip.index < 6);
+            }
+            assert!(ui.hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn stock_snapshot_mute_displays_readback_without_a_pointer_or_keyboard_action() {
+        use ua_engine::{Snapshot, Store, Tree};
+        use winit::keyboard::NamedKey;
+        let assets = assets();
+        let mut tree = Tree::new();
+        for device in [2, 7] {
+            let unit = format!("/devices/{device}");
+            tree.set_value(&format!("{unit}/DeviceTypeID"), "Apollo x4".into());
+            let mon = format!("{unit}/outputs/9");
+            tree.set_value(&format!("{mon}/CRMonitorLevelTapered"), 0.5.into());
+            tree.set_value(&format!("{mon}/Mute"), (device == 7).into());
+        }
+        let input = "/devices/7/inputs/4";
+        tree.set_value(&format!("{input}/IOType"), "Mic".into());
+        tree.set_value(&format!("{input}/preamps/0/Gain"), 24.0.into());
+        tree.set_value(&format!("{input}/Mute"), true.into());
+        let mut mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+        mixer.select_panel_device(7);
+        for writes in [false, true] {
+            mixer.store_mut().set_engine_writes(writes);
+            let mut ui = Ui::new(&assets);
+            let mut keyboard = Keyboard::default();
+            draw(&mut ui, None, &mixer, mixer.panel_surface(), &mut Meters::default(), &mut keyboard);
+            let red_mutes: Vec<_> = ui.list.items.iter().filter_map(|draw| match draw {
+                Draw::Fill { rect, color } if *color == MUTE_FILL => ui.list.text_in(*rect),
+                _ => None,
+            }).collect();
+            assert_eq!(red_mutes, ["MUTED", "MUTED"]);
+            assert!(ui.hits.is_empty());
+            assert!(keyboard.key(&ui.hits, NamedKey::Tab, false).is_empty());
+            assert!(keyboard.key(&ui.hits, NamedKey::Enter, false).is_empty());
+        }
+    }
+
+    #[test]
+    fn mute_caption_preserves_interactive_and_observer_grant_states() {
+        use ua_engine::{Snapshot, Store, Tree};
         let assets = assets();
         let row = Rect::new(42.0, 422.0, 178.0, 42.0);
         let id = ControlId { strip: "panel".into(), control: Control::MonitorMute };
-        for enabled in [false, true] {
-            for (muted, title) in [(None, "—"), (Some(false), "MUTE"), (Some(true), "UNMUTE")] {
-                let mut ui = Ui::new(&assets);
-                mute_button(&mut ui, row, 78.0, muted, Button { id: enabled.then(|| id.clone()), available: enabled }, "UNMUTE");
-                assert_eq!(ui.list.text_in(row).as_deref(), Some(title));
-                assert_eq!(ui.hit_rect(&id), (enabled && muted.is_some()).then_some(row));
-                let red = ui.list.items.iter().any(|d| matches!(d, Draw::Fill { color, .. }
-                    if color.a == 1.0 && color.r > 0.7 && color.g < 0.3 && color.b < 0.3));
-                assert_eq!(red, muted == Some(true));
+        for observer in [false, true] {
+            let mut tree = Tree::new();
+            tree.set_value("/devices/0/DeviceTypeID", "Apollo Twin MkII".into());
+            if observer { tree.set_value("/devices/0/PanelReadOnly", true.into()); }
+            let mut mixer = EngineMixer::new(Store::from_snapshot(Snapshot::new(tree, Default::default())));
+            if !observer { mixer.select_panel_device(0); }
+            for (has_action, available, mute_only, muted_title) in [
+                (true, true, false, "UNMUTE"),
+                (false, true, false, if observer { "UNMUTE" } else { "MUTED" }),
+                (false, false, false, if observer { "UNMUTE" } else { "MUTED" }),
+                (false, false, true, "MUTED"),
+            ] {
+                for (muted, title) in [(None, "—"), (Some(false), "MUTE"), (Some(true), muted_title)] {
+                    let mut ui = Ui::new(&assets);
+                    let button = Button { id: has_action.then(|| id.clone()), available };
+                    let muted_label = button.muted_label(&mixer, mute_only);
+                    mute_button(&mut ui, row, 78.0, muted, button, muted_label);
+                    assert_eq!(ui.list.text_in(row).as_deref(), Some(title));
+                    assert_eq!(ui.hit_rect(&id), (has_action && muted.is_some()).then_some(row));
+                    let red = ui.list.items.iter().any(|d| matches!(d, Draw::Fill { color, .. } if *color == MUTE_FILL));
+                    assert_eq!(red, muted == Some(true));
+                }
             }
         }
     }
