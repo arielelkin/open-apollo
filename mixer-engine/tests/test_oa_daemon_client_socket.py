@@ -258,6 +258,7 @@ def test_engine_checks_socket_before_sending(client, local, monkeypatch, bad):
         ["panel", "--set-preamp", "1", "source", "Line"], ["panel", "--set-preamp", "1", "source", "on"],
         ["panel", "--set-preamp", "1", "source", "hiz"], ["panel", "--set-preamp", "1", "48v", "on"],
         ["panel", "--set-preamp", "1", "phase", "1"], ["panel", "--set-preamp", "1", "phase", "OFF"],
+        ["panel", "--set-preamp", "2", "link", "on"], ["panel", "--set-preamp", "1", "link", "true"],
         ["panel", "--set-preamp", "1", "phase"], ["panel", "--set-pre", "1", "phase", "on"],
         ["set", PATH + "?if_panel=" + NONCE, "true"], ["get", PATH], ["watch", PATH],
     ]],
@@ -690,6 +691,8 @@ def relays(preamps, observer):
 
 @pytest.mark.parametrize("options,path,before,target,initial,following", [
     (("--set-preamp", "1", "lowcut", "on"), LOWCUT, False, True, PREAMP_KEYS, PREAMP_KEYS),
+    (("--set-preamp", "1", "lowcut", "on"), LOWCUT, False, True, " lowcut1 link1", " lowcut1"),
+    (("--set-gain", "2", "31"), GAIN_PATHS[1], 32.0, 31.0, " gain2", " link1 gain2"),
     (("--set-preamp", "2", "phase", "off"), PHASE, True, False,
      " gain1 lowcut1 phase1 phase2", " gain1 lowcut1 phase1 phase2"),
     (("--set-preamp", "2", "phase", "on"), PHASE, False, True, " phase2", " phase2"),
@@ -709,6 +712,8 @@ def test_engine_guarded_preamp(session, relays, observer, capsys, options, path,
     prop = state.get_prop_dict(path)
     prop["value"] = before
     relays["value"] = NONCE + MIXER + initial
+    if "link1" in initial + following:
+        mark_pair(state)
     if options[0] == "--set-gain":
         state.get_prop_dict(SOURCE_2)["value"] = "Line"
     if initial == " phase2":
@@ -865,3 +870,90 @@ def test_engine_source_needs_exact_successor(session, relays, observer, capsys, 
     assert "heartbeat stopped" not in captured.err
     assert code == 1 and sum(command.startswith("set ") for command in commands) == 1
     assert json.loads(captured.out) == dict(device="0", result="unknown", snapshot={})
+
+
+STEREO = [f"/devices/0/inputs/{i}/Stereo/value" for i in (0, 1)]
+UNLINKED = " gain1 lowcut1 phase1 source1 link1 gain2 lowcut2 phase2 source2"
+
+
+def mark_pair(state):
+    for path in STEREO:
+        state.get_prop_dict(path).update(value=False, panel_readback=True, readonly=True, type="bool")
+    state.get_prop_dict(STEREO[0])["panel_action"] = "link1"
+    for path in (SOURCE_1, SOURCE_2):
+        state.get_prop_dict(path)["value"] = "Line"
+
+
+@pytest.fixture
+def pair(relays, observer):
+    mark_pair(observer.state)
+    relays["value"] = NONCE + MIXER + UNLINKED
+    return relays
+
+
+@pytest.mark.parametrize("path,update", [
+    (STEREO[0], {"panel_action": "link2"}),
+    (STEREO[1], {"panel_action": "link1"}),
+    (STEREO[1], {"value": True}),
+    (STEREO[1], {"value": 0}),
+    (STEREO[1], {"readonly": False}),
+    (STEREO[0], {"type": "string"}),
+    (STEREO[1], {"panel_readback": False}),
+    (GAIN_PATHS[1], {"panel_readback": False}),
+    ("/devices/0/PanelControls", {"value": NONCE + MIXER + PREAMP_KEYS}),
+    ("/devices/0/PanelControls", {"value": NONCE + MIXER + " gain2 link1"}),
+    ("/devices/0/PanelControls", {"value": NONCE + MIXER + " link1 link1"}),
+])
+def test_link_requires_pair(session, pair, observer, capsys, path, update):
+    observer.state.get_prop_dict(path).update(update)
+    code, commands = session("--set-preamp", "1", "link", "on")
+    assert code == 1 and not any(c.startswith("set ") for c in commands)
+    assert json.loads(capsys.readouterr().out)["result"] == "unavailable"
+
+
+@pytest.mark.parametrize("case", ["on", "off", "split", "lost", "gain", "peer", "independent", "changed"])
+def test_link_confirmation(session, pair, observer, capsys, case):
+    state = observer.state
+    target = case != "off"
+    if not target:
+        for path in STEREO:
+            state.get_prop_dict(path)["value"] = True
+        pair["value"] = NONCE + MIXER + " link1"
+    params = dict(PARAMS, expected=json.dumps(not target))
+
+    def pulse(tick):
+        state.get_prop_dict("/MeterPulse")["value"] = tick
+        return [dict(path="/MeterPulse/value", data=tick)]
+
+    def applied():
+        if case == "changed":
+            return [dict(path=STEREO[0], parameters=params, error="openapollo.panel_changed")]
+        pair["value"] = NEXT + MIXER + (" link1" if target else UNLINKED)
+        for path in STEREO:
+            state.get_prop_dict(path)["value"] = target
+        if case == "split":
+            state.get_prop_dict(STEREO[1])["value"] = False
+        elif case == "lost":
+            pair["value"] = NEXT + MIXER
+        elif case == "gain":
+            state.get_prop_dict(GAIN_PATHS[1])["value"] += 1
+        elif case == "independent":
+            pair["value"] += " gain2"
+        return [dict(path=STEREO[0], data=target, parameters=dict(params, next_panel=NEXT)), *pulse(2)]
+
+    def after_get(tag):
+        if tag == 3 and case in ("on", "off", "peer"):
+            if case == "peer":
+                state.get_prop_dict(STEREO[1])["panel_readback"] = False
+            return pulse(3)
+        return []
+
+    code, commands = session("--set-preamp", "1", "link", "on" if target else "off",
+                             receipt=applied, after_get=after_get)
+    assert [c for c in commands if c.startswith("set ")] == [
+        f"set {STEREO[0]}?if_panel={NONCE}&expected={params['expected']}"
+        f"&until_ns=125000000000&func_id=2 {json.dumps(target)}"]
+    result = "confirmed" if case in ("on", "off") else "changed" if case == "changed" else "unknown"
+    assert code == int(result != "confirmed")
+    snapshot = dict.fromkeys(STEREO, target) if not code else {}
+    assert json.loads(capsys.readouterr().out) == dict(device="0", result=result, snapshot=snapshot)

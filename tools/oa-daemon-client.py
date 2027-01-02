@@ -33,6 +33,7 @@ With preamp controls enabled, use --set-gain CHANNEL DB with an absolute gain
 from 10 to 65 dB in whole-dB steps on the channel's current source. Use
 --set-preamp CHANNEL lowcut|phase|pad on|off for a switch setting or
 --set-preamp CHANNEL source mic|line for the rear input source.
+Use --set-preamp CHANNEL link on|off on the first input of an offered pair.
 
 The daemon speaks NUL-terminated messages: commands are text
 ("set <path> <value>"), replies and pushes are JSON {"path":..., "data":...}.
@@ -385,6 +386,7 @@ PREAMP_FIELDS = {
     "phase": ("Phase", "phase"),
     "source": ("IOType", "source"),
     "pad": ("Pad", "PAD"),
+    "link": ("Stereo", "LINK"),
 }
 PANEL_EDIT_OPTIONS = ("--mute", "--set-output", "--set-gain", "--set-preamp")
 OUTPUT_WINDOW_NS = 2_000_000_000
@@ -677,7 +679,7 @@ def cmd_engine_output(conn, args):
             if not mute_only:
                 current = confirm_output(snapshots, offer, key, target, successor)
                 engine_remaining(args)
-                observed[path] = current
+                observed = current
             result = "confirmed"
     except (AttributeError, KeyError, TypeError, ValueError, OSError, StopIteration, KeyboardInterrupt) as e:
         print(f"{label} request failed ({e})", file=sys.stderr)
@@ -699,11 +701,20 @@ def gain_db(db, *, allow_zero=False):
     raise ValueError("expected a gain from 10 to 65 dB in whole-dB steps")
 
 
+def link_key(channel):
+    return f"link{channel if channel % 2 else channel - 1}"
+
+
+def stereo_path(channel):
+    return f"/devices/0/inputs/{channel - 1}/Stereo/value"
+
+
 def preamp_snapshot(tree, values, eligible):
     readings, sources = {}, {}
     channels = {}
     eligible_keys = set(eligible)
-    for index, row in tree["children"]["inputs"]["children"].items():
+    inputs = tree["children"]["inputs"]["children"]
+    for index, row in inputs.items():
         io = row.get("properties", {}).get("IOType", {})
         preamps = row.get("children", {}).get("preamps", {}).get("children", {})
         observed = {pre_index for pre_index, preamp in preamps.items()
@@ -728,6 +739,8 @@ def preamp_snapshot(tree, values, eligible):
             raise ValueError("missing marked physical preamp readback")
         lane = [key]
         for field, (prop_name, _) in PREAMP_FIELDS.items():
+            if field == "link":
+                continue  # Validate the pair once both physical preamps are known.
             prop = io if field == "source" else props.get(prop_name, {})
             if "panel_action" not in prop:
                 continue
@@ -743,7 +756,7 @@ def preamp_snapshot(tree, values, eligible):
             if field == "pad" and action in eligible_keys and source != "Mic":
                 raise ValueError("PAD requires a Mic source")
             readings[action] = (switch_path, value)
-        offered = bool(eligible_keys.intersection(lane))
+        offered = bool(eligible_keys.intersection(lane)) or link_key(channel) in eligible_keys
         readings[key] = (path, gain_db(values[path], allow_zero=source == "Line" or not offered))
         reported = preamp + "/HiZ/value" in values
         hi_z = None
@@ -756,6 +769,21 @@ def preamp_snapshot(tree, values, eligible):
                 raise ValueError("unconfirmed preamp source")
         sources[channel] = (source, reported, hi_z)
         channels[channel] = lane
+    for leader, lane in channels.items():
+        if leader % 2 == 0 or "panel_action" not in inputs[str(leader - 1)]["properties"].get("Stereo", {}):
+            continue
+        key = f"link{leader}"
+        linked = values.get(stereo_path(leader))
+        for channel in (leader, leader + 1):
+            if channel not in channels:
+                raise ValueError("missing physical LINK peer")
+            stereo = inputs[str(channel - 1)]["properties"]["Stereo"]
+            if (stereo.get("type") != "bool" or stereo.get("readonly") is not True
+                    or type(linked) is not bool or values.get(stereo_path(channel)) is not linked
+                    or (linked and eligible_keys.intersection(channels[channel]))):
+                raise ValueError("invalid physical LINK pair")
+        readings[key] = (stereo_path(leader), linked)
+        lane.append(key)
     offered = [key for channel in sorted(channels) for key in channels[channel] if key in eligible_keys]
     if not readings or list(eligible) != offered:
         raise ValueError("invalid mixer preamp offer")
@@ -771,7 +799,7 @@ def output_snapshot(snapshot):
             or grant.get("panel_backend") != "engine-v1"
             or grant.get("panel_control") is not True or grant.get("readonly") is not True
             or not re.fullmatch(r"(?:[0-9a-f]{32}(?:" + OUTPUT_GRANT + "|" + MIXER_GRANT
-                                + r"(?: (?:gain|lowcut|phase|source|pad)[1-9][0-9]*)*))?", grant["value"])):
+                                + r"(?: (?:gain|lowcut|phase|source|pad|link)[1-9][0-9]*)*))?", grant["value"])):
         raise ValueError("invalid output offer")
     nonce, _, offer = grant["value"].partition(" ")
     profile, *keys = offer.split(" ")
@@ -825,7 +853,8 @@ def confirm_output(snapshots, offer, key, target, successor):
     _, before, sources, eligible_preamps = offer
     expected = before.copy()
     expected[key] = (before[key][0], target)
-    confirmation = output_snapshot(next(snapshots))
+    snapshot = next(snapshots)
+    confirmation = output_snapshot(snapshot)
     # Each snapshot already checks canonical grant order and uniqueness.
     changed = set(eligible_preamps).symmetric_difference(confirmation[3])
     if key.startswith("source"):
@@ -836,10 +865,22 @@ def confirm_output(snapshots, offer, key, target, successor):
     elif key.startswith("gain") or key in ("level", "mute", "dim", "mono"):
         # A gain or MON edit can cross the owner's relay eligibility boundary.
         changed = {action for action in changed if not action.startswith(("source", "pad"))}
+    observed = {}
+    if key.startswith("link"):
+        leader = int(key[4:])
+        # Both snapshots require equal measured Stereo flags on the same pair.
+        peer = stereo_path(leader + 1)
+        observed[peer] = snapshot[1][peer]
+        for channel in (leader, leader + 1):
+            changed.difference_update(f"{field}{channel}" for field in ("gain", *PREAMP_FIELDS) if field != "link")
+    elif key not in OUTPUT_FIELDS:
+        channel = int(re.search(r"[0-9]+$", key).group())
+        changed.discard(link_key(channel))
     if (changed or confirmation[:3] != (successor, expected, sources)
             or output_snapshot(next(snapshots)) != confirmation):
         raise ValueError("output readback changed or did not match the receipt")
-    return confirmation[1][key][1]
+    path, value = confirmation[1][key]
+    return {path: value, **observed}
 
 
 def output_socket_path(path):
@@ -885,7 +926,7 @@ def report_output(args, label, result, observed):
     elif result == "confirmed" and not args.json and args.mute:
         print("MON mute confirmed on. HP remains live.")
     elif result == "confirmed" and not args.json:
-        value, = observed.values()
+        value = next(iter(observed.values()))
         if isinstance(value, str):
             setting = value
         elif type(value) is bool:
@@ -1031,7 +1072,7 @@ def main(argv=None) -> int:
     action.add_argument("--set-gain", action="append", nargs=2, metavar=("CHANNEL", "DB"),
                         help="set the numbered input on its current source from 10 to 65 dB in whole-dB steps")
     action.add_argument("--set-preamp", action="append", nargs=3, metavar=("CHANNEL", "FIELD", "VALUE"),
-                        help="set source mic/line or lowcut, phase or pad on/off on the numbered input")
+                        help="set source mic/line or lowcut, phase, pad or link on/off (link uses the first input of a pair)")
     args = p.parse_args(argv)
     args.engine_edit = args.verb == "panel" and bool(args.mute or args.set_output or args.set_gain or args.set_preamp)
     if args.engine_socket is not None:
@@ -1080,7 +1121,9 @@ def main(argv=None) -> int:
         if not re.fullmatch(r"[1-9][0-9]*", channel):
             p.error("expected a positive channel number")
         if field not in PREAMP_FIELDS:
-            p.error("expected lowcut, phase, source or pad")
+            p.error("expected lowcut, phase, source, pad or link")
+        if field == "link" and channel[-1] in "02468":
+            p.error("LINK requires the first input of a pair")
         if field == "source":
             if value not in ("mic", "line"):
                 p.error("expected mic or line")
